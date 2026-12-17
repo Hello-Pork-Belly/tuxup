@@ -9,8 +9,8 @@ pub mod source;
 pub use error::CatalogError;
 pub use plans::{build_plan, build_uninstall_plan, plan_for, uninstall_plan_for};
 pub use schema::{
-    App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, MIN_HOST_RAM_MIB,
-    SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
+    App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, UninstallEntry, UninstallStep,
+    MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
 };
 pub use source::{load_file, CatalogSource};
 
@@ -361,7 +361,9 @@ mod tests {
     #[test]
     fn uninstall_plan_rejects_nonconforming_docker_rm_commands() {
         let mut app = builtin().app("caddy").unwrap().clone();
-        app.uninstall = vec!["docker rm -f other".to_string()];
+        app.uninstall = vec![UninstallStep::DockerRmForce {
+            target: "other".to_string(),
+        }];
         assert!(matches!(
             build_uninstall_plan(&app),
             Err(CatalogError::Validation(_))

@@ -18,6 +18,6 @@ Initial milestone release.
 
 ### Reliability and safety
 
-- Managed containers are guarded by ownership labels; installs bind the immutable container ID printed by `docker run -d` directly, and uninstall or install compensation re-check labels and identity before removing that exact ID. Empty or malformed start output surfaces an explicit manual-recovery error. External catalogs may declare managed removals only as `docker rm -f <app-id>` or `docker rm --force <app-id>`.
+- Managed containers are guarded by ownership labels; installs bind the immutable 64-character lowercase hex container ID printed by `docker run -d` directly, and uninstall or install compensation re-check labels and identity before removing that exact ID. Empty, malformed, uppercase, or non-hex start output surfaces an explicit manual-recovery error without retaining a binding. External catalogs may declare only explicit allowlisted uninstall steps: canonical `docker rm -f <app-id>`, `docker rm --force <app-id>`, `rm -rf <absolute-path>`, `rm -f <absolute-path>`, and `systemctl` disable/stop forms, or structured entries such as `{ kind = "remove_managed_container" }`; other docker invocations or shell metacharacters fail validation.
 - Port mappings support TCP and UDP, with validated host/container mappings and duplicate host-port detection per protocol.
 - OS gating, state persistence with exclusive locking and atomic saves, bounded verification retries, and fail-closed compensation for irreversible steps.

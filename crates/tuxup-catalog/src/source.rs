@@ -169,4 +169,30 @@ uninstall = ["docker rm -f demo"]
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn rejects_non_allowlisted_external_uninstall_entries() {
+        for bad in [
+            "uninstall = [\"docker rm -f other\"]",
+            "uninstall = [\"docker ps\"]",
+            "uninstall = [\"sudo docker rm -f demo\"]",
+            "uninstall = [\"docker rm -f demo; echo done\"]",
+            "uninstall = [\"rm -rf /tmp/demo | cat\"]",
+        ] {
+            let raw = MINIMAL.replace("uninstall = [\"docker rm -f demo\"]", bad);
+            assert!(
+                matches!(
+                    Catalog::from_toml_str(&raw),
+                    Err(CatalogError::Validation(_))
+                ),
+                "external catalog entry should be rejected at validation: {bad}"
+            );
+        }
+
+        let structured = MINIMAL.replace(
+            "uninstall = [\"docker rm -f demo\"]",
+            "uninstall = [{ kind = \"remove_managed_container\" }, { kind = \"rm_rf\", path = \"/tmp/demo\" }]",
+        );
+        assert!(Catalog::from_toml_str(&structured).is_ok());
+    }
 }

@@ -1,7 +1,7 @@
 use tuxup_core::{Action, IdempotencyCheck, Plan, Step, VerifyRetry};
 
 use crate::error::CatalogError;
-use crate::schema::{invokes_docker_rm_command, is_managed_container_remove_command, App, Catalog};
+use crate::schema::{App, Catalog, UninstallStep};
 
 /// Build the deterministic install plan for a catalog application.
 pub fn build_plan(app: &App) -> Plan {
@@ -95,27 +95,21 @@ pub fn build_plan(app: &App) -> Plan {
 
 /// Build the clean uninstall plan declared by a catalog application.
 pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
-    let commands: Vec<&String> = app
-        .uninstall
-        .iter()
-        .filter(|command| !command.trim().is_empty())
-        .collect();
-    if commands.is_empty() {
+    if app.uninstall.is_empty() {
         return Err(CatalogError::EmptyUninstallPlan(app.id.clone()));
     }
 
-    for command in &commands {
-        if invokes_docker_rm_command(command)
-            && !is_managed_container_remove_command(&app.id, command)
-        {
-            return Err(CatalogError::Validation(vec![format!(
-                "app `{}` uninstall command `{command}` must remove the managed container as `docker rm -f {}` or `docker rm --force {}`",
-                app.id, app.id, app.id
-            )]));
+    let mut errors = Vec::new();
+    for step in &app.uninstall {
+        if let Err(reason) = step.validate_for_app(&app.id) {
+            errors.push(reason);
         }
     }
+    if !errors.is_empty() {
+        return Err(CatalogError::Validation(errors));
+    }
 
-    let mut steps = Vec::with_capacity(commands.len() + 1);
+    let mut steps = Vec::with_capacity(app.uninstall.len() + 1);
     steps.push(Step::new(
         format!("guard-uninstall-{}", app.id),
         format!("Verify {} container ownership before uninstall", app.name),
@@ -127,13 +121,13 @@ pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
         },
         IdempotencyCheck::Always,
     ));
-    for (index, command) in commands.into_iter().enumerate() {
-        let action = uninstall_action(app, command);
+    for (index, uninstall) in app.uninstall.iter().enumerate() {
+        let command = uninstall.canonical_command(&app.id);
         steps.push(
             Step::new(
                 format!("uninstall-{}-{index}", app.id),
                 format!("Uninstall {}: {command}", app.name),
-                action,
+                uninstall_action(app, uninstall),
                 IdempotencyCheck::Always,
             )
             .with_sudo(app.sudo),
@@ -146,20 +140,33 @@ pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
     ))
 }
 
-fn uninstall_action(app: &App, command: &str) -> Action {
-    if is_managed_container_remove_command(&app.id, command) {
-        return Action::RemoveManagedContainer {
+fn uninstall_action(app: &App, step: &UninstallStep) -> Action {
+    match step {
+        UninstallStep::RemoveManagedContainer
+        | UninstallStep::DockerRmForce { .. }
+        | UninstallStep::DockerRmForceLong { .. } => Action::RemoveManagedContainer {
             name: app.id.clone(),
             app_id: app.id.clone(),
-        };
+        },
+        UninstallStep::RmRf { path } => command_action(app, "rm", ["-rf", path]),
+        UninstallStep::RmF { path } => command_action(app, "rm", ["-f", path]),
+        UninstallStep::SystemctlDisableNow { unit } => {
+            command_action(app, "systemctl", ["disable", "--now", unit])
+        }
+        UninstallStep::SystemctlDisable { unit } => {
+            command_action(app, "systemctl", ["disable", unit])
+        }
+        UninstallStep::SystemctlStop { unit } => command_action(app, "systemctl", ["stop", unit]),
+        UninstallStep::Unsupported { .. } => {
+            unreachable!("uninstall steps are validated before actions are built")
+        }
     }
+}
 
-    let mut parts = command.split_whitespace();
-    let program = parts.next().unwrap_or_default().to_string();
-    let args = parts.map(ToString::to_string).collect();
+fn command_action<const N: usize>(app: &App, program: &str, args: [&str; N]) -> Action {
     Action::Command {
-        program,
-        args,
+        program: program.to_string(),
+        args: args.into_iter().map(ToString::to_string).collect(),
         sudo: app.sudo,
     }
 }

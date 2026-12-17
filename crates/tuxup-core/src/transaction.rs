@@ -438,6 +438,9 @@ mod tests {
     use crate::executor::{LocalExecutor, MockExecutor};
     use crate::os::OsInfo;
 
+    const STARTED_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const REPLACEMENT_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     fn step(id: &str) -> Step {
         Step::new(
             id,
@@ -1059,8 +1062,12 @@ exit 1
         let dir = temp_marker("compensate-ok");
         std::fs::create_dir_all(&dir).unwrap();
         let rm_log = dir.join("rm.log");
-        let docker =
-            fake_docker_compensation(&dir, "immutable-id-1", "immutable-id-1|tuxup|demo", &rm_log);
+        let docker = fake_docker_compensation(
+            &dir,
+            STARTED_ID,
+            &format!("{STARTED_ID}|tuxup|demo"),
+            &rm_log,
+        );
         let mut executor = LocalExecutor::with_docker_program(false, docker);
         let report = apply(
             &managed_install_compensation_plan(),
@@ -1075,7 +1082,7 @@ exit 1
         let recorded = std::fs::read_to_string(&rm_log).unwrap();
         assert_eq!(
             recorded.lines().collect::<Vec<_>>(),
-            vec!["rm", "-f", "immutable-id-1"]
+            vec!["rm", "-f", STARTED_ID]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1137,8 +1144,8 @@ exit 1
         let rm_log = dir.join("rm.log");
         let docker = fake_docker_compensation(
             &dir,
-            "immutable-id-1",
-            "replacement-id-2|tuxup|demo",
+            STARTED_ID,
+            &format!("{REPLACEMENT_ID}|tuxup|demo"),
             &rm_log,
         );
         let mut executor = LocalExecutor::with_docker_program(false, docker);
@@ -1172,8 +1179,8 @@ exit 1
         let rm_log = dir.join("rm.log");
         let docker = fake_docker_compensation(
             &dir,
-            "immutable-id-1",
-            "immutable-id-1|tuxup|other",
+            STARTED_ID,
+            &format!("{STARTED_ID}|tuxup|other"),
             &rm_log,
         );
         let mut executor = LocalExecutor::with_docker_program(false, docker);

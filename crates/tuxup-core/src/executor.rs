@@ -347,12 +347,12 @@ fn docker_run_name(args: &[String]) -> Option<String> {
 }
 
 fn validate_started_container_id(container: &str, output: &str) -> Result<String, ExecutorError> {
-    let id = output.trim();
-    let valid = !id.is_empty()
-        && id.len() <= 128
+    let id = output.strip_suffix('\n').unwrap_or(output);
+    let id = id.strip_suffix('\r').unwrap_or(id);
+    let valid = id.len() == 64
         && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     if valid {
         Ok(id.to_string())
     } else {
@@ -766,6 +766,9 @@ mod tests {
 
     use super::*;
 
+    const STARTED_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     #[test]
     fn sudo_command_prefixes_program_and_args() {
         let args = vec!["inspect".to_string(), "app".to_string()];
@@ -780,15 +783,19 @@ mod tests {
 
     #[test]
     fn container_identity_requires_matching_owned_labels() {
-        let identity =
-            parse_container_identity("caddy", "caddy", "sha256:abc|tuxup|caddy").unwrap();
-        assert_eq!(identity.id, "sha256:abc");
+        let inspect = format!("{STARTED_ID}|tuxup|caddy");
+        let identity = parse_container_identity("caddy", "caddy", &inspect).unwrap();
+        assert_eq!(identity.id, STARTED_ID);
         assert!(matches!(
-            parse_container_identity("caddy", "caddy", "sha256:abc|tuxup|other"),
+            parse_container_identity("caddy", "caddy", &format!("{STARTED_ID}|tuxup|other")),
             Err(ExecutorError::ContainerNotManaged { .. })
         ));
         assert!(matches!(
-            parse_container_identity("caddy", "caddy", "sha256:abc|<no value>|<no value>"),
+            parse_container_identity(
+                "caddy",
+                "caddy",
+                &format!("{STARTED_ID}|<no value>|<no value>")
+            ),
             Err(ExecutorError::ContainerNotManaged { .. })
         ));
         assert!(matches!(
@@ -798,15 +805,37 @@ mod tests {
     }
 
     #[test]
-    fn started_container_id_validation_rejects_empty_and_malformed_output() {
+    fn started_container_id_validation_requires_exact_lowercase_sha256_hex() {
         assert_eq!(
-            validate_started_container_id("demo", "container-id-1\n").unwrap(),
-            "container-id-1"
+            validate_started_container_id("demo", &format!("{STARTED_ID}\n")).unwrap(),
+            STARTED_ID
         );
-        for bad in ["", "   ", "not a container id", "id\nextra", "id;rm"] {
+        assert_eq!(
+            validate_started_container_id("demo", &format!("{STARTED_ID}\r\n")).unwrap(),
+            STARTED_ID
+        );
+        let uppercase = STARTED_ID.to_ascii_uppercase();
+        let mut non_hex = STARTED_ID.to_string();
+        non_hex.replace_range(63..64, "g");
+        for bad in [
+            String::new(),
+            "   ".to_string(),
+            "demo".to_string(),
+            "not a container id".to_string(),
+            format!("{STARTED_ID}\nextra"),
+            format!("{STARTED_ID}\n\n"),
+            format!(" {STARTED_ID}\n"),
+            format!("{STARTED_ID} \n"),
+            format!("{STARTED_ID};rm"),
+            STARTED_ID[..63].to_string(),
+            format!("{STARTED_ID}0"),
+            uppercase,
+            non_hex,
+            format!("sha256:{}", &STARTED_ID[..57]),
+        ] {
             assert!(
                 matches!(
-                    validate_started_container_id("demo", bad),
+                    validate_started_container_id("demo", &bad),
                     Err(ExecutorError::UnverifiedContainerIdentity { .. })
                 ),
                 "output `{bad}` should be rejected"
@@ -948,8 +977,8 @@ exit 1
         let rm_log = dir.join("rm.log");
         let docker = fake_docker_start(
             &dir,
-            "captured-id-1",
-            "captured-id-1|tuxup|demo",
+            STARTED_ID,
+            &format!("{STARTED_ID}|tuxup|demo"),
             &call_log,
             &rm_log,
         );
@@ -957,7 +986,7 @@ exit 1
         let mut executor = LocalExecutor::with_docker_program(false, docker);
 
         executor.run(&step).unwrap();
-        assert_eq!(executor.bound_container_id("demo"), Some("captured-id-1"));
+        assert_eq!(executor.bound_container_id("demo"), Some(STARTED_ID));
         assert_eq!(
             fs::read_to_string(&call_log).unwrap().trim(),
             "run",
@@ -977,7 +1006,7 @@ exit 1
                 .unwrap()
                 .lines()
                 .collect::<Vec<_>>(),
-            vec!["rm", "-f", "captured-id-1"]
+            vec!["rm", "-f", STARTED_ID]
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1006,22 +1035,68 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    fn docker_run_malformed_stdout_never_binds_or_inspects() {
+        let uppercase = STARTED_ID.to_ascii_uppercase();
+        let mut non_hex = STARTED_ID.to_string();
+        non_hex.replace_range(63..64, "g");
+        for (name, bad) in [
+            ("uppercase", uppercase),
+            ("non-hex", non_hex),
+            ("short", STARTED_ID[..63].to_string()),
+            ("long", format!("{STARTED_ID}0")),
+            ("plain-name", "demo".to_string()),
+            ("multi-line", format!("{STARTED_ID}\nextra")),
+        ] {
+            let dir = test_dir(name);
+            let call_log = dir.join("calls.log");
+            let rm_log = dir.join("rm.log");
+            let docker = fake_docker_start(
+                &dir,
+                &bad,
+                &format!("{STARTED_ID}|tuxup|demo"),
+                &call_log,
+                &rm_log,
+            );
+            let step = managed_start_step();
+            let mut executor = LocalExecutor::with_docker_program(false, docker);
+
+            let err = executor.run(&step).unwrap_err();
+            assert!(
+                matches!(err, ExecutorError::UnverifiedContainerIdentity { .. }),
+                "{name}: {err:?}"
+            );
+            assert!(executor.bound_container_id("demo").is_none(), "{name}");
+            assert_eq!(
+                fs::read_to_string(&call_log).unwrap().trim(),
+                "run",
+                "{name}: malformed run output must not trigger inspect"
+            );
+            assert!(
+                !rm_log.exists(),
+                "{name}: malformed run output must not remove"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn remove_managed_container_removes_by_bound_immutable_id() {
         let dir = test_dir("normal-remove");
         let log = dir.join("docker.log");
-        let docker = fake_docker(&dir, "sha256:bound|tuxup|caddy", &log);
+        let docker = fake_docker(&dir, &format!("{STARTED_ID}|tuxup|caddy"), &log);
         let mut bindings = BTreeMap::from([(
             "caddy".to_string(),
             ContainerBinding {
                 app_id: "caddy".to_string(),
-                id: "sha256:bound".to_string(),
+                id: STARTED_ID.to_string(),
             },
         )]);
 
         remove_managed_container(&docker, "caddy", "caddy", false, &mut bindings).unwrap();
         let recorded = fs::read_to_string(&log).unwrap();
         let args: Vec<&str> = recorded.lines().collect();
-        assert_eq!(args, vec!["rm", "-f", "sha256:bound"]);
+        assert_eq!(args, vec!["rm", "-f", STARTED_ID]);
         assert!(!bindings.contains_key("caddy"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1031,12 +1106,12 @@ exit 1
     fn remove_managed_container_rejects_id_drift_before_deleting() {
         let dir = test_dir("id-drift");
         let log = dir.join("docker.log");
-        let docker = fake_docker(&dir, "sha256:other|tuxup|caddy", &log);
+        let docker = fake_docker(&dir, &format!("{OTHER_ID}|tuxup|caddy"), &log);
         let mut bindings = BTreeMap::from([(
             "caddy".to_string(),
             ContainerBinding {
                 app_id: "caddy".to_string(),
-                id: "sha256:bound".to_string(),
+                id: STARTED_ID.to_string(),
             },
         )]);
 
@@ -1053,12 +1128,12 @@ exit 1
     fn remove_managed_container_rejects_ownership_drift_before_deleting() {
         let dir = test_dir("ownership-drift");
         let log = dir.join("docker.log");
-        let docker = fake_docker(&dir, "sha256:bound|other|caddy", &log);
+        let docker = fake_docker(&dir, &format!("{STARTED_ID}|other|caddy"), &log);
         let mut bindings = BTreeMap::from([(
             "caddy".to_string(),
             ContainerBinding {
                 app_id: "caddy".to_string(),
-                id: "sha256:bound".to_string(),
+                id: STARTED_ID.to_string(),
             },
         )]);
 

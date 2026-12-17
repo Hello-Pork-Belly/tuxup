@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::de::{self, Visitor};
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CatalogError;
@@ -190,6 +191,328 @@ impl<'de> Deserialize<'de> for PortMapping {
     }
 }
 
+/// Explicit allowlisted uninstall instruction.
+///
+/// TOML catalogs may use exact canonical strings such as
+/// `"docker rm -f <app.id>"`, `"rm -rf <path>"`, or
+/// `"systemctl disable --now <unit>"`, or structured entries such as
+/// `{ kind = "remove_managed_container" }`. Anything else is preserved as
+/// [`UninstallStep::Unsupported`] so catalog validation can fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallStep {
+    /// Remove the application's managed container by its verified immutable ID.
+    RemoveManagedContainer,
+    /// Canonical `docker rm -f <target>`; `<target>` must equal `app.id`.
+    DockerRmForce { target: String },
+    /// Canonical `docker rm --force <target>`; `<target>` must equal `app.id`.
+    DockerRmForceLong { target: String },
+    /// Canonical `rm -rf <path>`.
+    RmRf { path: String },
+    /// Canonical `rm -f <path>`.
+    RmF { path: String },
+    /// Canonical `systemctl disable --now <unit>`.
+    SystemctlDisableNow { unit: String },
+    /// Canonical `systemctl disable <unit>`.
+    SystemctlDisable { unit: String },
+    /// Canonical `systemctl stop <unit>`.
+    SystemctlStop { unit: String },
+    /// Raw text that was not an allowlisted canonical uninstall command.
+    Unsupported { raw: String },
+}
+
+/// Alias for callers that prefer entry-oriented naming.
+pub type UninstallEntry = UninstallStep;
+
+const SHELL_METACHARACTERS: [char; 8] = [';', '|', '&', '$', '`', '>', '<', '\n'];
+
+impl UninstallStep {
+    /// Canonical command text used in plan step descriptions.
+    pub fn canonical_command(&self, app_id: &str) -> String {
+        match self {
+            Self::RemoveManagedContainer => format!("docker rm -f {app_id}"),
+            Self::DockerRmForce { target } => format!("docker rm -f {target}"),
+            Self::DockerRmForceLong { target } => format!("docker rm --force {target}"),
+            Self::RmRf { path } => format!("rm -rf {path}"),
+            Self::RmF { path } => format!("rm -f {path}"),
+            Self::SystemctlDisableNow { unit } => format!("systemctl disable --now {unit}"),
+            Self::SystemctlDisable { unit } => format!("systemctl disable {unit}"),
+            Self::SystemctlStop { unit } => format!("systemctl stop {unit}"),
+            Self::Unsupported { raw } => raw.clone(),
+        }
+    }
+
+    /// Validate this instruction against its owning application id.
+    pub fn validate_for_app(&self, app_id: &str) -> Result<(), String> {
+        match self {
+            Self::RemoveManagedContainer => Ok(()),
+            Self::DockerRmForce { target } | Self::DockerRmForceLong { target } => {
+                if target == app_id {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "app `{app_id}` uninstall action `{}` must remove the managed container `{app_id}`, not `{target}`",
+                        self.canonical_command(app_id)
+                    ))
+                }
+            }
+            Self::RmRf { path } | Self::RmF { path } => {
+                validate_uninstall_path(path).map_err(|reason| {
+                    format!(
+                        "app `{app_id}` uninstall action `{}` {reason}",
+                        self.canonical_command(app_id)
+                    )
+                })
+            }
+            Self::SystemctlDisableNow { unit }
+            | Self::SystemctlDisable { unit }
+            | Self::SystemctlStop { unit } => validate_uninstall_unit(unit).map_err(|reason| {
+                format!(
+                    "app `{app_id}` uninstall action `{}` {reason}",
+                    self.canonical_command(app_id)
+                )
+            }),
+            Self::Unsupported { raw } => {
+                if raw.trim().is_empty() {
+                    Err(format!("app `{app_id}` has an empty uninstall action"))
+                } else if contains_forbidden_shell_metacharacters(raw) {
+                    Err(format!(
+                        "app `{app_id}` uninstall action `{raw}` contains forbidden shell metacharacters"
+                    ))
+                } else {
+                    Err(format!(
+                        "app `{app_id}` uninstall action `{raw}` is not an allowlisted canonical uninstall command"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for UninstallStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RemoveManagedContainer => f.write_str("{ kind = \"remove_managed_container\" }"),
+            other => f.write_str(&other.canonical_command("")),
+        }
+    }
+}
+
+fn contains_forbidden_shell_metacharacters(text: &str) -> bool {
+    text.chars()
+        .any(|c| SHELL_METACHARACTERS.contains(&c) || c == '\r')
+}
+
+fn validate_uninstall_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("must have a non-empty path".to_string());
+    }
+    if path == "/" {
+        return Err("must not remove the filesystem root".to_string());
+    }
+    if contains_forbidden_shell_metacharacters(path) {
+        return Err("contains forbidden shell metacharacters".to_string());
+    }
+    if !path.starts_with('/') {
+        return Err("must use an absolute path".to_string());
+    }
+    if !path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':'))
+    {
+        return Err("path contains unsupported characters".to_string());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err("must not contain relative traversal segments".to_string());
+    }
+    Ok(())
+}
+
+fn validate_uninstall_unit(unit: &str) -> Result<(), String> {
+    if unit.is_empty() {
+        return Err("must have a non-empty systemd unit".to_string());
+    }
+    if contains_forbidden_shell_metacharacters(unit) {
+        return Err("contains forbidden shell metacharacters".to_string());
+    }
+    if !unit
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | ':'))
+    {
+        return Err("systemd unit contains unsupported characters".to_string());
+    }
+    Ok(())
+}
+
+fn parse_uninstall_string(raw: &str) -> UninstallStep {
+    if contains_forbidden_shell_metacharacters(raw) {
+        return UninstallStep::Unsupported {
+            raw: raw.to_string(),
+        };
+    }
+    let tokens: Vec<&str> = raw.split(' ').collect();
+    match tokens.as_slice() {
+        ["docker", "rm", "-f", target] if !target.is_empty() => UninstallStep::DockerRmForce {
+            target: target.to_string(),
+        },
+        ["docker", "rm", "--force", target] if !target.is_empty() => {
+            UninstallStep::DockerRmForceLong {
+                target: target.to_string(),
+            }
+        }
+        ["rm", "-rf", path] if !path.is_empty() => UninstallStep::RmRf {
+            path: path.to_string(),
+        },
+        ["rm", "-f", path] if !path.is_empty() => UninstallStep::RmF {
+            path: path.to_string(),
+        },
+        ["systemctl", "disable", "--now", unit] if !unit.is_empty() => {
+            UninstallStep::SystemctlDisableNow {
+                unit: unit.to_string(),
+            }
+        }
+        ["systemctl", "disable", unit] if !unit.is_empty() => UninstallStep::SystemctlDisable {
+            unit: unit.to_string(),
+        },
+        ["systemctl", "stop", unit] if !unit.is_empty() => UninstallStep::SystemctlStop {
+            unit: unit.to_string(),
+        },
+        _ => UninstallStep::Unsupported {
+            raw: raw.to_string(),
+        },
+    }
+}
+
+impl<'de> Deserialize<'de> for UninstallStep {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UninstallStepVisitor;
+
+        impl<'de> Visitor<'de> for UninstallStepVisitor {
+            type Value = UninstallStep;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a canonical uninstall command string or a structured uninstall entry",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(parse_uninstall_string(value))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut kind: Option<String> = None;
+                let mut path: Option<String> = None;
+                let mut unit: Option<String> = None;
+                let mut invalid: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            let value: String = map.next_value()?;
+                            if kind.replace(value).is_some() {
+                                invalid = Some("duplicate `kind` field".to_string());
+                            }
+                        }
+                        "path" => {
+                            let value: String = map.next_value()?;
+                            if path.replace(value).is_some() {
+                                invalid = Some("duplicate `path` field".to_string());
+                            }
+                        }
+                        "unit" => {
+                            let value: String = map.next_value()?;
+                            if unit.replace(value).is_some() {
+                                invalid = Some("duplicate `unit` field".to_string());
+                            }
+                        }
+                        other => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                            invalid = Some(format!("unknown field `{other}`"));
+                        }
+                    }
+                }
+
+                if let Some(reason) = invalid {
+                    return Ok(UninstallStep::Unsupported {
+                        raw: format!("invalid structured uninstall entry: {reason}"),
+                    });
+                }
+
+                let step = match (kind.as_deref(), path, unit) {
+                    (Some("remove_managed_container"), None, None) => {
+                        UninstallStep::RemoveManagedContainer
+                    }
+                    (Some("rm_rf"), Some(path), None) => UninstallStep::RmRf { path },
+                    (Some("rm_f"), Some(path), None) => UninstallStep::RmF { path },
+                    (Some("systemctl_disable_now"), None, Some(unit)) => {
+                        UninstallStep::SystemctlDisableNow { unit }
+                    }
+                    (Some("systemctl_disable"), None, Some(unit)) => {
+                        UninstallStep::SystemctlDisable { unit }
+                    }
+                    (Some("systemctl_stop"), None, Some(unit)) => {
+                        UninstallStep::SystemctlStop { unit }
+                    }
+                    _ => UninstallStep::Unsupported {
+                        raw: format!(
+                            "invalid structured uninstall entry (kind={:?})",
+                            kind.unwrap_or_default()
+                        ),
+                    },
+                };
+                Ok(step)
+            }
+        }
+
+        deserializer.deserialize_any(UninstallStepVisitor)
+    }
+}
+
+impl Serialize for UninstallStep {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::RemoveManagedContainer => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("kind", "remove_managed_container")?;
+                map.end()
+            }
+            Self::DockerRmForce { target } => {
+                serializer.serialize_str(&format!("docker rm -f {target}"))
+            }
+            Self::DockerRmForceLong { target } => {
+                serializer.serialize_str(&format!("docker rm --force {target}"))
+            }
+            Self::RmRf { path } => serializer.serialize_str(&format!("rm -rf {path}")),
+            Self::RmF { path } => serializer.serialize_str(&format!("rm -f {path}")),
+            Self::SystemctlDisableNow { unit } => {
+                serializer.serialize_str(&format!("systemctl disable --now {unit}"))
+            }
+            Self::SystemctlDisable { unit } => {
+                serializer.serialize_str(&format!("systemctl disable {unit}"))
+            }
+            Self::SystemctlStop { unit } => {
+                serializer.serialize_str(&format!("systemctl stop {unit}"))
+            }
+            Self::Unsupported { raw } => serializer.serialize_str(raw),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct App {
     pub id: String,
@@ -209,7 +532,7 @@ pub struct App {
     #[serde(default)]
     pub healthcheck: Option<Healthcheck>,
     #[serde(default)]
-    pub uninstall: Vec<String>,
+    pub uninstall: Vec<UninstallStep>,
     pub image: String,
     #[serde(default)]
     pub sudo: bool,
@@ -374,16 +697,9 @@ impl Catalog {
                     app.id
                 ));
             }
-            for command in &app.uninstall {
-                if command.trim().is_empty() {
-                    errors.push(format!("app `{}` has an empty uninstall action", app.id));
-                } else if invokes_docker_rm_command(command)
-                    && !is_managed_container_remove_command(&app.id, command)
-                {
-                    errors.push(format!(
-                        "app `{}` uninstall command `{command}` must remove the managed container as `docker rm -f {}` or `docker rm --force {}`",
-                        app.id, app.id, app.id
-                    ));
+            for step in &app.uninstall {
+                if let Err(reason) = step.validate_for_app(&app.id) {
+                    errors.push(reason);
                 }
             }
         }
@@ -472,30 +788,6 @@ fn detect_dependency_cycles(apps: &[App], app_ids: &BTreeSet<String>, errors: &m
     }
 }
 
-pub(crate) fn invokes_docker_rm_command(command: &str) -> bool {
-    let tokens: Vec<&str> = command
-        .split_whitespace()
-        .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')')))
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.iter().enumerate().any(|(index, token)| {
-        let program = token.rsplit('/').next().unwrap_or(token);
-        program == "docker"
-            && tokens[index + 1..]
-                .iter()
-                .any(|later| *later == "rm" || later.starts_with("rm;"))
-    })
-}
-
-pub(crate) fn is_managed_container_remove_command(app_id: &str, command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    matches!(
-        tokens.as_slice(),
-        ["docker", "rm", "-f", target] | ["docker", "rm", "--force", target]
-            if *target == app_id
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,7 +808,9 @@ mod tests {
                 command: "true".to_string(),
                 interval_seconds: 30,
             }),
-            uninstall: vec![format!("docker rm -f {id}")],
+            uninstall: vec![UninstallStep::DockerRmForce {
+                target: id.to_string(),
+            }],
             image: "example/app:latest".to_string(),
             sudo: false,
             optional: false,
@@ -564,7 +858,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nonconforming_docker_rm_uninstall_commands() {
+    fn rejects_nonconforming_docker_and_shell_uninstall_commands() {
+        #[derive(Debug, Deserialize)]
+        struct Holder {
+            step: UninstallStep,
+        }
+
         for bad in [
             "docker rm -f other",
             "docker rm --force other",
@@ -573,12 +872,30 @@ mod tests {
             "sudo docker rm -f demo",
             "docker --context local rm -f demo",
             "sh -c \"docker rm -f demo\"",
+            "docker stop demo",
+            "docker rm -f demo; echo done",
+            "docker rm -f demo | cat",
+            "docker rm -f demo && true",
+            "docker rm -f demo $HOME",
+            "docker rm -f demo `id`",
+            "docker rm -f demo > /tmp/out",
+            "docker rm -f demo < /tmp/in",
+            "docker rm -f demo\necho done",
+            "rm -rf /tmp/demo; rm -rf /",
+            "rm -rf relative/path",
+            "rm -rf /tmp/../etc",
+            "systemctl disable --now demo.service; reboot",
         ] {
+            let holder: Holder = toml::from_str(&format!("step = {bad:?}")).unwrap();
             let mut app = base_app("demo", "web");
-            app.uninstall = vec![bad.to_string()];
+            app.uninstall = vec![holder.step];
             let err = base_catalog(vec![app]).validate().unwrap_err().to_string();
             assert!(
-                err.contains("docker rm -f demo") || err.contains("managed container"),
+                err.contains("not an allowlisted canonical uninstall command")
+                    || err.contains("forbidden shell metacharacters")
+                    || err.contains("must remove the managed container")
+                    || err.contains("must use an absolute path")
+                    || err.contains("must not contain relative traversal segments"),
                 "bad command `{bad}` should be rejected explicitly: {err}"
             );
         }
@@ -587,14 +904,130 @@ mod tests {
             "docker rm -f demo",
             "docker rm --force demo",
             "rm -rf /tmp/demo",
+            "rm -f /tmp/demo",
+            "systemctl disable --now demo.service",
+            "systemctl disable demo.service",
+            "systemctl stop demo.service",
         ] {
+            let holder: Holder = toml::from_str(&format!("step = {good:?}")).unwrap();
             let mut app = base_app("demo", "web");
-            app.uninstall = vec![good.to_string()];
+            app.uninstall = vec![holder.step];
             assert!(
                 base_catalog(vec![app]).validate().is_ok(),
                 "valid uninstall command `{good}` should be accepted"
             );
         }
+    }
+
+    #[test]
+    fn accepts_structured_uninstall_entries_and_rejects_invalid_shapes() {
+        for (toml, expected) in [
+            (
+                "step = { kind = \"remove_managed_container\" }",
+                UninstallStep::RemoveManagedContainer,
+            ),
+            (
+                "step = { kind = \"rm_rf\", path = \"/tmp/demo\" }",
+                UninstallStep::RmRf {
+                    path: "/tmp/demo".to_string(),
+                },
+            ),
+            (
+                "step = { kind = \"rm_f\", path = \"/tmp/demo\" }",
+                UninstallStep::RmF {
+                    path: "/tmp/demo".to_string(),
+                },
+            ),
+            (
+                "step = { kind = \"systemctl_disable_now\", unit = \"demo.service\" }",
+                UninstallStep::SystemctlDisableNow {
+                    unit: "demo.service".to_string(),
+                },
+            ),
+            (
+                "step = { kind = \"systemctl_disable\", unit = \"demo.service\" }",
+                UninstallStep::SystemctlDisable {
+                    unit: "demo.service".to_string(),
+                },
+            ),
+            (
+                "step = { kind = \"systemctl_stop\", unit = \"demo.service\" }",
+                UninstallStep::SystemctlStop {
+                    unit: "demo.service".to_string(),
+                },
+            ),
+        ] {
+            #[derive(Debug, Deserialize)]
+            struct Holder {
+                step: UninstallStep,
+            }
+
+            let holder: Holder = toml::from_str(toml).unwrap();
+            assert_eq!(holder.step, expected);
+            let mut app = base_app("demo", "web");
+            app.uninstall = vec![holder.step];
+            assert!(base_catalog(vec![app]).validate().is_ok(), "{toml}");
+        }
+
+        for bad in [
+            "step = { kind = \"unknown\" }",
+            "step = { kind = \"remove_managed_container\", path = \"/tmp/demo\" }",
+            "step = { kind = \"rm_rf\" }",
+            "step = { kind = \"rm_rf\", path = \"relative\" }",
+            "step = { kind = \"rm_rf\", path = \"/tmp/demo\", extra = true }",
+            "step = { kind = \"systemctl_stop\", unit = \"demo;reboot\" }",
+            "step = { kind = \"systemctl_stop\" }",
+        ] {
+            #[derive(Debug, Deserialize)]
+            struct Holder {
+                step: UninstallStep,
+            }
+
+            let holder: Holder = toml::from_str(bad).unwrap();
+            let mut app = base_app("demo", "web");
+            app.uninstall = vec![holder.step];
+            assert!(
+                base_catalog(vec![app]).validate().is_err(),
+                "structured entry should be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_steps_serialize_to_canonical_forms_and_roundtrip() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Holder {
+            step: UninstallStep,
+        }
+
+        for step in [
+            UninstallStep::RemoveManagedContainer,
+            UninstallStep::DockerRmForce {
+                target: "demo".to_string(),
+            },
+            UninstallStep::RmRf {
+                path: "/tmp/demo".to_string(),
+            },
+            UninstallStep::SystemctlDisableNow {
+                unit: "demo.service".to_string(),
+            },
+        ] {
+            let encoded = toml::to_string(&Holder { step: step.clone() }).unwrap();
+            let decoded: Holder = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.step, step);
+        }
+        let structured = toml::to_string(&Holder {
+            step: UninstallStep::RemoveManagedContainer,
+        })
+        .unwrap();
+        assert!(structured.contains("kind = \"remove_managed_container\""));
+        let command = toml::to_string(&Holder {
+            step: UninstallStep::DockerRmForce {
+                target: "demo".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(command.contains("step = \"docker rm -f demo\""));
     }
 
     #[test]
