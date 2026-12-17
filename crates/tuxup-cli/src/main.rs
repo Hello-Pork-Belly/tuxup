@@ -11,7 +11,7 @@ use tuxup_catalog::{
 };
 use tuxup_core::{
     apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, ExecutionGate,
-    LocalExecutor, StateFile,
+    LocalExecutor, StateFile, StateLock,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -192,6 +192,11 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     gate.check().map_err(|err| err.to_string())?;
 
     let state_path = StateFile::default_path();
+    let _state_lock = if dry_run {
+        None
+    } else {
+        Some(StateLock::acquire(&state_path).map_err(|err| err.to_string())?)
+    };
     let mut state = if dry_run {
         None
     } else {
@@ -217,12 +222,25 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
 
     if !dry_run && report.status == ApplyStatus::Applied {
         if let Some(state) = state.as_mut() {
-            state.record_app(
-                plan.app_id.clone(),
-                plan.id.clone(),
-                report.executed.clone(),
-            );
-            state.save(&state_path).map_err(|err| err.to_string())?;
+            let recorded_steps = if !report.executed.is_empty() {
+                report.executed.clone()
+            } else if !report.skipped.is_empty() {
+                report.skipped.clone()
+            } else {
+                plan.steps.iter().map(|step| step.id.clone()).collect()
+            };
+            state
+                .record_app(plan.app_id.clone(), plan.id.clone(), recorded_steps)
+                .map_err(|err| {
+                    format!(
+                        "application changes were applied but recording state failed: {err}; manual recovery is required"
+                    )
+                })?;
+            state.save(&state_path).map_err(|err| {
+                format!(
+                    "application changes were applied but saving state failed: {err}; manual recovery is required"
+                )
+            })?;
         }
     }
 
@@ -295,6 +313,11 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     let plan = uninstall_plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
 
     let state_path = StateFile::default_path();
+    let _state_lock = if dry_run {
+        None
+    } else {
+        Some(StateLock::acquire(&state_path).map_err(|err| err.to_string())?)
+    };
     let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
     ensure_managed(&state, app_id)?;
 
@@ -316,7 +339,11 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
 
     if !dry_run && report.status == ApplyStatus::Applied {
         state.remove_app(app_id);
-        state.save(&state_path).map_err(|err| err.to_string())?;
+        state.save(&state_path).map_err(|err| {
+            format!(
+                "uninstall changes were applied but saving state failed: {err}; manual recovery is required"
+            )
+        })?;
     }
 
     if cli.json {
@@ -341,12 +368,14 @@ fn gate_for(catalog: &Catalog, app_id: &str) -> Result<ExecutionGate, String> {
 }
 
 fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
-    if state.is_installed(app_id) {
-        Ok(())
-    } else {
-        Err(format!(
+    match state.apps.get(app_id) {
+        Some(record) if !record.steps.is_empty() => Ok(()),
+        Some(_) => Err(format!(
+            "refusing to roll back `{app_id}`: installed record has no applied steps"
+        )),
+        None => Err(format!(
             "refusing to roll back `{app_id}`: not managed by tuxup (no installed record)"
-        ))
+        )),
     }
 }
 
@@ -542,8 +571,23 @@ mod tests {
         assert!(err.contains("not managed"), "{err}");
 
         let mut managed = StateFile::new();
-        managed.record_app("caddy", "plan-caddy", vec![]);
+        managed
+            .record_app("caddy", "plan-caddy", vec!["install-caddy".into()])
+            .unwrap();
         assert!(ensure_managed(&managed, "caddy").is_ok());
+
+        let mut empty_record = StateFile::new();
+        empty_record.apps.insert(
+            "caddy".to_string(),
+            tuxup_core::InstalledApp {
+                app_id: "caddy".to_string(),
+                plan_id: "plan-caddy".to_string(),
+                steps: Vec::new(),
+                installed_at_unix: 0,
+            },
+        );
+        let err = ensure_managed(&empty_record, "caddy").unwrap_err();
+        assert!(err.contains("no applied steps"), "{err}");
     }
 
     #[test]

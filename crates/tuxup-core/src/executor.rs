@@ -1,9 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use crate::action::{Action, IdempotencyCheck, Step};
+use crate::action::{Action, IdempotencyCheck, Step, StepReversibility};
 use crate::error::ExecutorError;
+
+const OWNERSHIP_TEMPLATE: &str =
+    "{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}";
 
 /// Replaceable boundary between the transaction engine and the host.
 ///
@@ -30,6 +34,9 @@ pub trait SystemExecutor {
 
     /// Undo a previously applied step.
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError>;
+
+    /// Wait between bounded verification retries. Dry/mock executors may no-op.
+    fn wait_for_retry(&mut self, _interval_ms: u64) {}
 }
 
 /// Executor that talks to the real host through `std::process` and `std::fs`.
@@ -85,6 +92,12 @@ impl LocalExecutor {
                 }
                 Ok(())
             }
+            Action::CheckContainerOwnership {
+                container,
+                app_id,
+                sudo,
+                require_exists,
+            } => check_container_ownership(container, app_id, *sudo, *require_exists),
         }
     }
 }
@@ -111,8 +124,7 @@ impl SystemExecutor for LocalExecutor {
             IdempotencyCheck::Always => Ok(false),
             IdempotencyCheck::FileExists { path } => Ok(path.exists()),
             IdempotencyCheck::CommandSucceeds { program, args } => {
-                let status = Command::new(program)
-                    .args(args)
+                let status = build_command(program, args, step.sudo)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -127,8 +139,7 @@ impl SystemExecutor for LocalExecutor {
                 args,
                 expected,
             } => {
-                let output = Command::new(program)
-                    .args(args)
+                let output = build_command(program, args, step.sudo)
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .output();
@@ -146,28 +157,50 @@ impl SystemExecutor for LocalExecutor {
     }
 
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError> {
-        match &step.rollback {
-            Some(action) => self.perform(action),
-            None => Ok(()),
+        match step.reversibility() {
+            StepReversibility::ReadOnly => Ok(()),
+            StepReversibility::Irreversible => {
+                Err(ExecutorError::IrreversibleStep(step.id.clone()))
+            }
+            StepReversibility::Reversible => match &step.rollback {
+                Some(action) => self.perform(action),
+                None => Err(ExecutorError::IrreversibleStep(step.id.clone())),
+            },
+        }
+    }
+
+    fn wait_for_retry(&mut self, interval_ms: u64) {
+        if interval_ms > 0 {
+            std::thread::sleep(Duration::from_millis(interval_ms));
         }
     }
 }
 
-fn run_command(program: &str, args: &[String], sudo: bool) -> Result<(), ExecutorError> {
-    let (program, args): (&str, Vec<&str>) = if sudo {
-        let mut prefixed = Vec::with_capacity(args.len() + 1);
-        prefixed.push(program);
-        prefixed.extend(args.iter().map(String::as_str));
-        ("sudo", prefixed)
-    } else {
-        (program, args.iter().map(String::as_str).collect())
-    };
+fn build_command(program: &str, args: &[String], sudo: bool) -> Command {
+    let (program, args) = command_parts(program, args, sudo);
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
 
-    let status = Command::new(program)
+fn command_parts(program: &str, args: &[String], sudo: bool) -> (String, Vec<String>) {
+    if sudo {
+        let mut prefixed = Vec::with_capacity(args.len() + 1);
+        prefixed.push(program.to_string());
+        prefixed.extend(args.iter().cloned());
+        ("sudo".to_string(), prefixed)
+    } else {
+        (program.to_string(), args.to_vec())
+    }
+}
+
+fn run_command(program: &str, args: &[String], sudo: bool) -> Result<(), ExecutorError> {
+    let (program, args) = command_parts(program, args, sudo);
+    let status = Command::new(&program)
         .args(&args)
         .status()
         .map_err(|source| ExecutorError::Spawn {
-            program: program.to_string(),
+            program: program.clone(),
             source,
         })?;
 
@@ -175,10 +208,87 @@ fn run_command(program: &str, args: &[String], sudo: bool) -> Result<(), Executo
         Ok(())
     } else {
         Err(ExecutorError::CommandFailed {
-            program: program.to_string(),
+            program,
             status: status.code().unwrap_or(-1),
         })
     }
+}
+
+fn check_container_ownership(
+    container: &str,
+    expected_app: &str,
+    sudo: bool,
+    require_exists: bool,
+) -> Result<(), ExecutorError> {
+    let args = vec![
+        "inspect".to_string(),
+        "-f".to_string(),
+        OWNERSHIP_TEMPLATE.to_string(),
+        container.to_string(),
+    ];
+    let output = build_command("docker", &args, sudo)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|source| ExecutorError::OwnershipCheckFailed {
+            container: container.to_string(),
+            message: format!("could not spawn docker inspect: {source}"),
+        })?;
+
+    if output.status.success() {
+        let labels = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        validate_ownership_labels(container, expected_app, &labels)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        handle_inspect_failure(
+            container,
+            require_exists,
+            &stderr,
+            output.status.code().unwrap_or(-1),
+        )
+    }
+}
+
+fn validate_ownership_labels(
+    container: &str,
+    expected_app: &str,
+    labels: &str,
+) -> Result<(), ExecutorError> {
+    let expected = format!("tuxup|{expected_app}");
+    if labels == expected {
+        Ok(())
+    } else {
+        Err(ExecutorError::ContainerNotManaged {
+            container: container.to_string(),
+            expected_app: expected_app.to_string(),
+            labels: labels.to_string(),
+        })
+    }
+}
+
+fn handle_inspect_failure(
+    container: &str,
+    require_exists: bool,
+    stderr: &str,
+    status: i32,
+) -> Result<(), ExecutorError> {
+    let missing = stderr.to_ascii_lowercase().contains("no such");
+    if missing && !require_exists {
+        return Ok(());
+    }
+    if missing {
+        return Err(ExecutorError::ContainerMissing {
+            container: container.to_string(),
+        });
+    }
+    Err(ExecutorError::OwnershipCheckFailed {
+        container: container.to_string(),
+        message: if stderr.is_empty() {
+            format!("docker inspect exited with status {status}")
+        } else {
+            stderr.to_string()
+        },
+    })
 }
 
 /// Offline executor used by unit tests and dry-run previews.
@@ -188,14 +298,19 @@ pub struct MockExecutor {
     satisfied: BTreeSet<String>,
     fail_on: BTreeSet<String>,
     fail_probe_on: BTreeSet<String>,
+    fail_probe_times: BTreeMap<String, usize>,
     fail_probe_after_run: BTreeSet<String>,
     forget_runs: BTreeSet<String>,
     fail_rollback_on: BTreeSet<String>,
+    probe_counts: BTreeMap<String, usize>,
+    satisfy_on_probe: BTreeMap<String, usize>,
     pub executed: Vec<String>,
     pub rolled_back: Vec<String>,
     pub failed: Vec<String>,
     /// Ordered log of live executor operations (`probe:*`, `run:*`, `rollback:*`).
     pub calls: Vec<String>,
+    /// Requested retry delays in milliseconds.
+    pub waits_ms: Vec<u64>,
 }
 
 impl MockExecutor {
@@ -228,6 +343,16 @@ impl MockExecutor {
 
     pub fn fail_probe_on(mut self, id: impl Into<String>) -> Self {
         self.fail_probe_on.insert(id.into());
+        self
+    }
+
+    pub fn fail_probe_times(mut self, id: impl Into<String>, times: usize) -> Self {
+        self.fail_probe_times.insert(id.into(), times);
+        self
+    }
+
+    pub fn satisfy_on_probe(mut self, id: impl Into<String>, attempt: usize) -> Self {
+        self.satisfy_on_probe.insert(id.into(), attempt);
         self
     }
 
@@ -275,7 +400,19 @@ impl SystemExecutor for MockExecutor {
 
     fn is_satisfied(&mut self, step: &Step) -> Result<bool, ExecutorError> {
         self.calls.push(format!("probe:{}", step.id));
+        let count = {
+            let count = self.probe_counts.entry(step.id.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
         if self.fail_probe_on.contains(&step.id) {
+            return Err(ExecutorError::Simulated(format!("probe {}", step.id)));
+        }
+        if self
+            .fail_probe_times
+            .get(&step.id)
+            .is_some_and(|limit| count <= *limit)
+        {
             return Err(ExecutorError::Simulated(format!("probe {}", step.id)));
         }
         if self.fail_probe_after_run.contains(&step.id) && self.satisfied.contains(&step.id) {
@@ -286,6 +423,9 @@ impl SystemExecutor for MockExecutor {
         }
         if matches!(step.idempotency, IdempotencyCheck::Always) {
             return Ok(false);
+        }
+        if let Some(attempt) = self.satisfy_on_probe.get(&step.id) {
+            return Ok(count >= *attempt);
         }
         Ok(self.satisfied.contains(&step.id))
     }
@@ -309,11 +449,82 @@ impl SystemExecutor for MockExecutor {
 
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError> {
         self.calls.push(format!("rollback:{}", step.id));
+        match step.reversibility() {
+            StepReversibility::ReadOnly => return Ok(()),
+            StepReversibility::Irreversible => {
+                return Err(ExecutorError::IrreversibleStep(step.id.clone()));
+            }
+            StepReversibility::Reversible => {}
+        }
         if self.fail_rollback_on.contains(&step.id) {
             return Err(ExecutorError::Simulated(format!("rollback {}", step.id)));
         }
         self.rolled_back.push(step.id.clone());
         self.satisfied.remove(&step.id);
         Ok(())
+    }
+
+    fn wait_for_retry(&mut self, interval_ms: u64) {
+        self.waits_ms.push(interval_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sudo_command_prefixes_program_and_args() {
+        let args = vec!["inspect".to_string(), "app".to_string()];
+        let (program, prefixed) = command_parts("docker", &args, true);
+        assert_eq!(program, "sudo");
+        assert_eq!(prefixed, vec!["docker", "inspect", "app"]);
+
+        let (program, plain) = command_parts("docker", &args, false);
+        assert_eq!(program, "docker");
+        assert_eq!(plain, args);
+    }
+
+    #[test]
+    fn ownership_labels_must_match_managed_app() {
+        assert!(validate_ownership_labels("caddy", "caddy", "tuxup|caddy").is_ok());
+        assert!(matches!(
+            validate_ownership_labels("caddy", "caddy", "tuxup|other"),
+            Err(ExecutorError::ContainerNotManaged { .. })
+        ));
+        assert!(matches!(
+            validate_ownership_labels("caddy", "caddy", "<no value>|<no value>"),
+            Err(ExecutorError::ContainerNotManaged { .. })
+        ));
+    }
+
+    #[test]
+    fn inspect_failure_distinguishes_missing_from_other_errors() {
+        assert!(handle_inspect_failure("caddy", false, "Error: No such object: caddy", 1).is_ok());
+        assert!(matches!(
+            handle_inspect_failure("caddy", true, "Error: No such object: caddy", 1),
+            Err(ExecutorError::ContainerMissing { .. })
+        ));
+        assert!(matches!(
+            handle_inspect_failure("caddy", false, "Cannot connect to the Docker daemon", 1),
+            Err(ExecutorError::OwnershipCheckFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn local_rollback_rejects_irreversible_steps() {
+        let step = Step::new(
+            "delete",
+            "delete",
+            Action::RemoveFile {
+                path: "/tmp/unused".into(),
+            },
+            IdempotencyCheck::Always,
+        );
+        let mut executor = LocalExecutor::new(true);
+        assert!(matches!(
+            executor.rollback(&step),
+            Err(ExecutorError::IrreversibleStep(_))
+        ));
     }
 }

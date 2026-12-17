@@ -9,7 +9,8 @@ pub mod source;
 pub use error::CatalogError;
 pub use plans::{build_plan, build_uninstall_plan, plan_for, uninstall_plan_for};
 pub use schema::{
-    App, Catalog, Category, Healthcheck, MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
+    App, Catalog, Category, Healthcheck, PortMapping, MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS,
+    SYSTEM_DEPENDENCIES,
 };
 pub use source::{load_file, CatalogSource};
 
@@ -31,7 +32,7 @@ pub fn builtin() -> Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tuxup_core::{Action, IdempotencyCheck};
+    use tuxup_core::{Action, IdempotencyCheck, StepReversibility};
 
     const REQUIRED_APPS: [(&str, &str); 13] = [
         ("tailscale", "networking-access"),
@@ -116,7 +117,7 @@ mod tests {
             let plan = build_plan(app);
             assert!(!plan.steps.is_empty(), "{} install plan empty", app.id);
             assert_eq!(plan.app_id, app.id);
-            let uninstall = build_uninstall_plan(app);
+            let uninstall = build_uninstall_plan(app).unwrap();
             assert!(
                 !uninstall.steps.is_empty(),
                 "{} uninstall plan empty",
@@ -176,8 +177,10 @@ mod tests {
                     expected,
                 } => {
                     assert_eq!(program, "docker");
-                    assert_eq!(expected, "true");
-                    assert!(args.iter().any(|arg| arg == "{{.State.Running}}"));
+                    assert_eq!(expected, &format!("true|tuxup|{}", app.id));
+                    assert!(args.iter().any(|arg| arg.contains("{{.State.Running}}")
+                        && arg.contains("managed-by")
+                        && arg.contains("tuxup.app")));
                     assert!(args.iter().any(|arg| arg == &app.id));
                 }
                 other => panic!("unexpected install idempotency: {other:?}"),
@@ -213,6 +216,113 @@ mod tests {
                 }
                 other => panic!("unexpected healthcheck action: {other:?}"),
             }
+            assert!(step.read_only);
+            assert_eq!(step.reversibility(), StepReversibility::ReadOnly);
+            let retry = step.retry.expect("healthcheck retry policy");
+            assert_eq!(
+                retry.interval_ms,
+                u64::from(healthcheck.interval_seconds) * 1000
+            );
+            assert_eq!(retry.attempts(), 5);
         }
+    }
+    #[test]
+    fn plans_guard_container_ownership_before_mutations() {
+        let catalog = builtin();
+        for app in &catalog.apps {
+            let plan = build_plan(app);
+            assert_eq!(plan.steps[0].id, format!("guard-{}", app.id));
+            assert_eq!(plan.steps[0].reversibility(), StepReversibility::ReadOnly);
+            match &plan.steps[0].action {
+                Action::CheckContainerOwnership {
+                    container,
+                    app_id,
+                    require_exists,
+                    ..
+                } => {
+                    assert_eq!(container, &app.id);
+                    assert_eq!(app_id, &app.id);
+                    assert!(!require_exists);
+                }
+                other => panic!("unexpected install guard: {other:?}"),
+            }
+
+            let uninstall = build_uninstall_plan(app).unwrap();
+            assert_eq!(uninstall.steps[0].id, format!("guard-uninstall-{}", app.id));
+            match &uninstall.steps[0].action {
+                Action::CheckContainerOwnership {
+                    container,
+                    app_id,
+                    require_exists,
+                    ..
+                } => {
+                    assert_eq!(container, &app.id);
+                    assert_eq!(app_id, &app.id);
+                    assert!(require_exists);
+                }
+                other => panic!("unexpected uninstall guard: {other:?}"),
+            }
+            for step in &uninstall.steps[1..] {
+                assert_eq!(step.reversibility(), StepReversibility::Irreversible);
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_port_mappings_use_explicit_container_ports() {
+        let catalog = builtin();
+        let expected = [
+            ("wordpress", PortMapping::new(8080, 80), "8080:80"),
+            ("vaultwarden", PortMapping::new(8222, 80), "8222:80"),
+            ("dozzle", PortMapping::new(9999, 8080), "9999:8080"),
+            ("filebrowser", PortMapping::new(8081, 80), "8081:80"),
+        ];
+        for (app_id, mapping, rendered) in expected {
+            let app = catalog.app(app_id).unwrap();
+            assert!(
+                app.ports.contains(&mapping),
+                "{app_id} should map {rendered}"
+            );
+            let plan = build_plan(app);
+            let install = plan
+                .steps
+                .iter()
+                .find(|step| step.id == format!("install-{app_id}"))
+                .unwrap();
+            match &install.action {
+                Action::Command { args, .. } => {
+                    assert!(
+                        args.windows(2).any(|pair| pair == ["-p", rendered]),
+                        "{app_id} install args missing -p {rendered}: {args:?}"
+                    );
+                }
+                other => panic!("unexpected install action: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn empty_uninstall_actions_are_rejected() {
+        let mut app = builtin().app("caddy").unwrap().clone();
+        app.uninstall.clear();
+        assert!(matches!(
+            build_uninstall_plan(&app),
+            Err(CatalogError::EmptyUninstallPlan(_))
+        ));
+    }
+
+    #[test]
+    fn cloudflared_healthcheck_checks_running_state() {
+        let catalog = builtin();
+        let healthcheck = catalog
+            .app("cloudflared")
+            .unwrap()
+            .healthcheck
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            healthcheck.command,
+            "test \"$(docker inspect -f '{{.State.Running}}' cloudflared)\" = \"true\""
+        );
     }
 }

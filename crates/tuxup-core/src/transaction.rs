@@ -1,7 +1,7 @@
 use serde::Serialize;
 
-use crate::action::{IdempotencyCheck, Step};
-use crate::error::CoreError;
+use crate::action::{IdempotencyCheck, Step, StepReversibility};
+use crate::error::{CoreError, ExecutorError};
 use crate::executor::SystemExecutor;
 use crate::os::ExecutionGate;
 use crate::plan::{ChangePreview, Plan, StepPreview};
@@ -135,6 +135,11 @@ pub fn apply(
     let mut applied: Vec<&Step> = Vec::new();
 
     for step in &plan.steps {
+        // Verification-only probes are evaluated after all mutations, with
+        // their bounded retry policy, instead of rolling back mid-apply.
+        if step.read_only && step.retry.is_some() {
+            continue;
+        }
         match executor.is_satisfied(step) {
             Ok(true) => {
                 skipped.push(step.id.clone());
@@ -228,6 +233,17 @@ fn compensate(
     let mut rollback_errors = Vec::new();
 
     for step in applied.iter().rev() {
+        match step.reversibility() {
+            StepReversibility::ReadOnly => continue,
+            StepReversibility::Irreversible => {
+                rollback_errors.push(StepFailure {
+                    step_id: step.id.clone(),
+                    message: ExecutorError::IrreversibleStep(step.id.clone()).to_string(),
+                });
+                continue;
+            }
+            StepReversibility::Reversible => {}
+        }
         match executor.rollback(step) {
             Ok(()) => rolled_back.push(step.id.clone()),
             Err(source) => rollback_errors.push(StepFailure {
@@ -237,7 +253,10 @@ fn compensate(
         }
     }
 
-    let status = if applied.is_empty() {
+    let has_mutations = applied
+        .iter()
+        .any(|step| step.reversibility() != StepReversibility::ReadOnly);
+    let status = if !has_mutations {
         ApplyStatus::Failed
     } else if rollback_errors.is_empty() {
         ApplyStatus::RolledBack
@@ -269,12 +288,7 @@ pub fn verify(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<VerifyRe
         let ok = if matches!(step.idempotency, IdempotencyCheck::Always) {
             true
         } else {
-            executor
-                .is_satisfied(step)
-                .map_err(|source| CoreError::StepFailed {
-                    step: step.id.clone(),
-                    source,
-                })?
+            verify_step(step, executor)?
         };
         checks.push(VerifyCheck {
             step_id: step.id.clone(),
@@ -287,6 +301,30 @@ pub fn verify(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<VerifyRe
         ok,
         checks,
     })
+}
+
+fn verify_step(step: &Step, executor: &mut dyn SystemExecutor) -> Result<bool, CoreError> {
+    let attempts = step.retry.map(|retry| retry.attempts()).unwrap_or(1);
+    let interval_ms = step.retry.map(|retry| retry.interval_ms).unwrap_or(0);
+
+    for attempt in 1..=attempts {
+        match executor.is_satisfied(step) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(source) => {
+                if attempt == attempts {
+                    return Err(CoreError::StepFailed {
+                        step: step.id.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        if attempt < attempts {
+            executor.wait_for_retry(interval_ms);
+        }
+    }
+    Ok(false)
 }
 
 /// Roll back steps in reverse order.
@@ -304,6 +342,10 @@ pub fn rollback(
     let mut errors = Vec::new();
 
     for step in plan.steps.iter().rev() {
+        if step.reversibility() == StepReversibility::ReadOnly {
+            skipped.push(step.id.clone());
+            continue;
+        }
         let needs_rollback = if matches!(step.idempotency, IdempotencyCheck::Always) {
             true
         } else if dry_run {
@@ -327,6 +369,13 @@ pub fn rollback(
         }
         if dry_run {
             rolled_back.push(step.id.clone());
+            continue;
+        }
+        if step.reversibility() == StepReversibility::Irreversible {
+            errors.push(StepFailure {
+                step_id: step.id.clone(),
+                message: ExecutorError::IrreversibleStep(step.id.clone()).to_string(),
+            });
             continue;
         }
         match executor.rollback(step) {
@@ -364,7 +413,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::action::{Action, IdempotencyCheck, Step};
+    use crate::action::{Action, IdempotencyCheck, Step, VerifyRetry};
     use crate::executor::{LocalExecutor, MockExecutor};
     use crate::os::OsInfo;
 
@@ -757,5 +806,157 @@ mod tests {
         let report = verify(&plan, &mut executor).unwrap();
         assert!(!report.ok);
         assert_eq!(report.checks.len(), 2);
+    }
+    fn health_step(id: &str, interval_seconds: u32) -> Step {
+        Step::new(
+            id,
+            "healthcheck",
+            Action::Command {
+                program: "true".to_string(),
+                args: vec![],
+                sudo: false,
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "true".to_string(),
+                args: vec![],
+            },
+        )
+        .with_read_only()
+        .with_verify_retry(VerifyRetry::from_interval_seconds(interval_seconds))
+    }
+
+    #[test]
+    fn verify_retries_transient_probe_failures_then_succeeds() {
+        let plan = Plan::new("retry", "Retry", vec![health_step("health", 30)]);
+        let mut executor = MockExecutor::new().satisfy_on_probe("health", 3);
+        let report = verify(&plan, &mut executor).unwrap();
+        assert!(report.ok);
+        let probes = executor
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "probe:health")
+            .count();
+        assert_eq!(probes, 3);
+        assert_eq!(executor.waits_ms, vec![30_000, 30_000]);
+    }
+
+    #[test]
+    fn verify_retry_attempts_are_bounded() {
+        let plan = Plan::new("retry", "Retry", vec![health_step("health", 5)]);
+        let mut executor = MockExecutor::new();
+        let report = verify(&plan, &mut executor).unwrap();
+        assert!(!report.ok);
+        let probes = executor
+            .calls
+            .iter()
+            .filter(|call| call.as_str() == "probe:health")
+            .count();
+        assert_eq!(probes, 5);
+        assert_eq!(executor.waits_ms, vec![5_000, 5_000, 5_000, 5_000]);
+    }
+
+    #[test]
+    fn apply_defers_verification_only_steps_until_verify() {
+        let plan = Plan::new(
+            "retry",
+            "Retry",
+            vec![step("install"), health_step("health", 30)],
+        );
+        let mut executor = MockExecutor::new().satisfy_on_probe("health", 2);
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::Applied);
+        assert_eq!(report.executed, vec!["install"]);
+        assert!(report.verify.as_ref().unwrap().ok);
+        assert!(!executor.calls.iter().any(|call| call == "run:health"));
+        assert_eq!(executor.waits_ms, vec![30_000]);
+    }
+
+    #[test]
+    fn irreversible_step_never_reports_rolled_back() {
+        let plan = Plan::new(
+            "irreversible",
+            "Irreversible",
+            vec![
+                Step::new(
+                    "irreversible",
+                    "irreversible",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::Always,
+                ),
+                step("boom"),
+            ],
+        );
+        let mut executor = MockExecutor::new().fail_on("boom");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert_eq!(report.executed, vec!["irreversible"]);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert_eq!(report.rollback_errors[0].step_id, "irreversible");
+        assert!(report.rollback_errors[0].message.contains("irreversible"));
+    }
+
+    #[test]
+    fn local_executor_keeps_irreversible_mutation_on_compensation() {
+        let path = temp_marker("irreversible-file");
+        let plan = Plan::new(
+            "local-irreversible",
+            "Local Irreversible",
+            vec![
+                Step::new(
+                    "write",
+                    "write file",
+                    Action::WriteFile {
+                        path: path.clone(),
+                        contents: "keep".to_string(),
+                    },
+                    IdempotencyCheck::FileExists { path: path.clone() },
+                ),
+                Step::new(
+                    "fail",
+                    "failing command",
+                    Action::Command {
+                        program: "sh".to_string(),
+                        args: vec!["-c".to_string(), "exit 1".to_string()],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::FileExists {
+                        path: temp_marker("never"),
+                    },
+                ),
+            ],
+        );
+        let mut executor = LocalExecutor::new(false);
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert!(path.exists(), "irreversible write must not be undone");
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn explicit_rollback_reports_irreversible_steps() {
+        let plan = Plan::new(
+            "uninstall",
+            "Uninstall",
+            vec![Step::new(
+                "delete",
+                "delete",
+                Action::RemoveDir {
+                    path: PathBuf::from("/tmp/unused"),
+                },
+                IdempotencyCheck::Always,
+            )],
+        );
+        let mut executor = MockExecutor::new();
+        let report = rollback(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, RollbackStatus::Failed);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].message.contains("irreversible"));
     }
 }

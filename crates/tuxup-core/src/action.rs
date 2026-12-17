@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Upper bound on re-evaluation probes for one verified step.
+pub const VERIFY_RETRY_MAX_ATTEMPTS: u32 = 5;
+
 /// A single executable action performed by a [`crate::SystemExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -24,12 +27,25 @@ pub enum Action {
     RemoveDir {
         path: PathBuf,
     },
+    CheckContainerOwnership {
+        container: String,
+        app_id: String,
+        #[serde(default)]
+        sudo: bool,
+        #[serde(default)]
+        require_exists: bool,
+    },
 }
 
 impl Action {
     /// Whether this action requires elevated privileges.
     pub fn requires_sudo(&self) -> bool {
-        matches!(self, Action::Command { sudo: true, .. })
+        match self {
+            Action::Command { sudo, .. } | Action::CheckContainerOwnership { sudo, .. } => *sudo,
+            Action::WriteFile { .. } | Action::RemoveFile { .. } | Action::RemoveDir { .. } => {
+                false
+            }
+        }
     }
 }
 
@@ -53,6 +69,12 @@ impl fmt::Display for Action {
             Action::WriteFile { path, .. } => write!(f, "write {}", path.display()),
             Action::RemoveFile { path } => write!(f, "remove file {}", path.display()),
             Action::RemoveDir { path } => write!(f, "remove dir {}", path.display()),
+            Action::CheckContainerOwnership {
+                container, app_id, ..
+            } => write!(
+                f,
+                "verify container `{container}` is managed by tuxup for `{app_id}`"
+            ),
         }
     }
 }
@@ -81,6 +103,46 @@ pub enum IdempotencyCheck {
     },
 }
 
+/// Bounded retry policy for post-apply verification probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRetry {
+    pub interval_ms: u64,
+    pub max_attempts: u32,
+}
+
+impl VerifyRetry {
+    pub fn new(interval_ms: u64, max_attempts: u32) -> Self {
+        Self {
+            interval_ms,
+            max_attempts: max_attempts.clamp(1, VERIFY_RETRY_MAX_ATTEMPTS),
+        }
+    }
+
+    /// Derive a bounded retry policy from a catalog healthcheck interval.
+    pub fn from_interval_seconds(interval_seconds: u32) -> Self {
+        Self::new(
+            u64::from(interval_seconds).saturating_mul(1000),
+            VERIFY_RETRY_MAX_ATTEMPTS,
+        )
+    }
+
+    pub fn attempts(&self) -> u32 {
+        self.max_attempts.clamp(1, VERIFY_RETRY_MAX_ATTEMPTS)
+    }
+}
+
+/// How a step may be reversed during compensation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepReversibility {
+    /// The step only inspects state and has nothing to undo.
+    ReadOnly,
+    /// The step declares an explicit rollback action.
+    Reversible,
+    /// The step mutates state and cannot be safely undone automatically.
+    Irreversible,
+}
+
 /// A deterministic unit of work in a [`crate::Plan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -88,10 +150,14 @@ pub struct Step {
     pub description: String,
     #[serde(default)]
     pub sudo: bool,
+    #[serde(default)]
+    pub read_only: bool,
     pub action: Action,
     pub idempotency: IdempotencyCheck,
     #[serde(default)]
     pub rollback: Option<Action>,
+    #[serde(default)]
+    pub retry: Option<VerifyRetry>,
 }
 
 impl Step {
@@ -102,18 +168,41 @@ impl Step {
         idempotency: IdempotencyCheck,
     ) -> Self {
         let sudo = action.requires_sudo();
+        let read_only = matches!(action, Action::CheckContainerOwnership { .. });
         Self {
             id: id.into(),
             description: description.into(),
             sudo,
+            read_only,
             action,
             idempotency,
             rollback: None,
+            retry: None,
         }
     }
 
     pub fn with_rollback(mut self, rollback: Action) -> Self {
         self.rollback = Some(rollback);
         self
+    }
+
+    pub fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub fn with_verify_retry(mut self, retry: VerifyRetry) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+
+    pub fn reversibility(&self) -> StepReversibility {
+        if self.read_only || matches!(self.action, Action::CheckContainerOwnership { .. }) {
+            StepReversibility::ReadOnly
+        } else if self.rollback.is_some() {
+            StepReversibility::Reversible
+        } else {
+            StepReversibility::Irreversible
+        }
     }
 }

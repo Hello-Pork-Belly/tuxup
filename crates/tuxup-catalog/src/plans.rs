@@ -1,4 +1,4 @@
-use tuxup_core::{Action, IdempotencyCheck, Plan, Step};
+use tuxup_core::{Action, IdempotencyCheck, Plan, Step, VerifyRetry};
 
 use crate::error::CatalogError;
 use crate::schema::{App, Catalog};
@@ -6,6 +6,17 @@ use crate::schema::{App, Catalog};
 /// Build the deterministic install plan for a catalog application.
 pub fn build_plan(app: &App) -> Plan {
     let mut steps = Vec::new();
+    steps.push(Step::new(
+        format!("guard-{}", app.id),
+        format!("Verify {} is not an unmanaged container", app.name),
+        Action::CheckContainerOwnership {
+            container: app.id.clone(),
+            app_id: app.id.clone(),
+            sudo: app.sudo,
+            require_exists: false,
+        },
+        IdempotencyCheck::Always,
+    ));
 
     let mut args = vec![
         "run".to_string(),
@@ -21,7 +32,7 @@ pub fn build_plan(app: &App) -> Plan {
     ];
     for port in &app.ports {
         args.push("-p".to_string());
-        args.push(format!("{port}:{port}"));
+        args.push(format!("{}:{}", port.host, port.container));
     }
     for volume in &app.volumes {
         args.push("-v".to_string());
@@ -34,10 +45,10 @@ pub fn build_plan(app: &App) -> Plan {
         args: vec![
             "inspect".to_string(),
             "-f".to_string(),
-            "{{.State.Running}}".to_string(),
+            "{{.State.Running}}|{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}".to_string(),
             app.id.clone(),
         ],
-        expected: "true".to_string(),
+        expected: format!("true|tuxup|{}", app.id),
     };
 
     let install = Step::new(
@@ -62,25 +73,51 @@ pub fn build_plan(app: &App) -> Plan {
             program: "sh".to_string(),
             args: vec!["-c".to_string(), healthcheck.command.clone()],
         };
-        steps.push(Step::new(
-            format!("healthcheck-{}", app.id),
-            format!("Verify {} healthcheck", app.name),
-            Action::Command {
-                program: "sh".to_string(),
-                args: vec!["-c".to_string(), healthcheck.command.clone()],
-                sudo: app.sudo,
-            },
-            probe,
-        ));
+        steps.push(
+            Step::new(
+                format!("healthcheck-{}", app.id),
+                format!("Verify {} healthcheck", app.name),
+                Action::Command {
+                    program: "sh".to_string(),
+                    args: vec!["-c".to_string(), healthcheck.command.clone()],
+                    sudo: app.sudo,
+                },
+                probe,
+            )
+            .with_read_only()
+            .with_verify_retry(VerifyRetry::from_interval_seconds(
+                healthcheck.interval_seconds,
+            )),
+        );
     }
 
     Plan::new(app.id.clone(), app.name.clone(), steps)
 }
 
 /// Build the clean uninstall plan declared by a catalog application.
-pub fn build_uninstall_plan(app: &App) -> Plan {
-    let mut steps = Vec::with_capacity(app.uninstall.len());
-    for (index, command) in app.uninstall.iter().enumerate() {
+pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
+    let commands: Vec<&String> = app
+        .uninstall
+        .iter()
+        .filter(|command| !command.trim().is_empty())
+        .collect();
+    if commands.is_empty() {
+        return Err(CatalogError::EmptyUninstallPlan(app.id.clone()));
+    }
+
+    let mut steps = Vec::with_capacity(commands.len() + 1);
+    steps.push(Step::new(
+        format!("guard-uninstall-{}", app.id),
+        format!("Verify {} container ownership before uninstall", app.name),
+        Action::CheckContainerOwnership {
+            container: app.id.clone(),
+            app_id: app.id.clone(),
+            sudo: app.sudo,
+            require_exists: true,
+        },
+        IdempotencyCheck::Always,
+    ));
+    for (index, command) in commands.into_iter().enumerate() {
         let mut parts = command.split_whitespace();
         let program = parts.next().unwrap_or_default().to_string();
         let args: Vec<String> = parts.map(ToString::to_string).collect();
@@ -95,7 +132,11 @@ pub fn build_uninstall_plan(app: &App) -> Plan {
             IdempotencyCheck::Always,
         ));
     }
-    Plan::new(format!("{}-uninstall", app.id), app.name.clone(), steps)
+    Ok(Plan::new(
+        format!("{}-uninstall", app.id),
+        app.name.clone(),
+        steps,
+    ))
 }
 
 /// Resolve an app id to a plan, failing clearly when unknown.
@@ -111,5 +152,5 @@ pub fn uninstall_plan_for(catalog: &Catalog, app_id: &str) -> Result<Plan, Catal
     let app = catalog
         .app(app_id)
         .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()))?;
-    Ok(build_uninstall_plan(app))
+    build_uninstall_plan(app)
 }

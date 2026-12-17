@@ -467,7 +467,9 @@ mod tests {
     #[test]
     fn status_includes_installed_apps_without_errors() {
         let mut state = StateFile::new();
-        state.record_app("caddy", "plan-caddy", vec!["install-caddy".to_string()]);
+        state
+            .record_app("caddy", "plan-caddy", vec!["install-caddy".to_string()])
+            .unwrap();
         let payload = build_status_payload(
             Path::new("/tmp/state.json"),
             Ok(state),

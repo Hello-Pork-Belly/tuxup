@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CatalogError;
 
@@ -26,6 +28,102 @@ pub struct Category {
     pub name: String,
 }
 
+/// Host-to-container TCP port mapping.
+///
+/// TOML accepts either an integer shorthand (`8080` maps `8080:8080`) or an
+/// explicit `"host:container"` string. Serialization uses the shorthand when
+/// both ports match so existing catalog files remain concise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMapping {
+    pub host: u16,
+    pub container: u16,
+}
+
+impl PortMapping {
+    pub fn new(host: u16, container: u16) -> Self {
+        Self { host, container }
+    }
+}
+
+impl fmt::Display for PortMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.host, self.container)
+    }
+}
+
+impl Serialize for PortMapping {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.host == self.container {
+            serializer.serialize_u16(self.host)
+        } else {
+            serializer.serialize_str(&self.to_string())
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PortMapping {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PortMappingVisitor;
+
+        impl Visitor<'_> for PortMappingVisitor {
+            type Value = PortMapping;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a port integer or a \"host:container\" port string")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let port = u16::try_from(value)
+                    .map_err(|_| E::custom(format!("port {value} is outside 0..=65535")))?;
+                Ok(PortMapping::new(port, port))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let port = u16::try_from(value)
+                    .map_err(|_| E::custom(format!("port {value} is outside 0..=65535")))?;
+                Ok(PortMapping::new(port, port))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let (host, container) = value.split_once(':').ok_or_else(|| {
+                    E::custom(format!(
+                        "port `{value}` must be an integer or use host:container form"
+                    ))
+                })?;
+                if container.contains(':') {
+                    return Err(E::custom(format!(
+                        "port `{value}` must contain exactly one colon"
+                    )));
+                }
+                let host = host
+                    .parse::<u16>()
+                    .map_err(|_| E::custom(format!("invalid host port in `{value}`")))?;
+                let container = container
+                    .parse::<u16>()
+                    .map_err(|_| E::custom(format!("invalid container port in `{value}`")))?;
+                Ok(PortMapping::new(host, container))
+            }
+        }
+
+        deserializer.deserialize_any(PortMappingVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct App {
     pub id: String,
@@ -37,7 +135,7 @@ pub struct App {
     pub ram_note: Option<String>,
     pub supported_os: Vec<String>,
     #[serde(default)]
-    pub ports: Vec<u16>,
+    pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub volumes: Vec<String>,
     #[serde(default)]
@@ -165,13 +263,19 @@ impl Catalog {
                 }
             }
 
-            let mut seen_ports = BTreeSet::new();
+            let mut seen_host_ports = BTreeSet::new();
             for port in &app.ports {
-                if *port == 0 {
-                    errors.push(format!("app `{}` declares invalid port 0", app.id));
+                if port.host == 0 || port.container == 0 {
+                    errors.push(format!(
+                        "app `{}` declares invalid port mapping {} (ports must be nonzero)",
+                        app.id, port
+                    ));
                 }
-                if !seen_ports.insert(*port) {
-                    errors.push(format!("app `{}` declares duplicate port {}", app.id, port));
+                if !seen_host_ports.insert(port.host) {
+                    errors.push(format!(
+                        "app `{}` declares duplicate host port {}",
+                        app.id, port.host
+                    ));
                 }
             }
 
@@ -308,7 +412,7 @@ mod tests {
             ram_mib: 128,
             ram_note: None,
             supported_os: vec!["debian-12".to_string()],
-            ports: vec![8080],
+            ports: vec![PortMapping::new(8080, 8080)],
             volumes: vec!["/tmp/a:/data".to_string()],
             dependencies: vec!["docker".to_string()],
             healthcheck: Some(Healthcheck {
@@ -440,5 +544,68 @@ mod tests {
                 "interval {interval}"
             );
         }
+    }
+    #[test]
+    fn port_mappings_accept_integer_and_host_container_forms() {
+        #[derive(Debug, Deserialize)]
+        struct Holder {
+            port: PortMapping,
+        }
+
+        let shorthand: Holder = toml::from_str("port = 8080").unwrap();
+        assert_eq!(shorthand.port, PortMapping::new(8080, 8080));
+
+        let explicit: Holder = toml::from_str("port = \"8080:80\"").unwrap();
+        assert_eq!(explicit.port, PortMapping::new(8080, 80));
+
+        for bad in [
+            "port = \"8080\"",
+            "port = \"a:80\"",
+            "port = \"80:a\"",
+            "port = \"80:81:82\"",
+            "port = -1",
+            "port = 70000",
+        ] {
+            assert!(
+                toml::from_str::<Holder>(bad).is_err(),
+                "port mapping should be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_mappings_serialize_compactly() {
+        #[derive(Debug, Serialize)]
+        struct Holder {
+            port: PortMapping,
+        }
+
+        let shorthand = toml::to_string(&Holder {
+            port: PortMapping::new(8080, 8080),
+        })
+        .unwrap();
+        assert!(shorthand.contains("port = 8080"), "{shorthand}");
+
+        let explicit = toml::to_string(&Holder {
+            port: PortMapping::new(8080, 80),
+        })
+        .unwrap();
+        assert!(explicit.contains("port = \"8080:80\""), "{explicit}");
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_host_port_mappings() {
+        let mut app = base_app("demo", "web");
+        app.ports = vec![PortMapping::new(8080, 80), PortMapping::new(8080, 81)];
+        let catalog = base_catalog(vec![app.clone()]);
+        assert!(catalog.validate().is_err());
+
+        app.ports = vec![PortMapping::new(0, 80)];
+        let catalog = base_catalog(vec![app.clone()]);
+        assert!(catalog.validate().is_err());
+
+        app.ports = vec![PortMapping::new(80, 0)];
+        let catalog = base_catalog(vec![app]);
+        assert!(catalog.validate().is_err());
     }
 }

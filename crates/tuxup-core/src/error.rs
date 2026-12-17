@@ -19,6 +19,20 @@ pub enum ExecutorError {
     },
     #[error("simulated failure for step `{0}`")]
     Simulated(String),
+    #[error("container `{container}` does not exist")]
+    ContainerMissing { container: String },
+    #[error(
+        "container `{container}` is not managed by tuxup for `{expected_app}` (labels: `{labels}`)"
+    )]
+    ContainerNotManaged {
+        container: String,
+        expected_app: String,
+        labels: String,
+    },
+    #[error("failed to inspect container `{container}`: {message}")]
+    OwnershipCheckFailed { container: String, message: String },
+    #[error("step `{0}` is irreversible and cannot be rolled back")]
+    IrreversibleStep(String),
 }
 
 /// Errors surfaced by the core crate.

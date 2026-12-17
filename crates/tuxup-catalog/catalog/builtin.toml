@@ -60,7 +60,7 @@ ports = []
 volumes = ["/var/lib/tuxup/cloudflared:/etc/cloudflared"]
 dependencies = ["docker"]
 image = "cloudflare/cloudflared:latest"
-healthcheck = { command = "docker exec cloudflared cloudflared --version", interval_seconds = 60 }
+healthcheck = { command = "test \"$(docker inspect -f '{{.State.Running}}' cloudflared)\" = \"true\"", interval_seconds = 60 }
 uninstall = ["docker rm -f cloudflared", "rm -rf /var/lib/tuxup/cloudflared"]
 
 [[apps]]
@@ -70,7 +70,7 @@ description = "Self-hosted publishing platform with a MariaDB backend."
 category = "web-sites"
 ram_mib = 512
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8080]
+ports = ["8080:80"]
 volumes = ["/var/lib/tuxup/wordpress/html:/var/www/html"]
 dependencies = ["docker"]
 image = "wordpress:latest"
@@ -100,7 +100,7 @@ description = "Lightweight Bitwarden-compatible password manager server."
 category = "web-sites"
 ram_mib = 256
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8222]
+ports = ["8222:80"]
 volumes = ["/var/lib/tuxup/vaultwarden:/data"]
 dependencies = ["docker"]
 image = "vaultwarden/server:latest"
@@ -142,7 +142,7 @@ description = "Real-time container log viewer in the browser."
 category = "ops-automation"
 ram_mib = 64
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [9999]
+ports = ["9999:8080"]
 volumes = ["/var/run/docker.sock:/var/run/docker.sock:ro"]
 dependencies = ["docker"]
 image = "amir20/dozzle:latest"
@@ -199,7 +199,7 @@ description = "Web-based file manager for browsing and sharing server files."
 category = "media-cloud"
 ram_mib = 128
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8081]
+ports = ["8081:80"]
 volumes = ["/var/lib/tuxup/filebrowser/db:/database", "/var/lib/tuxup/filebrowser/files:/srv"]
 dependencies = ["docker"]
 image = "filebrowser/filebrowser:latest"

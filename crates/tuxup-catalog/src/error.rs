@@ -20,4 +20,6 @@ pub enum CatalogError {
     RemoteFetchUnsupported(String),
     #[error("application `{0}` was not found in the catalog")]
     UnknownApp(String),
+    #[error("application `{0}` declares no uninstall actions")]
+    EmptyUninstallPlan(String),
 }

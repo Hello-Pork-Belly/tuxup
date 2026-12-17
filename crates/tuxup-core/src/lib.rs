@@ -10,12 +10,14 @@ pub mod plan;
 pub mod state;
 pub mod transaction;
 
-pub use action::{Action, IdempotencyCheck, Step};
+pub use action::{
+    Action, IdempotencyCheck, Step, StepReversibility, VerifyRetry, VERIFY_RETRY_MAX_ATTEMPTS,
+};
 pub use error::{CoreError, ExecutorError};
 pub use executor::{LocalExecutor, MockExecutor, SystemExecutor};
 pub use os::{detect_current, ExecutionGate, OsInfo, SupportedOs};
 pub use plan::{ChangePreview, Plan, StepPreview};
-pub use state::{InstalledApp, StateFile};
+pub use state::{InstalledApp, StateFile, StateLock};
 pub use transaction::{
     apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, RollbackStatus,
     StepFailure, VerifyCheck, VerifyReport,

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +12,79 @@ use crate::error::CoreError;
 pub const STATE_VERSION: u32 = 1;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusive advisory lock guarding a state file mutation sequence.
+///
+/// The lock file is created with `create_new` so concurrent tuxup processes
+/// fail closed rather than racing read-modify-write cycles. Dropping the lock
+/// removes the file.
+#[derive(Debug)]
+pub struct StateLock {
+    path: PathBuf,
+}
+
+impl StateLock {
+    pub fn acquire(state_path: &Path) -> Result<Self, CoreError> {
+        let parent = state_parent(state_path);
+        std::fs::create_dir_all(parent)
+            .map_err(|err| CoreError::State(format!("create {}: {err}", parent.display())))?;
+        let lock_path = lock_path_for(state_path);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(CoreError::State(format!(
+                    "state is locked at {} by another tuxup process; wait for it to finish or remove the stale lock if no other process is running",
+                    lock_path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CoreError::State(format!(
+                    "create state lock {}: {err}",
+                    lock_path.display()
+                )));
+            }
+        };
+
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(std::process::id().to_string().as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()
+        })();
+        if let Err(err) = write_result {
+            drop(file);
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(CoreError::State(format!(
+                "write state lock {}: {err}",
+                lock_path.display()
+            )));
+        }
+        Ok(Self { path: lock_path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn state_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn lock_path_for(state_path: &Path) -> PathBuf {
+    state_parent(state_path).join("state.lock")
+}
 
 /// Persisted record of an installed application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +168,11 @@ impl StateFile {
                     "state entry `{key}` has an empty plan_id"
                 )));
             }
+            if app.steps.is_empty() || app.steps.iter().any(|step| step.trim().is_empty()) {
+                return Err(CoreError::State(format!(
+                    "state entry `{key}` must record non-empty step ids"
+                )));
+            }
         }
         Ok(state)
     }
@@ -101,10 +180,7 @@ impl StateFile {
     /// Atomically persist state using a same-directory temp file, `sync_all`
     /// and `rename`, so readers never observe a partially written file.
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = state_parent(path);
         std::fs::create_dir_all(parent)
             .map_err(|err| CoreError::State(format!("create {}: {err}", parent.display())))?;
 
@@ -121,8 +197,11 @@ impl StateFile {
             now_nanos()
         ));
 
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp_path)?;
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(raw.as_bytes())?;
             file.write_all(b"\n")?;
             file.sync_all()?;
@@ -143,6 +222,13 @@ impl StateFile {
                 path.display()
             )));
         }
+        if let Err(err) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            return Err(CoreError::State(format!(
+                "state was replaced at {} but syncing directory {} failed: {err}; recovery may be required",
+                path.display(),
+                parent.display()
+            )));
+        }
         Ok(())
     }
 
@@ -151,17 +237,34 @@ impl StateFile {
         app_id: impl Into<String>,
         plan_id: impl Into<String>,
         steps: Vec<String>,
-    ) {
+    ) -> Result<(), CoreError> {
         let app_id = app_id.into();
+        let plan_id = plan_id.into();
+        if app_id.trim().is_empty() {
+            return Err(CoreError::State(
+                "refusing to record an application with an empty app id".to_string(),
+            ));
+        }
+        if plan_id.trim().is_empty() {
+            return Err(CoreError::State(format!(
+                "refusing to record `{app_id}` without a plan id"
+            )));
+        }
+        if steps.is_empty() || steps.iter().any(|step| step.trim().is_empty()) {
+            return Err(CoreError::State(format!(
+                "refusing to record `{app_id}` without non-empty step ids"
+            )));
+        }
         self.apps.insert(
             app_id.clone(),
             InstalledApp {
                 app_id,
-                plan_id: plan_id.into(),
+                plan_id,
                 steps,
                 installed_at_unix: now_unix(),
             },
         );
+        Ok(())
     }
 
     pub fn remove_app(&mut self, app_id: &str) -> Option<InstalledApp> {
@@ -208,11 +311,13 @@ mod tests {
     fn roundtrip_persistence() {
         let path = temp_path("roundtrip");
         let mut state = StateFile::new();
-        state.record_app(
-            "tailscale",
-            "plan-tailscale",
-            vec!["s1".into(), "s2".into()],
-        );
+        state
+            .record_app(
+                "tailscale",
+                "plan-tailscale",
+                vec!["s1".into(), "s2".into()],
+            )
+            .unwrap();
         state.save(&path).unwrap();
 
         let loaded = StateFile::load(&path).unwrap();
@@ -227,7 +332,9 @@ mod tests {
     #[test]
     fn remove_app_drops_record() {
         let mut state = StateFile::new();
-        state.record_app("caddy", "plan-caddy", vec![]);
+        state
+            .record_app("caddy", "plan-caddy", vec!["s1".into()])
+            .unwrap();
         assert!(state.remove_app("caddy").is_some());
         assert!(!state.is_installed("caddy"));
     }
@@ -247,9 +354,13 @@ mod tests {
         ));
         let path = dir.join("state.json");
         let mut state = StateFile::new();
-        state.record_app("tailscale", "plan-tailscale", vec!["s1".into()]);
+        state
+            .record_app("tailscale", "plan-tailscale", vec!["s1".into()])
+            .unwrap();
         state.save(&path).unwrap();
-        state.record_app("caddy", "plan-caddy", vec![]);
+        state
+            .record_app("caddy", "plan-caddy", vec!["s1".into()])
+            .unwrap();
         state.save(&path).unwrap();
 
         let mut entries: Vec<String> = std::fs::read_dir(&dir)
@@ -287,6 +398,56 @@ mod tests {
 
         std::fs::write(&path, "{not json").unwrap();
         assert!(StateFile::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn record_app_rejects_empty_records() {
+        let mut state = StateFile::new();
+        assert!(state.record_app("caddy", "plan-caddy", vec![]).is_err());
+        assert!(state
+            .record_app("caddy", "plan-caddy", vec![" ".into()])
+            .is_err());
+        assert!(state
+            .record_app("", "plan-caddy", vec!["s1".into()])
+            .is_err());
+        assert!(state.record_app("caddy", "", vec!["s1".into()]).is_err());
+        assert!(!state.is_installed("caddy"));
+    }
+
+    #[test]
+    fn load_rejects_empty_step_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxup-test-empty-steps-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "apps": {"caddy": {"app_id": "caddy", "plan_id": "plan-caddy", "steps": [], "installed_at_unix": 0}}}"#,
+        )
+        .unwrap();
+        assert!(StateFile::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxup-test-lock-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        let path = dir.join("state.json");
+        let lock = StateLock::acquire(&path).unwrap();
+        assert_eq!(lock.path(), dir.join("state.lock"));
+        assert!(path.with_file_name("state.lock").exists());
+        assert!(StateLock::acquire(&path).is_err());
+        drop(lock);
+        assert!(!dir.join("state.lock").exists());
+        let second = StateLock::acquire(&path).unwrap();
+        drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
