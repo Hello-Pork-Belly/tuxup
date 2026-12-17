@@ -117,17 +117,33 @@ pub fn build_restore_plan(
         .unwrap_or(0);
     let base_temp = std::env::temp_dir()
         .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let canon_target = target_dir
-        .canonicalize()
-        .unwrap_or_else(|_| target_dir.to_path_buf());
+        .map_err(|err| CoreError::State(format!("failed to resolve temporary directory: {err}")))?;
+    let canon_target = match target_dir.canonicalize() {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => target_dir.to_path_buf(),
+        Err(err) => {
+            return Err(CoreError::State(format!(
+                "failed to resolve restore target {}: {err}",
+                target_dir.display()
+            )));
+        }
+    };
     let pre_restore_dir = base_temp.join(format!(
         "tuxup-pre-restore-{}-{ts_nanos}-{seq}",
         std::process::id()
     ));
     for managed in ["var/lib/tuxup", "etc/caddy", "opt/tuxup"] {
         let managed_path = canon_target.join(managed);
-        let resolved_managed = managed_path.canonicalize().unwrap_or(managed_path);
+        let resolved_managed = match managed_path.canonicalize() {
+            Ok(p) => p,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => managed_path,
+            Err(err) => {
+                return Err(CoreError::State(format!(
+                    "failed to resolve managed directory {}: {err}",
+                    managed_path.display()
+                )));
+            }
+        };
         if pre_restore_dir.starts_with(&resolved_managed)
             || base_temp.starts_with(&resolved_managed)
         {
@@ -170,7 +186,7 @@ pub fn build_restore_plan(
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "set -eu; tgt=\"$1\"; rdir=\"$2\"; stg=\"$3\"; emp=\"$4\"; umask 077; mkdir \"$rdir\"; chmod 0700 \"$rdir\"; rreal=\"$(cd -P \"$rdir\" && pwd -P)\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do if [ -e \"$tgt/$d\" ]; then dreal=\"$(cd -P \"$tgt/$d\" 2>/dev/null && pwd -P || true)\"; case \"$rreal\" in \"$dreal\"|\"$dreal\"/*) if [ -n \"$dreal\" ]; then echo 'recovery dir inside managed target' >&2; exit 1; fi;; esac; fi; done; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$emp\"; fi".to_string(),
+                    "set -eu; tgt=\"$1\"; rdir=\"$2\"; stg=\"$3\"; emp=\"$4\"; umask 077; mkdir \"$rdir\"; chmod 0700 \"$rdir\"; rreal=\"$(cd -P \"$rdir\" && pwd -P)\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do if [ -d \"$tgt/$d\" ]; then dreal=\"$(cd -P \"$tgt/$d\" && pwd -P)\"; case \"$rreal\" in \"$dreal\"|\"$dreal\"/*) echo 'recovery dir inside managed target' >&2; exit 1;; esac; fi; done; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$emp\"; fi".to_string(),
                     "_".to_string(),
                     target_str.clone(),
                     pre_restore_dir_str.clone(),
@@ -327,6 +343,37 @@ mod tests {
             b"original-state"
         );
         assert!(!managed.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_stage_rejects_preexisting_recovery_dir_collision() {
+        let base =
+            std::env::temp_dir().join(format!("tuxup-restore-collide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("snap.tar.gz");
+        let sha = "c".repeat(64);
+        let plan = build_restore_plan(&archive, &sha, &base).unwrap();
+        let stage_step = plan
+            .steps
+            .iter()
+            .find(|s| s.id == "restore-stage-previous")
+            .unwrap();
+        let Action::Command { program, args, .. } = &stage_step.action else {
+            panic!("expected command action");
+        };
+        let rdir = Path::new(&args[4]);
+        std::fs::create_dir_all(rdir).unwrap();
+        let st = std::process::Command::new(program)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(
+            !st.success(),
+            "must fail closed on pre-existing recovery dir"
+        );
+        let _ = std::fs::remove_dir_all(rdir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
