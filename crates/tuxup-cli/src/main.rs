@@ -101,7 +101,7 @@ enum Commands {
         #[command(subcommand)]
         action: DockerAction,
     },
-    /// Manage declarative Caddy reverse-proxy sites and automatic HTTPS
+    /// Manage Caddy, Nginx, or OpenLiteSpeed reverse-proxy sites and HTTPS
     Proxy {
         #[command(subcommand)]
         action: ProxyAction,
@@ -359,16 +359,11 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
     let gate = ExecutionGate::detect(&supported).map_err(|err| err.to_string())?;
     let report = apply(plan, &mut executor, &gate).map_err(|err| err.to_string())?;
-    if report.status == ApplyStatus::Applied && plan.id.starts_with("proxy-engine-") {
+    if report.status == ApplyStatus::Applied && plan.app_id.starts_with("proxy-engine-") {
         let path = StateFile::default_path();
         let _lock = StateLock::acquire(&path).map_err(|e| e.to_string())?;
         let mut state = StateFile::load(&path).map_err(|e| e.to_string())?;
-        state.proxy_engine = match plan.id.trim_start_matches("proxy-engine-") {
-            "caddy" => Some(ProxyEngine::Caddy),
-            "nginx" => Some(ProxyEngine::Nginx),
-            "ols" => Some(ProxyEngine::Ols),
-            _ => None,
-        };
+        state.proxy_engine = proxy_engine_from_plan_app_id(&plan.app_id);
         state.save(&path).map_err(|e| e.to_string())?;
     }
     if cli.json {
@@ -382,6 +377,15 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
             .unwrap_or_else(|| "execution failed and was rolled back".to_string()));
     }
     Ok(())
+}
+
+fn proxy_engine_from_plan_app_id(app_id: &str) -> Option<ProxyEngine> {
+    match app_id.strip_prefix("proxy-engine-")? {
+        "caddy" => Some(ProxyEngine::Caddy),
+        "nginx" => Some(ProxyEngine::Nginx),
+        "ols" => Some(ProxyEngine::Ols),
+        _ => None,
+    }
 }
 
 fn parse_lang(cli: &Cli) -> Result<Lang, String> {
@@ -466,12 +470,20 @@ fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
         println!("{} ({})", app.name, app.id);
         println!("{}", app.description);
         println!("{}: {} MiB", i18n.t("cli.ram"), app.ram_mib);
-        println!("Category: {}", app.category);
+        println!(
+            "{}: {}",
+            i18n.t("cli.category"),
+            i18n.category_name(&app.category)
+        );
         if let Some(note) = &app.ram_note {
-            println!("RAM note: {note}");
+            println!("{}: {note}", i18n.t("cli.ram_note"));
         }
         if !app.deployment_options.is_empty() {
-            println!("Deployment options: {}", app.deployment_options.join(", "));
+            println!(
+                "{}: {}",
+                i18n.t("cli.deployment_options"),
+                app.deployment_options.join(", ")
+            );
         }
         if let Some(url) = &app.guide_url {
             println!("{}: {url}", i18n.t("cli.guide_url"));
@@ -618,7 +630,8 @@ fn cmd_status(cli: &Cli) -> Result<(), String> {
             "state_path": state_path.display().to_string(),
             "supported_os": SUPPORTED_OS_IDS,
             "detected_os": detected_json,
-            "installed_apps": state.apps.values().collect::<Vec<_>>()
+            "installed_apps": state.apps.values().collect::<Vec<_>>(),
+            "proxy_engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
         });
         print_json(&payload)?;
         return Ok(());
@@ -634,6 +647,14 @@ fn cmd_status(cli: &Cli) -> Result<(), String> {
         Ok(os) => println!("  OS: {}", os.pretty_name()),
         Err(err) => println!("  OS: {err}"),
     }
+    println!(
+        "  {}: {}",
+        i18n.t("cli.proxy_engine"),
+        state
+            .proxy_engine
+            .map(|engine| format!("{engine:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "-".into())
+    );
     if state.apps.is_empty() {
         println!("  {}: -", i18n.t("cli.installed"));
     } else {
@@ -929,6 +950,34 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn proxy_plan_rejects_an_engine_conflict_with_persisted_state() {
+        assert!(build_proxy_engine_plan_with_installed(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Nginx,
+                ..Default::default()
+            },
+            Some(ProxyEngine::Caddy)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proxy_plan_app_id_records_and_persists_primary_engine() {
+        let plan = Plan::new("proxy-engine-nginx", "Install Nginx", Vec::new());
+        assert_eq!(plan.id, "plan-proxy-engine-nginx");
+        let mut state = StateFile::new();
+        state.proxy_engine = proxy_engine_from_plan_app_id(&plan.app_id);
+        let path =
+            std::env::temp_dir().join(format!("tuxup-state-proxy-{}.json", std::process::id()));
+        state.save(&path).unwrap();
+        assert_eq!(
+            StateFile::load(&path).unwrap().proxy_engine,
+            Some(ProxyEngine::Nginx)
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

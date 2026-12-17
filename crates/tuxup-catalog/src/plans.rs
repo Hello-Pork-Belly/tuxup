@@ -276,7 +276,7 @@ pub fn build_compose_plan_with_deployment_option(
         )]));
     }
     let mut compose = if app.id == "wordpress" && selected_option == "openlitespeed-lscache" {
-        format!("services:\n  wordpress:\n    image: wordpress:php8.3-apache\n    container_name: wordpress\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: wordpress\n    mem_limit: {}m\n    environment:\n      WORDPRESS_DB_HOST: mariadb\n      WORDPRESS_DB_NAME: wordpress\n      WORDPRESS_DB_USER: wordpress\n      WORDPRESS_DB_PASSWORD: tuxup-local-change-me\n      WORDPRESS_CONFIG_EXTRA: \"define('WP_CACHE', true);\"\n      LSCACHE_ENABLED: \"true\"\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    depends_on:\n      - mariadb\n  mariadb:\n    image: mariadb:11\n    restart: unless-stopped\n    mem_limit: 512m\n    environment:\n      MARIADB_DATABASE: wordpress\n      MARIADB_USER: wordpress\n      MARIADB_PASSWORD: tuxup-local-change-me\n      MARIADB_ROOT_PASSWORD: tuxup-root-change-me\n    volumes:\n      - /var/lib/tuxup/wordpress/db:/var/lib/mysql\n  openlitespeed:\n    image: litespeedtech/openlitespeed:latest\n    container_name: wordpress-openlitespeed\n    restart: unless-stopped\n    mem_limit: 512m\n    ports:\n      - \"8080:80\"\n    environment:\n      WORDPRESS_UPSTREAM: wordpress:80\n      LSCache: enabled\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/vhosts/localhost/html\n  lscache-setup:\n    image: wordpress:cli\n    depends_on:\n      - wordpress\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    entrypoint: [\"sh\", \"-c\"]\n    command: [\"until wp core is-installed --path=/var/www/html --allow-root; do sleep 5; done; wp plugin install litespeed-cache --activate --path=/var/www/html --allow-root\"]\n", app.ram_mib)
+        format!("services:\n  wordpress:\n    image: wordpress:php8.3-apache\n    container_name: wordpress\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: wordpress\n    mem_limit: {}m\n    environment:\n      WORDPRESS_DB_HOST: mariadb\n      WORDPRESS_DB_NAME: wordpress\n      WORDPRESS_DB_USER: wordpress\n      WORDPRESS_DB_PASSWORD: ${{WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}}\n      WORDPRESS_CONFIG_EXTRA: \"define('WP_CACHE', true);\"\n      LSCACHE_ENABLED: \"true\"\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    depends_on:\n      - mariadb\n  mariadb:\n    image: mariadb:11\n    restart: unless-stopped\n    mem_limit: 512m\n    environment:\n      MARIADB_DATABASE: wordpress\n      MARIADB_USER: wordpress\n      MARIADB_PASSWORD: ${{WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}}\n      MARIADB_ROOT_PASSWORD: ${{MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}}\n    volumes:\n      - /var/lib/tuxup/wordpress/db:/var/lib/mysql\n  openlitespeed:\n    image: litespeedtech/openlitespeed:latest\n    container_name: wordpress-openlitespeed\n    restart: unless-stopped\n    mem_limit: 512m\n    ports:\n      - \"8080:80\"\n    environment:\n      WORDPRESS_UPSTREAM: wordpress:80\n      LSCache: enabled\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/vhosts/localhost/html\n  lscache-setup:\n    image: wordpress:cli\n    mem_limit: 64m\n    depends_on:\n      - wordpress\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    entrypoint: [\"sh\", \"-c\"]\n    command: [\"until wp core is-installed --path=/var/www/html --allow-root; do sleep 5; done; wp plugin install litespeed-cache --activate --path=/var/www/html --allow-root\"]\n", app.ram_mib)
     } else {
         format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
     };
@@ -298,10 +298,22 @@ pub fn build_compose_plan_with_deployment_option(
         }
     }
     if !env_overrides.is_empty() {
-        compose.push_str("    environment:\n");
-        for (k, v) in env_overrides {
-            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-            compose.push_str(&format!("      {k}: \"{escaped}\"\n"));
+        if custom_wordpress_stack {
+            let mut additions = String::new();
+            for (k, v) in env_overrides {
+                let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                additions.push_str(&format!("      {k}: \"{escaped}\"\n"));
+            }
+            compose = compose.replace(
+                "      LSCACHE_ENABLED: \"true\"\n",
+                &format!("      LSCACHE_ENABLED: \"true\"\n{additions}"),
+            );
+        } else {
+            compose.push_str("    environment:\n");
+            for (k, v) in env_overrides {
+                let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                compose.push_str(&format!("      {k}: \"{escaped}\"\n"));
+            }
         }
     }
 
@@ -484,7 +496,7 @@ mod m2_tests {
         let ols = build_compose_plan_with_deployment_option(
             wordpress,
             &[],
-            &[],
+            &[("CUSTOM_SETTING".into(), "enabled".into())],
             None,
             Some("openlitespeed-lscache"),
         )
@@ -502,7 +514,15 @@ mod m2_tests {
         assert!(!content(&default).contains("openlitespeed:"));
         assert!(content(&ols).contains("image: litespeedtech/openlitespeed:latest"));
         assert!(content(&ols).contains("LSCACHE_ENABLED: \"true\""));
+        let ols_compose = content(&ols);
+        let wordpress_service = ols_compose.split("  mariadb:").next().unwrap();
+        assert!(wordpress_service.contains("CUSTOM_SETTING: \"enabled\""));
+        assert!(
+            content(&ols).contains("lscache-setup:\n    image: wordpress:cli\n    mem_limit: 64m")
+        );
         assert!(content(&ols).contains("image: mariadb:11"));
+        assert!(content(&ols).contains("${WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}"));
+        assert!(content(&ols).contains("${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}"));
         assert_ne!(content(&default), content(&ols));
         assert!(build_compose_plan_with_deployment_option(
             wordpress,

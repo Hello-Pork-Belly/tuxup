@@ -456,7 +456,8 @@ fn build_status_payload(
     state_result: Result<StateFile, CoreError>,
     detected_result: Result<SupportedOs, CoreError>,
 ) -> Value {
-    let (installed_apps, state_error): (Vec<Value>, Value) = match state_result {
+    let (installed_apps, state_error, proxy_engine): (Vec<Value>, Value, Value) = match state_result
+    {
         Ok(state) => {
             let installed = state
                 .apps
@@ -470,11 +471,19 @@ fn build_status_payload(
                     })
                 })
                 .collect();
-            (installed, Value::Null)
+            (
+                installed,
+                Value::Null,
+                state
+                    .proxy_engine
+                    .map(|engine| Value::String(format!("{engine:?}").to_ascii_lowercase()))
+                    .unwrap_or(Value::Null),
+            )
         }
         Err(err) => (
             Vec::new(),
             json!({ "kind": "state_error", "message": err.to_string() }),
+            Value::Null,
         ),
     };
 
@@ -498,7 +507,8 @@ fn build_status_payload(
         "detected_os": detected_os,
         "os_error": os_error,
         "state_error": state_error,
-        "installed_apps": installed_apps
+        "installed_apps": installed_apps,
+        "proxy_engine": proxy_engine
     })
 }
 
@@ -583,6 +593,18 @@ mod tests {
                 "tuxup_restore_plan",
             ]
         );
+    }
+
+    #[test]
+    fn proxy_plan_fails_closed_when_persisted_engine_conflicts() {
+        let context = ctx();
+        let mut state = StateFile::new();
+        state.proxy_engine = Some(ProxyEngine::Caddy);
+        state.save(&context.state_path).unwrap();
+        let request = json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": { "name": "tuxup_proxy_plan", "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "localhost:8080", "proxy": "nginx" } } });
+        let response = handle_request(&request, &context).unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let _ = std::fs::remove_file(context.state_path);
     }
 
     #[test]

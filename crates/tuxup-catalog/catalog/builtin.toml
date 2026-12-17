@@ -268,7 +268,7 @@ category = "web-publishing"
 ram_mib = 512
 supported_os = ["debian-12", "ubuntu-24.04"]
 ports = [2368]
-volumes = ["/var/lib/tuxup/ghost:/data"]
+volumes = ["/var/lib/tuxup/ghost:/var/lib/ghost/content"]
 dependencies = ["docker"]
 image = "ghost:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:2368/", interval_seconds = 60 }

@@ -347,7 +347,7 @@ pub fn build_proxy_engine_plan_with_installed(
                 args: vec!["-c".into(), install_cmd.into()],
                 sudo: true,
             },
-            IdempotencyCheck::CommandSucceeds {
+            IdempotencyCheck::CommandOutputEquals {
                 program: "dpkg-query".into(),
                 args: vec![
                     "-W".into(),
@@ -358,6 +358,7 @@ pub fn build_proxy_engine_plan_with_installed(
                         ProxyEngine::Ols => "openlitespeed".into(),
                     },
                 ],
+                expected: "install ok installed".into(),
             },
         )
         .with_rollback(Action::Command {
@@ -421,21 +422,6 @@ pub fn build_proxy_engine_plan_with_installed(
                 }
             };
             let backup = PathBuf::from(format!("{}.tuxup.bak", path.display()));
-            for path in config
-                .certificate_path
-                .iter()
-                .chain(config.private_key_path.iter())
-            {
-                if !path
-                    .to_string_lossy()
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
-                {
-                    return Err(CoreError::State(
-                        "certificate paths contain unsupported characters".into(),
-                    ));
-                }
-            }
             let contents = render_engine_site(config, domain, upstream);
             steps.push(Step::new("proxy-site-snapshot", "Snapshot existing proxy site configuration", Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$p\" ]; then cp -p \"$p\" \"$b\"; else rm -f \"$b\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }, IdempotencyCheck::Always).with_read_only());
             steps.push(Step::new("proxy-site-write", "Write proxy site configuration", Action::WriteFile { path: path.clone(), contents }, IdempotencyCheck::Always).with_rollback(Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$b\" ]; then mv \"$b\" \"$p\"; else rm -f \"$p\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }).with_sudo(true));
@@ -523,7 +509,9 @@ pub fn build_proxy_engine_plan_with_installed(
                             ],
                             sudo: true,
                         },
-                        IdempotencyCheck::Always,
+                        IdempotencyCheck::FileExists {
+                            path: PathBuf::from(&enabled),
+                        },
                     )
                     .with_rollback(Action::Command {
                         program: "rm".into(),
@@ -794,12 +782,12 @@ mod tests {
         assert!(build_proxy_engine_plan(&cfg).is_err());
         std::fs::write(
             &cert,
-            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\\n",
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\\n",
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -862,12 +850,12 @@ mod tests {
         let key = root.join("key.pem");
         std::fs::write(
             &cert,
-            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\\n",
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\\n",
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
         )
         .unwrap();
         #[cfg(unix)]
