@@ -120,8 +120,14 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Zh, "category.web-sites") => "网站与服务",
         (En, "category.ops-automation") => "Ops & Automation",
         (Zh, "category.ops-automation") => "运维与自动化",
-        (En, "category.media-cloud") => "Media & Cloud",
-        (Zh, "category.media-cloud") => "媒体与云",
+        (En, "category.media-cloud") => "Media & Personal Cloud",
+        (Zh, "category.media-cloud") => "媒体与个人云",
+        (En, "category.ops-security") => "Ops & Security",
+        (Zh, "category.ops-security") => "运维与安全",
+        (En, "category.automation") => "Automation",
+        (Zh, "category.automation") => "自动化",
+        (En, "category.web-publishing") => "Web & Publishing",
+        (Zh, "category.web-publishing") => "网站与发布",
 
         (En, "cli.list_header") => "Available applications",
         (Zh, "cli.list_header") => "可用应用",
@@ -155,6 +161,34 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Zh, "cli.supported_os") => "支持的系统",
         (En, "cli.optional") => "optional",
         (Zh, "cli.optional") => "可选",
+        (En, "cli.ram") => "Recommended RAM",
+        (Zh, "cli.ram") => "建议内存",
+        (En, "cli.guide_url") => "Guide",
+        (Zh, "cli.guide_url") => "指南链接",
+        (En, "cli.category") => "Category",
+        (Zh, "cli.category") => "分类",
+        (En, "cli.ram_note") => "RAM note",
+        (Zh, "cli.ram_note") => "内存提示",
+        (En, "cli.deployment_options") => "Deployment options",
+        (Zh, "cli.deployment_options") => "部署选项",
+        (En, "cli.proxy_engine") => "Primary proxy",
+        (Zh, "cli.proxy_engine") => "主代理",
+        (En, "proxy.caddy") => "Caddy (automatic HTTPS)",
+        (Zh, "proxy.caddy") => "Caddy（自动 HTTPS）",
+        (En, "proxy.nginx") => "Nginx",
+        (Zh, "proxy.nginx") => "Nginx",
+        (En, "proxy.ols") => "OpenLiteSpeed",
+        (Zh, "proxy.ols") => "OpenLiteSpeed",
+        (En, "ssl.acme") => "Let's Encrypt (ACME)",
+        (Zh, "ssl.acme") => "Let's Encrypt（ACME）",
+        (En, "ssl.cloudflare-origin") => "Cloudflare 15-Year Origin SSL",
+        (Zh, "ssl.cloudflare-origin") => "Cloudflare 15 年源站 SSL",
+        (En, "notice.direct-play") => {
+            "Direct Play recommended; avoid default software transcoding."
+        }
+        (Zh, "notice.direct-play") => "建议使用直通播放；默认不启用软件转码。",
+        (En, "notice.ram-4g") => "Recommended RAM: 4096 MiB (4 GiB) or more.",
+        (Zh, "notice.ram-4g") => "建议内存：至少 4096 MiB（4 GiB）。",
 
         (En, "tui.title") => "tuxup · Applications",
         (Zh, "tui.title") => "tuxup · 应用目录",
@@ -216,14 +250,11 @@ mod tests {
     fn category_names_are_localized() {
         let en = I18n::new(Lang::En);
         let zh = I18n::new(Lang::Zh);
-        for id in [
-            "networking-access",
-            "web-sites",
-            "ops-automation",
-            "media-cloud",
-        ] {
-            let en_name = en.category_name(id);
-            let zh_name = zh.category_name(id);
+        for category in tuxup_catalog::builtin().categories {
+            let id = category.id;
+
+            let en_name = en.category_name(&id);
+            let zh_name = zh.category_name(&id);
             assert_ne!(en_name, "???");
             assert_ne!(zh_name, "???");
             assert!(!en_name.is_empty());

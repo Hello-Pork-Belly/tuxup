@@ -99,6 +99,8 @@ pub struct InstalledApp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateFile {
     pub version: u32,
+    #[serde(default)]
+    pub proxy_engine: Option<crate::ProxyEngine>,
     pub apps: BTreeMap<String, InstalledApp>,
 }
 
@@ -106,6 +108,7 @@ impl Default for StateFile {
     fn default() -> Self {
         Self {
             version: STATE_VERSION,
+            proxy_engine: None,
             apps: BTreeMap::new(),
         }
     }

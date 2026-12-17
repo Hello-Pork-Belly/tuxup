@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.2.5-m2] - 2026-12-18
+
+### Added
+- Expanded the built-in catalog to five categories with new networking, publishing, media, and operations services; added container memory limits, health checks, and clean uninstall actions.
+- Added Caddy, Nginx, and OpenLiteSpeed primary proxy selection with a fail-closed port ownership guard, configuration preflight, and rollback snapshots.
+- Added ACME and Cloudflare Origin SSL proxy modes, PEM and private-key permission validation, and HTTPS-only optional guide links.
+- Added CLI application details, MCP proxy configuration inputs, and localized category and guide labels.
+- Added WordPress stack option metadata and Direct Play recommendations for media servers.
+
+
 ## [v0.2.0-m2] - 2026-12-18
 
 ### Added

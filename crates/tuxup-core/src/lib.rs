@@ -2,6 +2,22 @@
 //! Core primitives for tuxup: OS gating, the deterministic transaction engine,
 //! replaceable system execution and persisted state.
 
+/// Strict shared validation for optional public documentation links.
+pub fn is_valid_https_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
+        && host != ":"
+        && !host.starts_with(':')
+        && !host.ends_with(':')
+        && !host.contains(':')
+}
+
 pub mod action;
 pub mod backup;
 pub mod docker;
@@ -11,6 +27,7 @@ pub mod harden;
 pub mod os;
 pub mod plan;
 pub mod proxy;
+pub mod proxy_engine;
 pub mod state;
 pub mod transaction;
 
@@ -25,6 +42,11 @@ pub use harden::{build_harden_plan, HardenConfig};
 pub use os::{detect_current, ExecutionGate, OsInfo, SupportedOs};
 pub use plan::{ChangePreview, Plan, StepPreview};
 pub use proxy::{build_proxy_remove_plan, build_proxy_site_plan, ProxySiteConfig};
+pub use proxy_engine::{
+    build_proxy_engine_plan, build_proxy_engine_plan_with_installed,
+    build_proxy_engine_remove_plan, ensure_engine_compatible, validate_cloudflare_pem, ProxyEngine,
+    ProxyEngineConfig, SslMode,
+};
 pub use state::{InstalledApp, StateFile, StateLock};
 pub use transaction::{
     apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, RollbackStatus,

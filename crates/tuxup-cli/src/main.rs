@@ -12,9 +12,10 @@ use tuxup_catalog::{
 };
 use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_docker_uninstall_plan,
-    build_harden_plan, build_proxy_remove_plan, build_proxy_site_plan, build_restore_plan,
-    detect_current, preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig,
-    ExecutionGate, HardenConfig, LocalExecutor, Plan, ProxySiteConfig, StateFile, StateLock,
+    build_harden_plan, build_proxy_engine_plan_with_installed, build_proxy_engine_remove_plan,
+    build_proxy_site_plan, build_restore_plan, detect_current, preview, ApplyReport, ApplyStatus,
+    BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor, Plan,
+    ProxyEngine, ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile, StateLock,
     StepReversibility, SupportedOs,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
@@ -51,15 +52,24 @@ struct Cli {
 enum Commands {
     /// List applications in the catalog
     List,
+    /// Show details for an application
+    Info {
+        /// Application id
+        app: String,
+    },
     /// Preview the change plan for an application
     Plan {
         /// Application id
         app: String,
+        #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
+        deployment_option: Option<String>,
     },
     /// Apply the change plan for an application
     Apply {
         /// Application id
         app: String,
+        #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
+        deployment_option: Option<String>,
         /// Show what would happen without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -91,7 +101,7 @@ enum Commands {
         #[command(subcommand)]
         action: DockerAction,
     },
-    /// Manage declarative Caddy reverse-proxy sites and automatic HTTPS
+    /// Manage Caddy, Nginx, or OpenLiteSpeed reverse-proxy sites and HTTPS
     Proxy {
         #[command(subcommand)]
         action: ProxyAction,
@@ -149,9 +159,17 @@ enum ProxyAction {
         #[arg(long)]
         domain: String,
         #[arg(long)]
-        email: String,
+        email: Option<String>,
         #[arg(long)]
         upstream: String,
+        #[arg(long, default_value = "caddy", value_parser = ["caddy", "nginx", "ols"])]
+        proxy: String,
+        #[arg(long, default_value = "acme", value_parser = ["acme", "cloudflare-origin"])]
+        ssl: String,
+        #[arg(long)]
+        cert_path: Option<PathBuf>,
+        #[arg(long)]
+        key_path: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -159,6 +177,8 @@ enum ProxyAction {
     Remove {
         #[arg(long)]
         domain: String,
+        #[arg(long, value_parser = ["caddy", "nginx", "ols"])]
+        proxy: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -176,8 +196,16 @@ fn run(cli: Cli) -> Result<(), String> {
     let command = cli.command.clone().unwrap_or(Commands::Tui);
     match command {
         Commands::List => cmd_list(&cli),
-        Commands::Plan { app } => cmd_plan(&cli, &app),
-        Commands::Apply { app, dry_run } => cmd_apply(&cli, &app, dry_run),
+        Commands::Info { app } => cmd_info(&cli, &app),
+        Commands::Plan {
+            app,
+            deployment_option,
+        } => cmd_plan(&cli, &app, deployment_option.as_deref()),
+        Commands::Apply {
+            app,
+            deployment_option,
+            dry_run,
+        } => cmd_apply(&cli, &app, deployment_option.as_deref(), dry_run),
         Commands::Status => cmd_status(&cli),
         Commands::Rollback { app, dry_run } => cmd_rollback(&cli, &app, dry_run),
         Commands::Harden {
@@ -218,18 +246,73 @@ fn run(cli: Cli) -> Result<(), String> {
                 domain,
                 email,
                 upstream,
+                proxy,
+                ssl,
+                cert_path,
+                key_path,
                 dry_run,
             } => {
-                let site = ProxySiteConfig {
-                    domain,
-                    email,
-                    upstream,
+                let engine = match proxy.as_str() {
+                    "nginx" => ProxyEngine::Nginx,
+                    "ols" => ProxyEngine::Ols,
+                    _ => ProxyEngine::Caddy,
                 };
-                let plan = build_proxy_site_plan(&site).map_err(|e| e.to_string())?;
-                execute_plan(&cli, &plan, dry_run)
+                let ssl_mode = if ssl == "cloudflare-origin" {
+                    SslMode::CloudflareOrigin
+                } else {
+                    SslMode::Acme
+                };
+                let email = email
+                    .or_else(|| (ssl_mode == SslMode::Acme).then_some(String::new()))
+                    .unwrap_or_default();
+                if ssl_mode == SslMode::Acme && email.is_empty() {
+                    return Err("--email is required for ACME SSL".into());
+                }
+                let installed_engine = StateFile::load(&StateFile::default_path())
+                    .map_err(|e| e.to_string())?
+                    .proxy_engine;
+                let mut engine_plan = build_proxy_engine_plan_with_installed(
+                    &ProxyEngineConfig {
+                        engine,
+                        ssl: ssl_mode,
+                        certificate_path: cert_path,
+                        private_key_path: key_path,
+                        domain: Some(domain.clone()),
+                        email: Some(email.clone()),
+                        upstream: Some(upstream.clone()),
+                        guide_url: None,
+                    },
+                    installed_engine,
+                )
+                .map_err(|e| e.to_string())?;
+                if ssl_mode == SslMode::Acme && engine == ProxyEngine::Caddy {
+                    let site = ProxySiteConfig {
+                        domain,
+                        email,
+                        upstream,
+                        guide_url: None,
+                    };
+                    let site_plan = build_proxy_site_plan(&site).map_err(|e| e.to_string())?;
+                    engine_plan.steps.extend(site_plan.steps);
+                }
+                execute_plan(&cli, &engine_plan, dry_run)
             }
-            ProxyAction::Remove { domain, dry_run } => {
-                let plan = build_proxy_remove_plan(&domain).map_err(|e| e.to_string())?;
+            ProxyAction::Remove {
+                domain,
+                proxy,
+                dry_run,
+            } => {
+                let engine = match proxy.as_deref() {
+                    Some("nginx") => ProxyEngine::Nginx,
+                    Some("ols") => ProxyEngine::Ols,
+                    Some("caddy") => ProxyEngine::Caddy,
+                    _ => StateFile::load(&StateFile::default_path())
+                        .map_err(|e| e.to_string())?
+                        .proxy_engine
+                        .unwrap_or(ProxyEngine::Caddy),
+                };
+                let plan =
+                    build_proxy_engine_remove_plan(engine, &domain).map_err(|e| e.to_string())?;
                 execute_plan(&cli, &plan, dry_run)
             }
         },
@@ -276,6 +359,13 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
     let gate = ExecutionGate::detect(&supported).map_err(|err| err.to_string())?;
     let report = apply(plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+    if report.status == ApplyStatus::Applied && plan.app_id.starts_with("proxy-engine-") {
+        let path = StateFile::default_path();
+        let _lock = StateLock::acquire(&path).map_err(|e| e.to_string())?;
+        let mut state = StateFile::load(&path).map_err(|e| e.to_string())?;
+        state.proxy_engine = proxy_engine_from_plan_app_id(&plan.app_id);
+        state.save(&path).map_err(|e| e.to_string())?;
+    }
     if cli.json {
         print_json(&report)?;
     } else {
@@ -287,6 +377,15 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
             .unwrap_or_else(|| "execution failed and was rolled back".to_string()));
     }
     Ok(())
+}
+
+fn proxy_engine_from_plan_app_id(app_id: &str) -> Option<ProxyEngine> {
+    match app_id.strip_prefix("proxy-engine-")? {
+        "caddy" => Some(ProxyEngine::Caddy),
+        "nginx" => Some(ProxyEngine::Nginx),
+        "ols" => Some(ProxyEngine::Ols),
+        _ => None,
+    }
 }
 
 fn parse_lang(cli: &Cli) -> Result<Lang, String> {
@@ -358,15 +457,56 @@ fn cmd_list(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_plan(cli: &Cli, app_id: &str) -> Result<(), String> {
+fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
         .ok_or_else(|| format!("unknown app `{app_id}`"))?;
-    let plan = tuxup_catalog::build_compose_plan_with_installed(app, &[], &[], None)
-        .map_err(|err| err.to_string())?;
+    if cli.json {
+        print_json(app)?;
+    } else {
+        println!("{} ({})", app.name, app.id);
+        println!("{}", app.description);
+        println!("{}: {} MiB", i18n.t("cli.ram"), app.ram_mib);
+        println!(
+            "{}: {}",
+            i18n.t("cli.category"),
+            i18n.category_name(&app.category)
+        );
+        if let Some(note) = &app.ram_note {
+            println!("{}: {note}", i18n.t("cli.ram_note"));
+        }
+        if !app.deployment_options.is_empty() {
+            println!(
+                "{}: {}",
+                i18n.t("cli.deployment_options"),
+                app.deployment_options.join(", ")
+            );
+        }
+        if let Some(url) = &app.guide_url {
+            println!("{}: {url}", i18n.t("cli.guide_url"));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_plan(cli: &Cli, app_id: &str, deployment_option: Option<&str>) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let catalog = load_catalog(cli)?;
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
+    let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+        app,
+        &[],
+        &[],
+        None,
+        deployment_option,
+    )
+    .map_err(|err| err.to_string())?;
 
     let mut executor = LocalExecutor::new(true);
     let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
@@ -379,7 +519,12 @@ fn cmd_plan(cli: &Cli, app_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
+fn cmd_apply(
+    cli: &Cli,
+    app_id: &str,
+    deployment_option: Option<&str>,
+    dry_run: bool,
+) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
@@ -410,8 +555,14 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
-    let plan = tuxup_catalog::build_compose_plan_with_installed(app, &installed_apps, &[], None)
-        .map_err(|err| err.to_string())?;
+    let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+        app,
+        &installed_apps,
+        &[],
+        None,
+        deployment_option,
+    )
+    .map_err(|err| err.to_string())?;
 
     let mut executor = LocalExecutor::new(dry_run);
 
@@ -479,7 +630,8 @@ fn cmd_status(cli: &Cli) -> Result<(), String> {
             "state_path": state_path.display().to_string(),
             "supported_os": SUPPORTED_OS_IDS,
             "detected_os": detected_json,
-            "installed_apps": state.apps.values().collect::<Vec<_>>()
+            "installed_apps": state.apps.values().collect::<Vec<_>>(),
+            "proxy_engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
         });
         print_json(&payload)?;
         return Ok(());
@@ -495,6 +647,14 @@ fn cmd_status(cli: &Cli) -> Result<(), String> {
         Ok(os) => println!("  OS: {}", os.pretty_name()),
         Err(err) => println!("  OS: {err}"),
     }
+    println!(
+        "  {}: {}",
+        i18n.t("cli.proxy_engine"),
+        state
+            .proxy_engine
+            .map(|engine| format!("{engine:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "-".into())
+    );
     if state.apps.is_empty() {
         println!("  {}: -", i18n.t("cli.installed"));
     } else {
@@ -772,7 +932,7 @@ mod tests {
         let cli = parse(&["--yes", "apply", "navidrome", "--dry-run"]);
         assert!(cli.yes);
         match cli.command {
-            Some(Commands::Apply { app, dry_run }) => {
+            Some(Commands::Apply { app, dry_run, .. }) => {
                 assert_eq!(app, "navidrome");
                 assert!(dry_run);
             }
@@ -790,6 +950,101 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn proxy_plan_rejects_an_engine_conflict_with_persisted_state() {
+        assert!(build_proxy_engine_plan_with_installed(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Nginx,
+                ..Default::default()
+            },
+            Some(ProxyEngine::Caddy)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proxy_plan_app_id_records_and_persists_primary_engine() {
+        let plan = Plan::new("proxy-engine-nginx", "Install Nginx", Vec::new());
+        assert_eq!(plan.id, "plan-proxy-engine-nginx");
+        let mut state = StateFile::new();
+        state.proxy_engine = proxy_engine_from_plan_app_id(&plan.app_id);
+        let path =
+            std::env::temp_dir().join(format!("tuxup-state-proxy-{}.json", std::process::id()));
+        state.save(&path).unwrap();
+        assert_eq!(
+            StateFile::load(&path).unwrap().proxy_engine,
+            Some(ProxyEngine::Nginx)
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn parses_wordpress_deployment_option_for_plan_and_apply() {
+        let plan = parse(&[
+            "plan",
+            "wordpress",
+            "--deployment-option",
+            "openlitespeed-lscache",
+        ]);
+        assert!(
+            matches!(plan.command, Some(Commands::Plan { deployment_option: Some(option), .. }) if option == "openlitespeed-lscache")
+        );
+        let apply = parse(&[
+            "apply",
+            "wordpress",
+            "--deployment-option",
+            "lightweight-caddy-nginx",
+            "--dry-run",
+        ]);
+        assert!(
+            matches!(apply.command, Some(Commands::Apply { deployment_option: Some(option), dry_run: true, .. }) if option == "lightweight-caddy-nginx")
+        );
+    }
+
+    #[test]
+    fn parses_info_json_and_language_flags() {
+        for lang in ["en", "zh"] {
+            let cli = parse(&["--json", "--lang", lang, "info", "wordpress"]);
+            assert!(cli.json);
+            assert_eq!(cli.lang, lang);
+            assert!(matches!(cli.command, Some(Commands::Info { app }) if app == "wordpress"));
+        }
+    }
+
+    #[test]
+    fn parses_proxy_options_and_engine_specific_remove() {
+        let add = parse(&[
+            "proxy",
+            "add",
+            "--domain",
+            "site.example.com",
+            "--upstream",
+            "localhost:8080",
+            "--proxy",
+            "nginx",
+            "--ssl",
+            "cloudflare-origin",
+            "--cert-path",
+            "/tmp/cert.pem",
+            "--key-path",
+            "/tmp/key.pem",
+        ]);
+        assert!(
+            matches!(add.command, Some(Commands::Proxy { action: ProxyAction::Add { proxy, ssl, cert_path: Some(_), key_path: Some(_), .. } }) if proxy == "nginx" && ssl == "cloudflare-origin")
+        );
+        let remove = parse(&[
+            "proxy",
+            "remove",
+            "--domain",
+            "site.example.com",
+            "--proxy",
+            "ols",
+        ]);
+        assert!(
+            matches!(remove.command, Some(Commands::Proxy { action: ProxyAction::Remove { proxy, .. } }) if proxy.as_deref() == Some("ols"))
+        );
     }
 
     #[test]
@@ -815,8 +1070,8 @@ mod tests {
         use tuxup_core::{ExecutionGate, MockExecutor, OsInfo};
 
         let catalog = tuxup_catalog::builtin();
-        let plan = tuxup_catalog::plan_for(&catalog, "caddy").unwrap();
-        let app = catalog.app("caddy").unwrap();
+        let plan = tuxup_catalog::plan_for(&catalog, "wordpress").unwrap();
+        let app = catalog.app("wordpress").unwrap();
         let gate = ExecutionGate::new(
             OsInfo {
                 id: "debian".to_string(),
@@ -836,19 +1091,22 @@ mod tests {
         let first = apply(&plan, &mut executor, &gate).unwrap();
         assert_eq!(first.status, ApplyStatus::Applied);
         let recorded = recorded_steps_for_apply(&plan, &first, &state).unwrap();
-        assert_eq!(recorded, vec!["install-caddy".to_string()]);
+        assert_eq!(recorded, vec!["install-wordpress".to_string()]);
         assert!(recorded.iter().all(|step| !step.starts_with("guard-")));
         state
             .record_app(plan.app_id.clone(), plan.id.clone(), recorded)
             .unwrap();
-        let installed_record = state.apps.get("caddy").unwrap().clone();
+        let installed_record = state.apps.get("wordpress").unwrap().clone();
 
         let second = apply(&plan, &mut executor, &gate).unwrap();
         assert_eq!(second.status, ApplyStatus::Applied);
-        assert_eq!(second.executed, vec!["guard-caddy".to_string()]);
+        assert_eq!(second.executed, vec!["guard-wordpress".to_string()]);
         assert_eq!(recorded_steps_for_apply(&plan, &second, &state), None);
-        assert_eq!(state.apps.get("caddy"), Some(&installed_record));
-        assert_eq!(installed_record.steps, vec!["install-caddy".to_string()]);
+        assert_eq!(state.apps.get("wordpress"), Some(&installed_record));
+        assert_eq!(
+            installed_record.steps,
+            vec!["install-wordpress".to_string()]
+        );
     }
 
     #[test]
