@@ -233,22 +233,26 @@ fn run_with_executor(
             authorized_keys,
             dry_run,
         } => {
-            let os = os_override.unwrap_or(if dry_run {
-                detect_current().unwrap_or(SupportedOs::DebianBookworm)
-            } else {
-                detect_current().map_err(|e| e.to_string())?
-            });
+            let os = os_override.map(Ok).unwrap_or_else(|| {
+                if dry_run {
+                    Ok(detect_current().unwrap_or(SupportedOs::DebianBookworm))
+                } else {
+                    detect_current().map_err(|e| e.to_string())
+                }
+            })?;
             let cfg = HardenConfig::new(ssh_port, authorized_keys);
             let plan = build_harden_plan(&cfg, os).map_err(|e| e.to_string())?;
             execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
         }
         Commands::Docker { action } => match action {
             DockerAction::Install { dry_run } => {
-                let os = if dry_run {
-                    detect_current().unwrap_or(SupportedOs::DebianBookworm)
-                } else {
-                    detect_current().map_err(|e| e.to_string())?
-                };
+                let os = os_override.map(Ok).unwrap_or_else(|| {
+                    if dry_run {
+                        Ok(detect_current().unwrap_or(SupportedOs::DebianBookworm))
+                    } else {
+                        detect_current().map_err(|e| e.to_string())
+                    }
+                })?;
                 let plan = build_docker_install_plan(&DockerConfig::default(), os)
                     .map_err(|e| e.to_string())?;
                 execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
@@ -1226,6 +1230,22 @@ mod tests {
             run_with_executor(
                 cli,
                 &mut executor,
+                &state_path,
+                Some(SupportedOs::DebianBookworm),
+            )
+            .unwrap();
+        }
+        for command in [vec!["harden", "--yes"], vec!["docker", "install", "--yes"]] {
+            let args: Vec<String> = common
+                .iter()
+                .cloned()
+                .chain(command.into_iter().map(str::to_string))
+                .collect();
+            let cli =
+                Cli::try_parse_from(std::iter::once("tuxup".to_string()).chain(args)).unwrap();
+            run_with_executor(
+                cli,
+                &mut MockExecutor::new(),
                 &state_path,
                 Some(SupportedOs::DebianBookworm),
             )

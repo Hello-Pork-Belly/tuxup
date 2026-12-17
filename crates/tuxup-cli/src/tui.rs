@@ -1,4 +1,5 @@
 use std::io::stdout;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -15,9 +16,10 @@ use ratatui::{Frame, Terminal};
 use tuxup_catalog::{build_compose_plan_with_deployment_option, uninstall_plan_for, App, Catalog};
 use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_harden_plan,
-    build_proxy_engine_plan_with_installed, build_restore_plan, preview, rollback, BackupConfig,
-    ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor, MockExecutor,
-    ProxyEngine, ProxyEngineConfig, SslMode, SystemExecutor,
+    build_proxy_engine_plan_with_installed, build_restore_plan, preview, rollback, ApplyStatus,
+    BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor,
+    MockExecutor, ProxyEngine, ProxyEngineConfig, SslMode, StateFile, StateLock, StepReversibility,
+    SystemExecutor,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 
@@ -49,6 +51,7 @@ struct TuiApp<'a> {
     deployment_option: Option<String>,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
+    state_path: PathBuf,
     executor: Box<dyn SystemExecutor>,
 }
 
@@ -72,6 +75,7 @@ impl<'a> TuiApp<'a> {
             deployment_option: None,
             uninstall_selected: false,
             os_override: None,
+            state_path: StateFile::default_path(),
             executor: Box::new(LocalExecutor::new(false)),
         }
     }
@@ -80,6 +84,12 @@ impl<'a> TuiApp<'a> {
     fn with_test_executor(mut self, executor: impl SystemExecutor + 'static) -> Self {
         self.executor = Box::new(executor);
         self.os_override = Some(tuxup_core::SupportedOs::DebianBookworm);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_state_path(mut self, path: PathBuf) -> Self {
+        self.state_path = path;
         self
     }
 
@@ -136,10 +146,12 @@ impl<'a> TuiApp<'a> {
                     .to_string(),
                 );
                 self.cached_preview = None;
+                self.workflow = Workflow::Browse;
             }
             KeyCode::Char('u') if self.current_app().is_some() => {
                 self.uninstall_selected = !self.uninstall_selected;
                 self.cached_preview = None;
+                self.workflow = Workflow::Browse;
             }
             KeyCode::Char('n') | KeyCode::Esc if self.workflow == Workflow::Confirm => {
                 self.workflow = Workflow::Result;
@@ -179,8 +191,9 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.app_index = (self.app_index + 1) % len;
                     self.cached_preview = None;
-                    self.workflow = Workflow::Browse;
                 }
+                self.cached_preview = None;
+                self.workflow = Workflow::Browse;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let len = self.current_apps().len();
@@ -195,8 +208,9 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.app_index = (self.app_index + len - 1) % len;
                     self.cached_preview = None;
-                    self.workflow = Workflow::Browse;
                 }
+                self.cached_preview = None;
+                self.workflow = Workflow::Browse;
             }
             _ => {}
         }
@@ -323,39 +337,123 @@ impl<'a> TuiApp<'a> {
             }
         };
         let gate = ExecutionGate::new(ExecutionGate::allow(os).os_info, supported_os);
-        let report = if dry_run {
+        let live_lock = if dry_run {
+            None
+        } else {
+            match StateLock::acquire(&self.state_path) {
+                Ok(lock) => Some(lock),
+                Err(error) => {
+                    self.result = Some(format!("Execution failed: {error}"));
+                    self.workflow = Workflow::Result;
+                    return;
+                }
+            }
+        };
+        let mut state = if dry_run {
+            None
+        } else {
+            match StateFile::load(&self.state_path) {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    self.result = Some(format!("Execution failed: {error}"));
+                    self.workflow = Workflow::Result;
+                    return;
+                }
+            }
+        };
+        if self.uninstall_selected {
+            if let Some(state) = state.as_ref() {
+                if let Err(error) = ensure_managed(state, &plan.app_id) {
+                    self.result = Some(format!("Execution failed: {error}"));
+                    self.workflow = Workflow::Result;
+                    return;
+                }
+            }
+        }
+        let result = if dry_run {
             let mut executor = MockExecutor::dry_run();
             if do_rollback {
-                rollback(&plan, &mut executor, &gate).map(|value| {
-                    format!(
-                        "Dry-run rollback: {}",
-                        serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                rollback(&plan, &mut executor, &gate).map(|report| {
+                    (
+                        "Dry-run rollback",
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
                     )
                 })
             } else {
-                apply(&plan, &mut executor, &gate).map(|value| {
-                    format!(
-                        "Dry-run apply: {}",
-                        serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                apply(&plan, &mut executor, &gate).map(|report| {
+                    (
+                        "Dry-run apply",
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
                     )
                 })
             }
         } else if do_rollback {
-            rollback(&plan, self.executor.as_mut(), &gate).map(|value| {
-                format!(
-                    "Rollback: {}",
-                    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+            rollback(&plan, self.executor.as_mut(), &gate).map(|report| {
+                (
+                    "Rollback",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
                 )
             })
         } else {
-            apply(&plan, self.executor.as_mut(), &gate).map(|value| {
-                format!(
-                    "Apply: {}",
-                    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+            apply(&plan, self.executor.as_mut(), &gate).map(|report| {
+                if report.status == ApplyStatus::Applied {
+                    if let Some(state) = state.as_mut() {
+                        if self.uninstall_selected {
+                            state.remove_app(&plan.app_id);
+                        } else {
+                            let executed: std::collections::BTreeSet<&str> =
+                                report.executed.iter().map(String::as_str).collect();
+                            let mut steps: Vec<String> = plan
+                                .steps
+                                .iter()
+                                .filter(|step| {
+                                    step.reversibility() != StepReversibility::ReadOnly
+                                        && executed.contains(step.id.as_str())
+                                })
+                                .map(|step| step.id.clone())
+                                .collect();
+                            if steps.is_empty() && !state.is_installed(&plan.app_id) {
+                                steps = plan
+                                    .steps
+                                    .iter()
+                                    .filter(|step| {
+                                        step.reversibility() != StepReversibility::ReadOnly
+                                    })
+                                    .map(|step| step.id.clone())
+                                    .collect();
+                            }
+                            if !steps.is_empty() {
+                                if let Err(error) =
+                                    state.record_app(plan.app_id.clone(), plan.id.clone(), steps)
+                                {
+                                    return ("Apply", format!("state recording failed: {error}"));
+                                }
+                            }
+                            if let Some(engine) = plan.app_id.strip_prefix("proxy-engine-") {
+                                state.proxy_engine = match engine {
+                                    "caddy" => Some(ProxyEngine::Caddy),
+                                    "nginx" => Some(ProxyEngine::Nginx),
+                                    "ols" => Some(ProxyEngine::Ols),
+                                    _ => state.proxy_engine,
+                                };
+                            }
+                        }
+                        if let Err(error) = state.save(&self.state_path) {
+                            return ("Apply", format!("state save failed: {error}"));
+                        }
+                    }
+                }
+                (
+                    "Apply",
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
                 )
             })
         };
-        self.result = Some(report.unwrap_or_else(|error| format!("Execution failed: {error}")));
+        drop(live_lock);
+        self.result = Some(match result {
+            Ok((label, report)) => format!("{label}: {report}"),
+            Err(error) => format!("Execution failed: {error}"),
+        });
         self.workflow = Workflow::Result;
     }
 
@@ -612,6 +710,18 @@ impl<'a> TuiApp<'a> {
     }
 }
 
+fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
+    match state.apps.get(app_id) {
+        Some(record) if !record.steps.is_empty() => Ok(()),
+        Some(_) => Err(format!(
+            "refusing to uninstall `{app_id}`: installed record has no applied steps"
+        )),
+        None => Err(format!(
+            "refusing to uninstall `{app_id}`: not managed by tuxup (no installed record)"
+        )),
+    }
+}
+
 /// Run the interactive TUI and restore the terminal on exit.
 pub fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
     let previous_hook = std::panic::take_hook();
@@ -794,6 +904,86 @@ mod tests {
             .position(|candidate| candidate.id == id)
             .unwrap();
         selected
+    }
+
+    #[test]
+    fn confirm_preview_is_invalidated_by_selection_and_option_changes() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        select_app(&mut app, "wordpress");
+        for key in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Char('o'),
+            KeyCode::Char('u'),
+        ] {
+            app.handle_key(KeyCode::Enter);
+            assert_eq!(app.workflow, Workflow::Confirm);
+            assert!(app.cached_preview.is_some());
+            app.handle_key(key);
+            assert_eq!(app.workflow, Workflow::Browse, "key {key:?}");
+            assert!(app.cached_preview.is_none(), "key {key:?}");
+        }
+        app.category_index = catalog.categories.len() + 2;
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(app.workflow, Workflow::Browse);
+        assert!(app.cached_preview.is_none());
+    }
+
+    #[test]
+    fn live_apply_persists_and_uninstall_rejects_unmanaged_app() {
+        let catalog = tuxup_catalog::builtin();
+        let temp = std::env::temp_dir().join(format!("tuxup-tui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let state_path = temp.join("state.json");
+        let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+            catalog.app("navidrome").unwrap(),
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let checks = plan
+            .steps
+            .iter()
+            .filter(|step| step.read_only && step.retry.is_some())
+            .map(|step| step.id.clone());
+        let mut app = TuiApp::new(&catalog, Lang::En)
+            .with_test_executor(MockExecutor::with_satisfied(checks))
+            .with_state_path(state_path.clone());
+        select_app(&mut app, "navidrome");
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Char('y'));
+        assert!(
+            app.result.as_deref().unwrap().starts_with("Apply:"),
+            "{:?}",
+            app.result
+        );
+        let state = StateFile::load(&state_path).unwrap();
+        assert!(
+            state.apps.contains_key("navidrome"),
+            "result={:?}",
+            app.result
+        );
+
+        let mut uninstall = TuiApp::new(&catalog, Lang::En)
+            .with_test_executor(MockExecutor::new())
+            .with_state_path(state_path.clone());
+        select_app(&mut uninstall, "wordpress");
+        uninstall.handle_key(KeyCode::Char('u'));
+        uninstall.handle_key(KeyCode::Enter);
+        uninstall.handle_key(KeyCode::Char('y'));
+        assert!(uninstall.result.as_deref().unwrap().contains("not managed"));
+        assert!(!StateFile::load(&state_path)
+            .unwrap()
+            .apps
+            .contains_key("wordpress"));
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

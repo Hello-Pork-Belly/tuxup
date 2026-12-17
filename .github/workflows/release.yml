@@ -29,8 +29,8 @@ jobs:
           cross build --release --target '${{ matrix.target }}' -p tuxup-cli
           mkdir -p dist
           tar -czf 'dist/tuxup-${{ matrix.name }}-unknown-linux-musl.tar.gz' -C 'target/${{ matrix.target }}/release' tuxup
-          file 'target/${{ matrix.target }}/release/tuxup'
-          if ldd 'target/${{ matrix.target }}/release/tuxup' 2>&1 | grep -q 'not a dynamic executable'; then :; else exit 1; fi
+          file 'target/${{ matrix.target }}/release/tuxup' | grep -Eq 'statically linked|static-pie linked'
+          ! readelf -l 'target/${{ matrix.target }}/release/tuxup' | grep -q 'INTERP'
       - uses: actions/upload-artifact@v4
         with:
           name: tuxup-${{ matrix.name }}

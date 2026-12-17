@@ -21,14 +21,21 @@ if TUXUP_TEST_OS=Darwin TUXUP_TEST_ARCH=x86_64 "$root/scripts/install.sh" --dry-
     echo 'non-Linux OS unexpectedly accepted' >&2
     exit 1
 fi
-mkdir -p "$tmp/release" "$tmp/installer-tmp" "$tmp/bin"
+mkdir -p "$tmp/release" "$tmp/installer-tmp"
 mkdir "$tmp/release/unpacked"
 printf '#!/bin/sh\necho offline-ok\n' > "$tmp/release/unpacked/tuxup"
 chmod 0755 "$tmp/release/unpacked/tuxup"
 tar -czf "$tmp/release/$asset_x" -C "$tmp/release/unpacked" tuxup
-(cd "$tmp/release" && sha256sum "$asset_x" > SHA256SUMS)
-TUXUP_TEST_OS=Linux TUXUP_TEST_ARCH=x86_64 TUXUP_BASE_URL="file://$tmp/release" TMPDIR="$tmp/installer-tmp" "$root/scripts/install.sh" --install-dir "$tmp/bin" >/dev/null
-[ "$("$tmp/bin/tuxup")" = offline-ok ] || { echo 'installed offline executable did not run' >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$tmp/release" && sha256sum "$asset_x" > SHA256SUMS)
+elif command -v shasum >/dev/null 2>&1; then
+    (cd "$tmp/release" && shasum -a 256 "$asset_x" > SHA256SUMS)
+else
+    echo 'sha256sum or shasum is required for installer tests' >&2
+    exit 1
+fi
+TUXUP_TEST_OS=Linux TUXUP_TEST_ARCH=x86_64 TUXUP_BASE_URL="file://$tmp/release" TMPDIR="$tmp/installer-tmp" "$root/scripts/install.sh" --install-dir "$tmp/new-dir/bin" >/dev/null
+[ "$("$tmp/new-dir/bin/tuxup")" = offline-ok ] || { echo 'installed offline executable did not run' >&2; exit 1; }
 empty_dir "$tmp/installer-tmp" || { echo 'installer temp files remained after success' >&2; exit 1; }
 printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$asset_x" > "$tmp/release/SHA256SUMS"
 if TUXUP_TEST_OS=Linux TUXUP_TEST_ARCH=x86_64 TUXUP_BASE_URL="file://$tmp/release" TMPDIR="$tmp/installer-tmp" "$root/scripts/install.sh" --install-dir "$tmp/bin" >/dev/null 2>&1; then
