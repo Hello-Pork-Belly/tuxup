@@ -149,7 +149,7 @@ pub fn build_restore_plan(
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; tgt=\"$1\"; stg=\"$2\"; if [ -s \"$stg\" ]; then tar -xzf \"$stg\" -C \"$tgt\"; fi; rm -f \"$stg\"".to_string(),
+                "set -eu; tgt=\"$1\"; stg=\"$2\"; rm -rf \"$tgt/var/lib/tuxup\" \"$tgt/etc/caddy\" \"$tgt/opt/tuxup\"; if [ -s \"$stg\" ]; then tar -xzf \"$stg\" -C \"$tgt\"; fi; rm -f \"$stg\"".to_string(),
                 "_".to_string(),
                 target_str.clone(),
                 pre_restore_archive,
@@ -237,5 +237,57 @@ mod tests {
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
         let report = apply(&plan, &mut exec, &gate).unwrap();
         assert_eq!(report.status, ApplyStatus::Applied);
+    }
+
+    #[test]
+    fn restore_staging_and_rollback_preserves_existing_and_removes_new_files() {
+        let base = std::env::temp_dir().join(format!("tuxup-restore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tgt = base.join("root");
+        let managed = tgt.join("var/lib/tuxup");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("old.txt"), b"original-state").unwrap();
+        let archive = base.join("snap.tar.gz");
+        let sha = "b".repeat(64);
+        let plan = build_restore_plan(&archive, &sha, &tgt).unwrap();
+
+        let stage_step = plan
+            .steps
+            .iter()
+            .find(|s| s.id == "restore-stage-previous")
+            .unwrap();
+        let Action::Command { program, args, .. } = &stage_step.action else {
+            panic!("expected command action");
+        };
+        let st = std::process::Command::new(program)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // Simulate partial extraction introducing a new file and overwriting old.txt
+        std::fs::write(managed.join("old.txt"), b"corrupted").unwrap();
+        std::fs::write(managed.join("new.txt"), b"partial-new").unwrap();
+
+        let Some(Action::Command {
+            program: rb_prog,
+            args: rb_args,
+            ..
+        }) = &stage_step.rollback
+        else {
+            panic!("expected command rollback");
+        };
+        let rb_st = std::process::Command::new(rb_prog)
+            .args(rb_args)
+            .status()
+            .unwrap();
+        assert!(rb_st.success());
+
+        assert_eq!(
+            std::fs::read(managed.join("old.txt")).unwrap(),
+            b"original-state"
+        );
+        assert!(!managed.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

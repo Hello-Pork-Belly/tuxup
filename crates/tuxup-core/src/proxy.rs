@@ -74,8 +74,36 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
     let caddyfile = site.render_caddyfile();
     let main_caddyfile = PathBuf::from("/etc/caddy/Caddyfile");
     let main_caddyfile_str = main_caddyfile.display().to_string();
+    let main_caddyfile_bak = format!("{main_caddyfile_str}.tuxup.bak");
 
     let steps = vec![
+        Step::new(
+            "proxy-backup-main-caddyfile",
+            "Snapshot main Caddyfile before ensuring import directive",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$src\" ]; then cp -p \"$src\" \"$bak\"; else rm -f \"$bak\"; fi".to_string(),
+                    "_".to_string(),
+                    main_caddyfile_str.clone(),
+                    main_caddyfile_bak.clone(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi".to_string(),
+                "_".to_string(),
+                main_caddyfile_str.clone(),
+                main_caddyfile_bak.clone(),
+            ],
+            sudo: true,
+        }),
         Step::new(
             "proxy-ensure-main-caddyfile",
             "Ensure main Caddyfile imports /etc/caddy/sites/*.caddy without overwriting existing config",
@@ -97,7 +125,12 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
                     main_caddyfile_str,
                 ],
             },
-        ),
+        )
+        .with_rollback(Action::Command {
+            program: "true".to_string(),
+            args: vec![],
+            sudo: false,
+        }),
         Step::new(
             format!("proxy-backup-{}", site.domain),
             format!("Snapshot existing Caddy site configuration for {}", site.domain),
@@ -176,6 +209,15 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             IdempotencyCheck::Always,
         )
         .with_sudo(true),
+        Step::new(
+            "proxy-cleanup-main-caddyfile-backup",
+            "Remove temporary main Caddyfile backup",
+            Action::RemoveFile {
+                path: PathBuf::from(main_caddyfile_bak),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
     ];
 
     Ok(Plan::new(
@@ -200,7 +242,8 @@ pub fn build_proxy_remove_plan(domain: &str) -> Result<Plan, CoreError> {
             format!("Remove Caddy site configuration for {domain}"),
             Action::RemoveFile { path },
             IdempotencyCheck::Always,
-        ),
+        )
+        .with_sudo(true),
         Step::new(
             format!("proxy-reload-after-remove-{domain}"),
             "Reload Caddy after site removal",

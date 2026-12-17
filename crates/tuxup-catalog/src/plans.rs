@@ -274,16 +274,7 @@ pub fn build_compose_plan_with_installed(
     }
 
     let compose_file_str = compose_file.display().to_string();
-    let running = IdempotencyCheck::CommandOutputEquals {
-        program: "docker".to_string(),
-        args: vec![
-            "inspect".to_string(),
-            "-f".to_string(),
-            "{{.State.Running}}|{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}".to_string(),
-            app.id.clone(),
-        ],
-        expected: format!("true|tuxup|{}", app.id),
-    };
+    let compose_bak_str = format!("{compose_file_str}.bak");
     let mut steps = vec![
         Step::new(
             format!("guard-{}", app.id),
@@ -296,6 +287,33 @@ pub fn build_compose_plan_with_installed(
             },
             IdempotencyCheck::Always,
         ),
+        Step::new(
+            format!("compose-backup-{}", app.id),
+            format!("Snapshot existing Compose file for {}", app.name),
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$src\" ]; then cp -p \"$src\" \"$bak\"; else rm -f \"$bak\"; fi".to_string(),
+                    "_".to_string(),
+                    compose_file_str.clone(),
+                    compose_bak_str.clone(),
+                ],
+                sudo: app.sudo,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi".to_string(),
+                "_".to_string(),
+                compose_file_str.clone(),
+                compose_bak_str.clone(),
+            ],
+            sudo: app.sudo,
+        }),
         Step::new(
             format!("compose-write-{}", app.id),
             format!("Write declarative Compose file for {}", app.name),
@@ -323,7 +341,7 @@ pub fn build_compose_plan_with_installed(
                 ],
                 sudo: app.sudo,
             },
-            running,
+            IdempotencyCheck::Always,
         )
         .with_rollback(Action::Command {
             program: "docker".to_string(),
@@ -366,6 +384,18 @@ pub fn build_compose_plan_with_installed(
             .map_err(|e| CatalogError::Validation(vec![e.to_string()]))?;
         steps.append(&mut proxy_plan.steps);
     }
+
+    steps.push(
+        Step::new(
+            format!("compose-cleanup-backup-{}", app.id),
+            format!("Remove temporary Compose backup for {}", app.name),
+            Action::RemoveFile {
+                path: std::path::PathBuf::from(compose_bak_str),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(app.sudo),
+    );
 
     Ok(Plan::new(app.id.clone(), app.name.clone(), steps))
 }

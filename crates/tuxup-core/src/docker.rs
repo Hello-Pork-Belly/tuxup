@@ -104,7 +104,8 @@ pub fn build_docker_install_plan(
         )
         .with_rollback(Action::RemoveFile {
             path: daemon_json_path,
-        }),
+        })
+        .with_sudo(true),
         Step::new(
             "docker-enable-service",
             "Enable and start docker.service",
@@ -213,14 +214,17 @@ pub fn build_docker_uninstall_plan(purge_data: bool) -> Plan {
     ];
 
     if purge_data {
-        steps.push(Step::new(
-            "docker-purge-data-dir",
-            "Remove /var/lib/docker data directory",
-            Action::RemoveDir {
-                path: PathBuf::from("/var/lib/docker"),
-            },
-            IdempotencyCheck::Always,
-        ));
+        steps.push(
+            Step::new(
+                "docker-purge-data-dir",
+                "Remove /var/lib/docker data directory",
+                Action::RemoveDir {
+                    path: PathBuf::from("/var/lib/docker"),
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true),
+        );
     }
 
     Plan::new("docker-uninstall", "Docker Uninstall", steps)

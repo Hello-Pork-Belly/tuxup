@@ -57,6 +57,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
     let ssh_conf_path = PathBuf::from("/etc/ssh/sshd_config.d/99-tuxup-hardening.conf");
     let ssh_conf_str = ssh_conf_path.display().to_string();
     let ssh_conf_bak = format!("{ssh_conf_str}.bak");
+    let ufw_bak = "/etc/ufw.tuxup.bak.tar.gz".to_string();
     let ssh_conf = format!(
         "Port {}\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nPubkeyAuthentication yes\n",
         config.ssh_port
@@ -157,6 +158,31 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         )
         .with_read_only(),
         Step::new(
+            "harden-backup-ufw",
+            "Snapshot /etc/ufw before applying firewall baseline",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; bak=\"$1\"; if [ -d /etc/ufw ]; then tar -czf \"$bak\" -C / etc/ufw; else rm -f \"$bak\"; fi".to_string(),
+                    "_".to_string(),
+                    ufw_bak.clone(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; bak=\"$1\"; if [ -f \"$bak\" ]; then tar -xzf \"$bak\" -C / && rm -f \"$bak\" && ufw reload || true; fi".to_string(),
+                "_".to_string(),
+                ufw_bak.clone(),
+            ],
+            sudo: true,
+        }),
+        Step::new(
             "harden-ufw-baseline",
             format!(
                 "Configure UFW default deny incoming and allow SSH {} + 80/443",
@@ -176,13 +202,9 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             IdempotencyCheck::Always,
         )
         .with_rollback(Action::Command {
-            program: "ufw".to_string(),
-            args: vec![
-                "delete".to_string(),
-                "allow".to_string(),
-                format!("{}/tcp", config.ssh_port),
-            ],
-            sudo: true,
+            program: "true".to_string(),
+            args: vec![],
+            sudo: false,
         }),
         Step::new(
             "harden-ufw-enable",
@@ -205,15 +227,6 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             args: vec!["--force".to_string(), "disable".to_string()],
             sudo: true,
         }),
-        Step::new(
-            "harden-cleanup-ssh-dropin-backup",
-            "Remove temporary sshd drop-in backup",
-            Action::RemoveFile {
-                path: PathBuf::from(ssh_conf_bak),
-            },
-            IdempotencyCheck::Always,
-        )
-        .with_sudo(true),
     ];
 
     if config.enable_fail2ban {
@@ -268,6 +281,29 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             },
         ));
     }
+
+    steps.push(
+        Step::new(
+            "harden-cleanup-ssh-dropin-backup",
+            "Remove temporary sshd drop-in backup",
+            Action::RemoveFile {
+                path: PathBuf::from(ssh_conf_bak),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
+    );
+    steps.push(
+        Step::new(
+            "harden-cleanup-ufw-backup",
+            "Remove temporary UFW backup",
+            Action::RemoveFile {
+                path: PathBuf::from(ufw_bak),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
+    );
 
     Ok(Plan::new("harden", "VPS Hardening", steps))
 }
