@@ -359,6 +359,16 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_plan_rejects_nonconforming_docker_rm_commands() {
+        let mut app = builtin().app("caddy").unwrap().clone();
+        app.uninstall = vec!["docker rm -f other".to_string()];
+        assert!(matches!(
+            build_uninstall_plan(&app),
+            Err(CatalogError::Validation(_))
+        ));
+    }
+
+    #[test]
     fn empty_uninstall_actions_are_rejected() {
         let mut app = builtin().app("caddy").unwrap().clone();
         app.uninstall.clear();

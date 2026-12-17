@@ -377,6 +377,13 @@ impl Catalog {
             for command in &app.uninstall {
                 if command.trim().is_empty() {
                     errors.push(format!("app `{}` has an empty uninstall action", app.id));
+                } else if invokes_docker_rm_command(command)
+                    && !is_managed_container_remove_command(&app.id, command)
+                {
+                    errors.push(format!(
+                        "app `{}` uninstall command `{command}` must remove the managed container as `docker rm -f {}` or `docker rm --force {}`",
+                        app.id, app.id, app.id
+                    ));
                 }
             }
         }
@@ -465,6 +472,30 @@ fn detect_dependency_cycles(apps: &[App], app_ids: &BTreeSet<String>, errors: &m
     }
 }
 
+pub(crate) fn invokes_docker_rm_command(command: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split_whitespace()
+        .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')')))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(index, token)| {
+        let program = token.rsplit('/').next().unwrap_or(token);
+        program == "docker"
+            && tokens[index + 1..]
+                .iter()
+                .any(|later| *later == "rm" || later.starts_with("rm;"))
+    })
+}
+
+pub(crate) fn is_managed_container_remove_command(app_id: &str, command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    matches!(
+        tokens.as_slice(),
+        ["docker", "rm", "-f", target] | ["docker", "rm", "--force", target]
+            if *target == app_id
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +516,7 @@ mod tests {
                 command: "true".to_string(),
                 interval_seconds: 30,
             }),
-            uninstall: vec!["docker rm -f app".to_string()],
+            uninstall: vec![format!("docker rm -f {id}")],
             image: "example/app:latest".to_string(),
             sudo: false,
             optional: false,
@@ -530,6 +561,40 @@ mod tests {
         app.supported_os = vec!["arch-linux".to_string()];
         let catalog = base_catalog(vec![app]);
         assert!(catalog.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_nonconforming_docker_rm_uninstall_commands() {
+        for bad in [
+            "docker rm -f other",
+            "docker rm --force other",
+            "docker rm demo",
+            "docker rm -f demo extra",
+            "sudo docker rm -f demo",
+            "docker --context local rm -f demo",
+            "sh -c \"docker rm -f demo\"",
+        ] {
+            let mut app = base_app("demo", "web");
+            app.uninstall = vec![bad.to_string()];
+            let err = base_catalog(vec![app]).validate().unwrap_err().to_string();
+            assert!(
+                err.contains("docker rm -f demo") || err.contains("managed container"),
+                "bad command `{bad}` should be rejected explicitly: {err}"
+            );
+        }
+
+        for good in [
+            "docker rm -f demo",
+            "docker rm --force demo",
+            "rm -rf /tmp/demo",
+        ] {
+            let mut app = base_app("demo", "web");
+            app.uninstall = vec![good.to_string()];
+            assert!(
+                base_catalog(vec![app]).validate().is_ok(),
+                "valid uninstall command `{good}` should be accepted"
+            );
+        }
     }
 
     #[test]

@@ -67,6 +67,13 @@ Safety behavior:
   record for the application and refuses unmanaged resources.
 - Failed applies compensate only the steps executed in that run, in reverse
   order, and report partial or failed rollback distinctly.
+- Container installs bind the immutable container ID printed by `docker run -d`
+  directly; uninstall and install compensation re-check ownership labels and
+  that bound ID before removing the exact container ID. Empty or malformed
+  start output fails closed with an explicit manual-recovery error.
+- External catalog uninstall actions may remove the managed container only as
+  `docker rm -f <app-id>` or `docker rm --force <app-id>`; other `docker rm`
+  targets or forms are rejected during validation.
 - State is persisted atomically in the XDG state directory via temp file,
   `sync_all`, and `rename`.
 

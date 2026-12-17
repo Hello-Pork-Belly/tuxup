@@ -42,6 +42,27 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether this command starts a detached Docker container.
+    ///
+    /// `docker run -d` prints the new container's immutable ID on stdout; the
+    /// executor captures that output instead of re-querying by mutable name.
+    pub fn starts_detached_docker_container(&self) -> bool {
+        let Action::Command { program, args, .. } = self else {
+            return false;
+        };
+        if program != "docker" {
+            return false;
+        }
+        let tokens: Vec<&str> = args.iter().map(String::as_str).collect();
+        let rest = match tokens.as_slice() {
+            ["run", rest @ ..] => rest,
+            ["container", "run", rest @ ..] => rest,
+            _ => return false,
+        };
+        rest.iter()
+            .any(|token| *token == "-d" || *token == "--detach" || token.starts_with("--detach="))
+    }
+
     /// Whether this action requires elevated privileges.
     pub fn requires_sudo(&self) -> bool {
         match self {

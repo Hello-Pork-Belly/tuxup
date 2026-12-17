@@ -164,11 +164,32 @@ pub fn apply(
                 applied.push(step);
             }
             Err(source) => {
+                let manual_recovery = source.requires_manual_recovery();
+                let failure_message = source.to_string();
                 let original = CoreError::StepFailed {
                     step: step.id.clone(),
                     source,
                 }
                 .to_string();
+                if manual_recovery {
+                    // The command itself ran but its postcondition/identity
+                    // could not be verified. Record it as executed, do not
+                    // attempt an unsafe rollback of an unverified resource,
+                    // and force a non-success report requiring manual action.
+                    executed.push(step.id.clone());
+                    let mut report =
+                        compensate(plan, executor, executed, skipped, &applied, original, None);
+                    report.rollback_errors.push(StepFailure {
+                        step_id: step.id.clone(),
+                        message: format!("{failure_message}; manual recovery is required"),
+                    });
+                    report.status = if report.rolled_back.is_empty() {
+                        ApplyStatus::RollbackFailed
+                    } else {
+                        ApplyStatus::PartiallyRolledBack
+                    };
+                    return Ok(report);
+                }
                 return Ok(compensate(
                     plan, executor, executed, skipped, &applied, original, None,
                 ));
@@ -963,29 +984,21 @@ mod tests {
     #[cfg(unix)]
     fn fake_docker_compensation(
         dir: &Path,
-        first_inspect: &str,
-        second_inspect: &str,
+        run_stdout: &str,
+        inspect_output: &str,
         rm_log: &Path,
     ) -> String {
         use std::os::unix::fs::PermissionsExt;
 
         let script = dir.join("docker");
-        let counter = dir.join("inspect.count");
         let body = format!(
             r#"#!/bin/sh
 if [ "$1" = "run" ]; then
+  printf '%s\n' '{run_stdout}'
   exit 0
 fi
 if [ "$1" = "inspect" ]; then
-  count=0
-  if [ -f "{counter}" ]; then count=$(cat "{counter}"); fi
-  count=$((count + 1))
-  printf '%s\n' "$count" > "{counter}"
-  if [ "$count" -eq 1 ]; then
-    printf '%s\n' '{first}'
-  else
-    printf '%s\n' '{second}'
-  fi
+  printf '%s\n' '{inspect_output}'
   exit 0
 fi
 if [ "$1" = "rm" ]; then
@@ -994,10 +1007,9 @@ if [ "$1" = "rm" ]; then
 fi
 exit 1
 "#,
-            counter = counter.display(),
             log = rm_log.display(),
-            first = first_inspect,
-            second = second_inspect,
+            run_stdout = run_stdout,
+            inspect_output = inspect_output,
         );
         std::fs::write(&script, body).unwrap();
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
@@ -1047,12 +1059,8 @@ exit 1
         let dir = temp_marker("compensate-ok");
         std::fs::create_dir_all(&dir).unwrap();
         let rm_log = dir.join("rm.log");
-        let docker = fake_docker_compensation(
-            &dir,
-            "sha256:immutable-1|tuxup|demo",
-            "sha256:immutable-1|tuxup|demo",
-            &rm_log,
-        );
+        let docker =
+            fake_docker_compensation(&dir, "immutable-id-1", "immutable-id-1|tuxup|demo", &rm_log);
         let mut executor = LocalExecutor::with_docker_program(false, docker);
         let report = apply(
             &managed_install_compensation_plan(),
@@ -1067,7 +1075,56 @@ exit 1
         let recorded = std::fs::read_to_string(&rm_log).unwrap();
         assert_eq!(
             recorded.lines().collect::<Vec<_>>(),
-            vec!["rm", "-f", "sha256:immutable-1"]
+            vec!["rm", "-f", "immutable-id-1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_docker_run_stdout_reports_unverified_identity_and_manual_recovery() {
+        let dir = temp_marker("compensate-empty-id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_compensation(&dir, "", "", &rm_log);
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+        let report = apply(
+            &managed_install_compensation_plan(),
+            &mut executor,
+            &supported_gate(),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert_eq!(report.executed, vec!["install-demo"]);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert!(
+            report.rollback_errors[0]
+                .message
+                .contains("unverified immutable id"),
+            "{:?}",
+            report.rollback_errors
+        );
+        assert!(
+            report.rollback_errors[0]
+                .message
+                .contains("manual recovery is required"),
+            "{:?}",
+            report.rollback_errors
+        );
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("manual recovery is required")),
+            "{:?}",
+            report.error
+        );
+        assert!(executor.bound_container_id("demo").is_none());
+        assert!(
+            !rm_log.exists(),
+            "unverified container identity must not trigger removal"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1080,8 +1137,8 @@ exit 1
         let rm_log = dir.join("rm.log");
         let docker = fake_docker_compensation(
             &dir,
-            "sha256:immutable-1|tuxup|demo",
-            "sha256:replacement-2|tuxup|demo",
+            "immutable-id-1",
+            "replacement-id-2|tuxup|demo",
             &rm_log,
         );
         let mut executor = LocalExecutor::with_docker_program(false, docker);
@@ -1115,8 +1172,8 @@ exit 1
         let rm_log = dir.join("rm.log");
         let docker = fake_docker_compensation(
             &dir,
-            "sha256:immutable-1|tuxup|demo",
-            "sha256:immutable-1|tuxup|other",
+            "immutable-id-1",
+            "immutable-id-1|tuxup|other",
             &rm_log,
         );
         let mut executor = LocalExecutor::with_docker_program(false, docker);

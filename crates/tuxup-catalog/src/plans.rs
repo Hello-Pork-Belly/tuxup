@@ -1,7 +1,7 @@
 use tuxup_core::{Action, IdempotencyCheck, Plan, Step, VerifyRetry};
 
 use crate::error::CatalogError;
-use crate::schema::{App, Catalog};
+use crate::schema::{invokes_docker_rm_command, is_managed_container_remove_command, App, Catalog};
 
 /// Build the deterministic install plan for a catalog application.
 pub fn build_plan(app: &App) -> Plan {
@@ -104,6 +104,17 @@ pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
         return Err(CatalogError::EmptyUninstallPlan(app.id.clone()));
     }
 
+    for command in &commands {
+        if invokes_docker_rm_command(command)
+            && !is_managed_container_remove_command(&app.id, command)
+        {
+            return Err(CatalogError::Validation(vec![format!(
+                "app `{}` uninstall command `{command}` must remove the managed container as `docker rm -f {}` or `docker rm --force {}`",
+                app.id, app.id, app.id
+            )]));
+        }
+    }
+
     let mut steps = Vec::with_capacity(commands.len() + 1);
     steps.push(Step::new(
         format!("guard-uninstall-{}", app.id),
@@ -136,13 +147,7 @@ pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
 }
 
 fn uninstall_action(app: &App, command: &str) -> Action {
-    let parts: Vec<&str> = command.split_whitespace().collect();
-    if parts.len() == 4
-        && parts[0] == "docker"
-        && parts[1] == "rm"
-        && (parts[2] == "-f" || parts[2] == "--force")
-        && parts[3] == app.id
-    {
+    if is_managed_container_remove_command(&app.id, command) {
         return Action::RemoveManagedContainer {
             name: app.id.clone(),
             app_id: app.id.clone(),

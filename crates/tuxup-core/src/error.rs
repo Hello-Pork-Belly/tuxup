@@ -39,8 +39,21 @@ pub enum ExecutorError {
         expected_id: String,
         actual_id: String,
     },
+    #[error(
+        "container `{container}` started with unverified immutable id from `docker run -d` output `{output}`; manual recovery is required"
+    )]
+    UnverifiedContainerIdentity { container: String, output: String },
     #[error("step `{0}` is irreversible and cannot be rolled back")]
     IrreversibleStep(String),
+}
+
+impl ExecutorError {
+    /// Whether the action may already have mutated the host and therefore
+    /// requires an explicit unrecovered-mutation report rather than ordinary
+    /// failure handling.
+    pub fn requires_manual_recovery(&self) -> bool {
+        matches!(self, Self::UnverifiedContainerIdentity { .. })
+    }
 }
 
 /// Errors surfaced by the core crate.

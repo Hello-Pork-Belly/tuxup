@@ -207,10 +207,55 @@ impl SystemExecutor for LocalExecutor {
     }
 
     fn run(&mut self, step: &Step) -> Result<(), ExecutorError> {
-        self.perform(&step.action, step.sudo)?;
         if self.dry_run {
             return Ok(());
         }
+        if step.action.starts_detached_docker_container() {
+            let Action::Command {
+                program,
+                args,
+                sudo,
+            } = &step.action
+            else {
+                unreachable!("detached docker start must be a Command action");
+            };
+            let managed = match &step.rollback {
+                Some(Action::RemoveManagedContainer { name, app_id }) => Some((name, app_id)),
+                _ => None,
+            };
+            let stdout = run_command_capture_stdout(
+                resolve_program(program, &self.docker_program),
+                args,
+                *sudo,
+            )?;
+            let container = managed
+                .map(|(name, _)| name.clone())
+                .or_else(|| docker_run_name(args))
+                .unwrap_or_else(|| "container".to_string());
+            let output = String::from_utf8_lossy(&stdout);
+            match validate_started_container_id(&container, &output) {
+                Ok(id) => {
+                    if let Some((name, app_id)) = managed {
+                        self.bound_containers.insert(
+                            name.clone(),
+                            ContainerBinding {
+                                app_id: app_id.clone(),
+                                id,
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if let Some((name, _)) = managed {
+                        self.bound_containers.remove(name);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        self.perform(&step.action, step.sudo)?;
         if let Some(Action::RemoveManagedContainer { name, app_id }) = &step.rollback {
             bind_verified_container(
                 &self.docker_program,
@@ -266,6 +311,55 @@ fn command_parts(program: &str, args: &[String], sudo: bool) -> (String, Vec<Str
         ("sudo".to_string(), prefixed)
     } else {
         (program.to_string(), args.to_vec())
+    }
+}
+
+fn run_command_capture_stdout(
+    program: &str,
+    args: &[String],
+    sudo: bool,
+) -> Result<Vec<u8>, ExecutorError> {
+    let (program, args) = command_parts(program, args, sudo);
+    let output = Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|source| ExecutorError::Spawn {
+            program: program.clone(),
+            source,
+        })?;
+
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(ExecutorError::CommandFailed {
+            program,
+            status: output.status.code().unwrap_or(-1),
+        })
+    }
+}
+
+fn docker_run_name(args: &[String]) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--name")
+        .map(|pair| pair[1].clone())
+}
+
+fn validate_started_container_id(container: &str, output: &str) -> Result<String, ExecutorError> {
+    let id = output.trim();
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
+    if valid {
+        Ok(id.to_string())
+    } else {
+        Err(ExecutorError::UnverifiedContainerIdentity {
+            container: container.to_string(),
+            output: id.to_string(),
+        })
     }
 }
 
@@ -704,6 +798,23 @@ mod tests {
     }
 
     #[test]
+    fn started_container_id_validation_rejects_empty_and_malformed_output() {
+        assert_eq!(
+            validate_started_container_id("demo", "container-id-1\n").unwrap(),
+            "container-id-1"
+        );
+        for bad in ["", "   ", "not a container id", "id\nextra", "id;rm"] {
+            assert!(
+                matches!(
+                    validate_started_container_id("demo", bad),
+                    Err(ExecutorError::UnverifiedContainerIdentity { .. })
+                ),
+                "output `{bad}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn inspect_failure_distinguishes_missing_from_other_errors() {
         assert!(handle_inspect_failure("caddy", false, "Error: No such object: caddy", 1).is_ok());
         assert!(matches!(
@@ -761,6 +872,136 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    fn fake_docker_start(
+        dir: &Path,
+        run_stdout: &str,
+        inspect_output: &str,
+        call_log: &Path,
+        rm_log: &Path,
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("docker");
+        let body = format!(
+            r#"#!/bin/sh
+if [ "$1" = "run" ]; then
+  printf '%s\n' 'run' >> '{call_log}'
+  printf '%s\n' '{run_stdout}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '%s\n' 'inspect' >> '{call_log}'
+  printf '%s\n' '{inspect_output}'
+  exit 0
+fi
+if [ "$1" = "rm" ]; then
+  printf '%s\n' 'rm' >> '{call_log}'
+  printf '%s\n' "$@" > '{rm_log}'
+  exit 0
+fi
+exit 1
+"#,
+            call_log = call_log.display(),
+            rm_log = rm_log.display(),
+            run_stdout = run_stdout,
+            inspect_output = inspect_output,
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        script.display().to_string()
+    }
+
+    #[cfg(unix)]
+    fn managed_start_step() -> Step {
+        Step::new(
+            "install-demo",
+            "start demo container",
+            Action::Command {
+                program: "docker".to_string(),
+                args: vec![
+                    "run".to_string(),
+                    "-d".to_string(),
+                    "--name".to_string(),
+                    "demo".to_string(),
+                    "demo:latest".to_string(),
+                ],
+                sudo: false,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::RemoveManagedContainer {
+            name: "demo".to_string(),
+            app_id: "demo".to_string(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_run_stdout_binds_immutable_id_without_name_requery() {
+        let dir = test_dir("captured-id");
+        let call_log = dir.join("calls.log");
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_start(
+            &dir,
+            "captured-id-1",
+            "captured-id-1|tuxup|demo",
+            &call_log,
+            &rm_log,
+        );
+        let step = managed_start_step();
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+
+        executor.run(&step).unwrap();
+        assert_eq!(executor.bound_container_id("demo"), Some("captured-id-1"));
+        assert_eq!(
+            fs::read_to_string(&call_log).unwrap().trim(),
+            "run",
+            "initial identity must come from docker run stdout, not inspect by name"
+        );
+
+        executor.rollback(&step).unwrap();
+        assert_eq!(
+            fs::read_to_string(&call_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["run", "inspect", "rm"]
+        );
+        assert_eq!(
+            fs::read_to_string(&rm_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["rm", "-f", "captured-id-1"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_run_empty_stdout_returns_unverified_identity_error() {
+        let dir = test_dir("empty-id");
+        let call_log = dir.join("calls.log");
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_start(&dir, "", "", &call_log, &rm_log);
+        let step = managed_start_step();
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+
+        let err = executor.run(&step).unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::UnverifiedContainerIdentity { .. }),
+            "{err:?}"
+        );
+        assert!(err.requires_manual_recovery());
+        assert!(executor.bound_container_id("demo").is_none());
+        assert_eq!(fs::read_to_string(&call_log).unwrap().trim(), "run");
+        assert!(!rm_log.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
