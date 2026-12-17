@@ -71,6 +71,14 @@ pub enum IdempotencyCheck {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// The step is satisfied when the command exits successfully and its
+    /// trimmed standard output equals `expected`.
+    CommandOutputEquals {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        expected: String,
+    },
 }
 
 /// A deterministic unit of work in a [`crate::Plan`].

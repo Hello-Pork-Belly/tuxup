@@ -15,6 +15,8 @@ pub fn build_plan(app: &App) -> Plan {
         "--restart".to_string(),
         "unless-stopped".to_string(),
         "--label".to_string(),
+        "managed-by=tuxup".to_string(),
+        "--label".to_string(),
         format!("tuxup.app={}", app.id),
     ];
     for port in &app.ports {
@@ -27,9 +29,15 @@ pub fn build_plan(app: &App) -> Plan {
     }
     args.push(app.image.clone());
 
-    let inspect = IdempotencyCheck::CommandSucceeds {
+    let running = IdempotencyCheck::CommandOutputEquals {
         program: "docker".to_string(),
-        args: vec!["inspect".to_string(), app.id.clone()],
+        args: vec![
+            "inspect".to_string(),
+            "-f".to_string(),
+            "{{.State.Running}}".to_string(),
+            app.id.clone(),
+        ],
+        expected: "true".to_string(),
     };
 
     let install = Step::new(
@@ -40,7 +48,7 @@ pub fn build_plan(app: &App) -> Plan {
             args,
             sudo: app.sudo,
         },
-        inspect,
+        running,
     )
     .with_rollback(Action::Command {
         program: "docker".to_string(),

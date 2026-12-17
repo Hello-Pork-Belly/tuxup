@@ -6,10 +6,12 @@ use std::io::{self, Write};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use tuxup_catalog::{plan_for, uninstall_plan_for, Catalog, CatalogSource, SUPPORTED_OS_IDS};
+use tuxup_catalog::{
+    plan_for, uninstall_plan_for, App, Catalog, CatalogError, CatalogSource, SUPPORTED_OS_IDS,
+};
 use tuxup_core::{
-    apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, LocalExecutor,
-    StateFile,
+    apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, ExecutionGate,
+    LocalExecutor, StateFile,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -186,32 +188,42 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
     let plan = plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+    let gate = gate_for(&catalog, app_id)?;
+    gate.check().map_err(|err| err.to_string())?;
+
+    let state_path = StateFile::default_path();
+    let mut state = if dry_run {
+        None
+    } else {
+        Some(StateFile::load(&state_path).map_err(|err| err.to_string())?)
+    };
+
     let mut executor = LocalExecutor::new(dry_run);
 
-    if !dry_run && !cli.yes {
+    if !dry_run {
         let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
         if cli.json {
             print_json(&change_preview)?;
         } else {
             print_preview(&change_preview, &i18n);
         }
-        if !confirm(&i18n)? {
+        if !cli.yes && !confirm(&i18n)? {
             println!("{}", i18n.t("cli.cancelled"));
             return Ok(());
         }
     }
 
-    let report = apply(&plan, &mut executor).map_err(|err| err.to_string())?;
+    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
 
     if !dry_run && report.status == ApplyStatus::Applied {
-        let state_path = StateFile::default_path();
-        let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
-        state.record_app(
-            plan.app_id.clone(),
-            plan.id.clone(),
-            report.executed.clone(),
-        );
-        state.save(&state_path).map_err(|err| err.to_string())?;
+        if let Some(state) = state.as_mut() {
+            state.record_app(
+                plan.app_id.clone(),
+                plan.id.clone(),
+                report.executed.clone(),
+            );
+            state.save(&state_path).map_err(|err| err.to_string())?;
+        }
     }
 
     if cli.json {
@@ -220,7 +232,7 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
         print_apply(&report, &i18n, "cli.apply_header");
     }
 
-    if matches!(report.status, ApplyStatus::RolledBack | ApplyStatus::Failed) {
+    if is_failure_status(report.status) {
         return Err(report
             .error
             .unwrap_or_else(|| "application failed and was rolled back".to_string()));
@@ -277,13 +289,32 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
     let plan = uninstall_plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+
+    let state_path = StateFile::default_path();
+    let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
+    ensure_managed(&state, app_id)?;
+
+    let gate = gate_for(&catalog, app_id)?;
+    gate.check().map_err(|err| err.to_string())?;
+
     let mut executor = LocalExecutor::new(dry_run);
-    let report = apply(&plan, &mut executor).map_err(|err| err.to_string())?;
+
+    if !dry_run {
+        let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+        print_rollback_preview(&change_preview, app, &i18n, cli.json)?;
+        if !cli.yes && !confirm(&i18n)? {
+            println!("{}", i18n.t("cli.cancelled"));
+            return Ok(());
+        }
+    }
+
+    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
 
     if !dry_run && report.status == ApplyStatus::Applied {
-        let state_path = StateFile::default_path();
-        let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
         state.remove_app(app_id);
         state.save(&state_path).map_err(|err| err.to_string())?;
     }
@@ -294,10 +325,53 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
         print_apply(&report, &i18n, "cli.rollback_header");
     }
 
-    if matches!(report.status, ApplyStatus::RolledBack | ApplyStatus::Failed) {
+    if is_failure_status(report.status) {
         return Err(report
             .error
             .unwrap_or_else(|| "uninstall failed".to_string()));
+    }
+    Ok(())
+}
+
+fn gate_for(catalog: &Catalog, app_id: &str) -> Result<ExecutionGate, String> {
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
+    ExecutionGate::detect(&app.supported_os).map_err(|err| err.to_string())
+}
+
+fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
+    if state.is_installed(app_id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing to roll back `{app_id}`: not managed by tuxup (no installed record)"
+        ))
+    }
+}
+
+fn is_failure_status(status: ApplyStatus) -> bool {
+    !matches!(status, ApplyStatus::Applied | ApplyStatus::DryRun)
+}
+
+fn print_rollback_preview(
+    change_preview: &ChangePreview,
+    app: &App,
+    i18n: &I18n,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        let payload = json!({
+            "preview": change_preview,
+            "volume_scope": app.volumes,
+            "uninstall_actions": app.uninstall,
+        });
+        print_json(&payload)?;
+    } else {
+        print_preview(change_preview, i18n);
+        if !app.volumes.is_empty() {
+            println!("  data scope: {}", app.volumes.join(", "));
+        }
     }
     Ok(())
 }
@@ -383,6 +457,12 @@ fn print_apply(report: &ApplyReport, i18n: &I18n, header_key: &str) {
     if !report.rolled_back.is_empty() {
         println!("  rolled_back: {}", report.rolled_back.join(", "));
     }
+    for failure in &report.rollback_errors {
+        println!(
+            "  rollback error ({}): {}",
+            failure.step_id, failure.message
+        );
+    }
     if let Some(err) = &report.error {
         println!("  error: {err}");
     }
@@ -453,5 +533,32 @@ mod tests {
 
         let cli = parse(&["--catalog", "https://example.com/catalog.toml", "list"]);
         assert!(load_catalog(&cli).is_err());
+    }
+
+    #[test]
+    fn unmanaged_apps_cannot_be_rolled_back() {
+        let state = StateFile::new();
+        let err = ensure_managed(&state, "caddy").unwrap_err();
+        assert!(err.contains("not managed"), "{err}");
+
+        let mut managed = StateFile::new();
+        managed.record_app("caddy", "plan-caddy", vec![]);
+        assert!(ensure_managed(&managed, "caddy").is_ok());
+    }
+
+    #[test]
+    fn gate_for_unknown_app_fails() {
+        let catalog = tuxup_catalog::builtin();
+        assert!(gate_for(&catalog, "does-not-exist").is_err());
+    }
+
+    #[test]
+    fn failure_statuses_are_not_successes() {
+        assert!(!is_failure_status(ApplyStatus::Applied));
+        assert!(!is_failure_status(ApplyStatus::DryRun));
+        assert!(is_failure_status(ApplyStatus::RolledBack));
+        assert!(is_failure_status(ApplyStatus::PartiallyRolledBack));
+        assert!(is_failure_status(ApplyStatus::RollbackFailed));
+        assert!(is_failure_status(ApplyStatus::Failed));
     }
 }

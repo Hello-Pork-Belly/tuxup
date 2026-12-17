@@ -297,9 +297,11 @@ pub fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
     }));
 
     enable_raw_mode().map_err(|err| format!("enable raw mode: {err}"))?;
+    // Install the guard before entering the alternate screen so raw mode is
+    // always restored even if entering the alternate screen fails.
+    let guard = TerminalGuard;
     let mut out = stdout();
     execute!(out, EnterAlternateScreen).map_err(|err| format!("enter alternate screen: {err}"))?;
-    let guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend).map_err(|err| format!("create terminal: {err}"))?;

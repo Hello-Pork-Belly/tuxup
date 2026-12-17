@@ -31,6 +31,7 @@ pub fn builtin() -> Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuxup_core::{Action, IdempotencyCheck};
 
     const REQUIRED_APPS: [(&str, &str); 13] = [
         ("tailscale", "networking-access"),
@@ -142,5 +143,76 @@ mod tests {
             plans::plan_for(&catalog, "does-not-exist"),
             Err(CatalogError::UnknownApp(_))
         ));
+    }
+
+    #[test]
+    fn install_plans_label_containers_and_check_running_state() {
+        let catalog = builtin();
+        for app in &catalog.apps {
+            let plan = build_plan(app);
+            let install = plan
+                .steps
+                .iter()
+                .find(|step| step.id == format!("install-{}", app.id))
+                .unwrap();
+            match &install.action {
+                Action::Command {
+                    program,
+                    args,
+                    sudo,
+                } => {
+                    assert_eq!(program, "docker");
+                    assert_eq!(*sudo, app.sudo);
+                    let joined = args.join(" ");
+                    assert!(joined.contains("--label managed-by=tuxup"));
+                    assert!(joined.contains(&format!("tuxup.app={}", app.id)));
+                }
+                other => panic!("unexpected install action: {other:?}"),
+            }
+            match &install.idempotency {
+                IdempotencyCheck::CommandOutputEquals {
+                    program,
+                    args,
+                    expected,
+                } => {
+                    assert_eq!(program, "docker");
+                    assert_eq!(expected, "true");
+                    assert!(args.iter().any(|arg| arg == "{{.State.Running}}"));
+                    assert!(args.iter().any(|arg| arg == &app.id));
+                }
+                other => panic!("unexpected install idempotency: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn healthchecks_are_distinct_and_not_mere_container_existence() {
+        use std::collections::BTreeSet;
+
+        let catalog = builtin();
+        let mut seen = BTreeSet::new();
+        for app in &catalog.apps {
+            let healthcheck = app.healthcheck.as_ref().expect("healthcheck present");
+            assert_ne!(healthcheck.command, format!("docker inspect {}", app.id));
+            assert!(!healthcheck.command.starts_with("docker inspect "));
+            assert!(
+                seen.insert(healthcheck.command.clone()),
+                "duplicate healthcheck command: {}",
+                healthcheck.command
+            );
+            let plan = build_plan(app);
+            let step = plan
+                .steps
+                .iter()
+                .find(|step| step.id == format!("healthcheck-{}", app.id))
+                .unwrap();
+            match &step.action {
+                Action::Command { program, args, .. } => {
+                    assert_eq!(program, "sh");
+                    assert_eq!(args, &vec!["-c".to_string(), healthcheck.command.clone()]);
+                }
+                other => panic!("unexpected healthcheck action: {other:?}"),
+            }
+        }
     }
 }

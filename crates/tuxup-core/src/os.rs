@@ -109,6 +109,57 @@ pub fn detect_current() -> Result<SupportedOs, CoreError> {
     SupportedOs::detect(&contents)
 }
 
+/// Execution gate enforced by every mutating transaction entrypoint.
+///
+/// Both the host OS (`SupportedOs::from_info`) and the application's declared
+/// `supported_os` allowlist must accept the host before any executor call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionGate {
+    pub os_info: OsInfo,
+    pub app_supported_os: Vec<String>,
+}
+
+impl ExecutionGate {
+    pub fn new(os_info: OsInfo, app_supported_os: Vec<String>) -> Self {
+        Self {
+            os_info,
+            app_supported_os,
+        }
+    }
+
+    /// Build a gate from raw `/etc/os-release` contents without touching the host.
+    pub fn from_release_contents(
+        contents: &str,
+        app_supported_os: &[String],
+    ) -> Result<Self, CoreError> {
+        let os_info = OsInfo::parse(contents)?;
+        Ok(Self::new(os_info, app_supported_os.to_vec()))
+    }
+
+    /// Read `/etc/os-release` for the current host.
+    pub fn detect(app_supported_os: &[String]) -> Result<Self, CoreError> {
+        let contents = std::fs::read_to_string("/etc/os-release")
+            .map_err(|err| CoreError::OsReleaseRead(err.to_string()))?;
+        Self::from_release_contents(&contents, app_supported_os)
+    }
+
+    /// Validate the host OS and the application allowlist, failing closed.
+    pub fn check(&self) -> Result<SupportedOs, CoreError> {
+        let os = SupportedOs::from_info(&self.os_info)?;
+        if !self
+            .app_supported_os
+            .iter()
+            .any(|supported| supported == os.id())
+        {
+            return Err(CoreError::UnsupportedAppOs {
+                host_os: os.id().to_string(),
+                app_supported_os: self.app_supported_os.clone(),
+            });
+        }
+        Ok(os)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +203,43 @@ mod tests {
         assert_eq!(info.id, "debian");
         assert_eq!(info.version_id, "12");
         assert_eq!(info.pretty_name, "debian 12");
+    }
+
+    #[test]
+    fn gate_accepts_supported_host_and_app_os() {
+        let gate = ExecutionGate::from_release_contents(
+            "ID=debian\nVERSION_ID=\"12\"\n",
+            &["debian-12".to_string(), "ubuntu-24.04".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gate.check().unwrap(), SupportedOs::DebianBookworm);
+    }
+
+    #[test]
+    fn gate_rejects_unsupported_host_os() {
+        let gate = ExecutionGate::from_release_contents(
+            "ID=ubuntu\nVERSION_ID=\"22.04\"\n",
+            &["ubuntu-24.04".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(gate.check(), Err(CoreError::UnsupportedOs(_))));
+    }
+
+    #[test]
+    fn gate_rejects_app_os_mismatch() {
+        let gate = ExecutionGate::from_release_contents(
+            "ID=debian\nVERSION_ID=\"12\"\n",
+            &["ubuntu-24.04".to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            gate.check(),
+            Err(CoreError::UnsupportedAppOs { .. })
+        ));
+    }
+
+    #[test]
+    fn gate_rejects_malformed_release() {
+        assert!(ExecutionGate::from_release_contents("ID=debian\n", &[]).is_err());
     }
 }

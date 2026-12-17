@@ -56,6 +56,20 @@ tuxup tui                           # launch the interactive TUI (also the defau
 In the TUI: `←`/`→` switch category, `↑`/`↓` select an app, `l` toggles language,
 `Enter` toggles the change preview, and `q` quits with terminal state restored.
 
+Safety behavior:
+
+- `apply` and `rollback` fail closed unless the host is Debian 12 or Ubuntu 24.04
+  and the selected application declares support for that OS.
+- `plan`, `preview`, and all `--dry-run` paths use static idempotency checks only
+  and never spawn catalog shell commands.
+- Real `apply` and `rollback` print a change preview and require confirmation
+  unless `--yes` is passed. Rollback additionally requires an installed state
+  record for the application and refuses unmanaged resources.
+- Failed applies compensate only the steps executed in that run, in reverse
+  order, and report partial or failed rollback distinctly.
+- State is persisted atomically in the XDG state directory via temp file,
+  `sync_all`, and `rename`.
+
 ## Development
 
 ```sh

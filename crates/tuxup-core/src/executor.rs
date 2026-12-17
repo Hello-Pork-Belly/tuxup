@@ -15,7 +15,14 @@ pub trait SystemExecutor {
         false
     }
 
-    /// Evaluate the step's idempotency probe without performing the action.
+    /// Side-effect-free idempotency probe used by previews and dry-runs.
+    ///
+    /// Implementations must never spawn subprocesses or mutate host state.
+    fn statically_satisfied(&self, _step: &Step) -> bool {
+        false
+    }
+
+    /// Evaluate the step's live idempotency probe without performing the action.
     fn is_satisfied(&mut self, step: &Step) -> Result<bool, ExecutorError>;
 
     /// Perform the step's action. Implementations must be a no-op in dry-run.
@@ -87,7 +94,19 @@ impl SystemExecutor for LocalExecutor {
         self.dry_run
     }
 
+    fn statically_satisfied(&self, step: &Step) -> bool {
+        match &step.idempotency {
+            IdempotencyCheck::FileExists { path } => path.exists(),
+            IdempotencyCheck::Always
+            | IdempotencyCheck::CommandSucceeds { .. }
+            | IdempotencyCheck::CommandOutputEquals { .. } => false,
+        }
+    }
+
     fn is_satisfied(&mut self, step: &Step) -> Result<bool, ExecutorError> {
+        if self.dry_run {
+            return Ok(self.statically_satisfied(step));
+        }
         match &step.idempotency {
             IdempotencyCheck::Always => Ok(false),
             IdempotencyCheck::FileExists { path } => Ok(path.exists()),
@@ -100,6 +119,22 @@ impl SystemExecutor for LocalExecutor {
                     .status();
                 match status {
                     Ok(status) => Ok(status.success()),
+                    Err(_) => Ok(false),
+                }
+            }
+            IdempotencyCheck::CommandOutputEquals {
+                program,
+                args,
+                expected,
+            } => {
+                let output = Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output();
+                match output {
+                    Ok(output) => Ok(output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).trim() == expected),
                     Err(_) => Ok(false),
                 }
             }
@@ -152,9 +187,15 @@ pub struct MockExecutor {
     dry_run: bool,
     satisfied: BTreeSet<String>,
     fail_on: BTreeSet<String>,
+    fail_probe_on: BTreeSet<String>,
+    fail_probe_after_run: BTreeSet<String>,
+    forget_runs: BTreeSet<String>,
+    fail_rollback_on: BTreeSet<String>,
     pub executed: Vec<String>,
     pub rolled_back: Vec<String>,
     pub failed: Vec<String>,
+    /// Ordered log of live executor operations (`probe:*`, `run:*`, `rollback:*`).
+    pub calls: Vec<String>,
 }
 
 impl MockExecutor {
@@ -185,12 +226,37 @@ impl MockExecutor {
         self
     }
 
+    pub fn fail_probe_on(mut self, id: impl Into<String>) -> Self {
+        self.fail_probe_on.insert(id.into());
+        self
+    }
+
+    pub fn fail_probe_after_run(mut self, id: impl Into<String>) -> Self {
+        self.fail_probe_after_run.insert(id.into());
+        self
+    }
+
+    pub fn without_satisfying(mut self, id: impl Into<String>) -> Self {
+        self.forget_runs.insert(id.into());
+        self
+    }
+
+    pub fn fail_rollback_on(mut self, id: impl Into<String>) -> Self {
+        self.fail_rollback_on.insert(id.into());
+        self
+    }
+
     pub fn mark_satisfied(&mut self, id: impl Into<String>) {
         self.satisfied.insert(id.into());
     }
 
     pub fn is_marked_satisfied(&self, id: &str) -> bool {
         self.satisfied.contains(id)
+    }
+
+    /// Number of live executor operations (probes, runs and rollbacks).
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
     }
 }
 
@@ -199,7 +265,25 @@ impl SystemExecutor for MockExecutor {
         self.dry_run
     }
 
+    fn statically_satisfied(&self, step: &Step) -> bool {
+        if matches!(step.idempotency, IdempotencyCheck::Always) {
+            false
+        } else {
+            self.satisfied.contains(&step.id)
+        }
+    }
+
     fn is_satisfied(&mut self, step: &Step) -> Result<bool, ExecutorError> {
+        self.calls.push(format!("probe:{}", step.id));
+        if self.fail_probe_on.contains(&step.id) {
+            return Err(ExecutorError::Simulated(format!("probe {}", step.id)));
+        }
+        if self.fail_probe_after_run.contains(&step.id) && self.satisfied.contains(&step.id) {
+            return Err(ExecutorError::Simulated(format!(
+                "probe-after-run {}",
+                step.id
+            )));
+        }
         if matches!(step.idempotency, IdempotencyCheck::Always) {
             return Ok(false);
         }
@@ -207,6 +291,7 @@ impl SystemExecutor for MockExecutor {
     }
 
     fn run(&mut self, step: &Step) -> Result<(), ExecutorError> {
+        self.calls.push(format!("run:{}", step.id));
         if self.dry_run {
             self.executed.push(step.id.clone());
             return Ok(());
@@ -216,11 +301,17 @@ impl SystemExecutor for MockExecutor {
             return Err(ExecutorError::Simulated(step.id.clone()));
         }
         self.executed.push(step.id.clone());
-        self.satisfied.insert(step.id.clone());
+        if !self.forget_runs.contains(&step.id) {
+            self.satisfied.insert(step.id.clone());
+        }
         Ok(())
     }
 
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError> {
+        self.calls.push(format!("rollback:{}", step.id));
+        if self.fail_rollback_on.contains(&step.id) {
+            return Err(ExecutorError::Simulated(format!("rollback {}", step.id)));
+        }
         self.rolled_back.push(step.id.clone());
         self.satisfied.remove(&step.id);
         Ok(())

@@ -3,6 +3,7 @@ use serde::Serialize;
 use crate::action::{IdempotencyCheck, Step};
 use crate::error::CoreError;
 use crate::executor::SystemExecutor;
+use crate::os::ExecutionGate;
 use crate::plan::{ChangePreview, Plan, StepPreview};
 
 /// Result of an apply/rollback transaction.
@@ -12,7 +13,26 @@ pub enum ApplyStatus {
     Applied,
     DryRun,
     RolledBack,
+    PartiallyRolledBack,
+    RollbackFailed,
     Failed,
+}
+
+/// Result of an explicit rollback operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackStatus {
+    Complete,
+    Partial,
+    Failed,
+    DryRun,
+}
+
+/// Error attributed to a specific step (rollback/probe failures).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepFailure {
+    pub step_id: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,6 +44,7 @@ pub struct ApplyReport {
     pub executed: Vec<String>,
     pub skipped: Vec<String>,
     pub rolled_back: Vec<String>,
+    pub rollback_errors: Vec<StepFailure>,
     pub error: Option<String>,
     pub verify: Option<VerifyReport>,
 }
@@ -46,20 +67,19 @@ pub struct RollbackReport {
     pub plan_id: String,
     pub app_id: String,
     pub dry_run: bool,
+    pub status: RollbackStatus,
     pub rolled_back: Vec<String>,
     pub skipped: Vec<String>,
+    pub errors: Vec<StepFailure>,
 }
 
-/// Build a side-effect-free preview, probing each step's idempotency check.
+/// Build a side-effect-free preview of what a plan would do.
+///
+/// Uses only [`SystemExecutor::statically_satisfied`]; never spawns subprocesses.
 pub fn preview(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<ChangePreview, CoreError> {
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
-        let satisfied = executor
-            .is_satisfied(step)
-            .map_err(|source| CoreError::StepFailed {
-                step: step.id.clone(),
-                source,
-            })?;
+        let satisfied = executor.statically_satisfied(step);
         steps.push(StepPreview::from_step(step, satisfied));
     }
     let already_satisfied = steps.iter().all(|step| step.satisfied);
@@ -75,86 +95,170 @@ pub fn preview(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<ChangeP
 
 /// Apply a plan deterministically.
 ///
-/// When the executor reports dry-run, no action is performed and the report
-/// status is [`ApplyStatus::DryRun`]. On failure, previously applied steps are
-/// rolled back in reverse order.
-pub fn apply(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<ApplyReport, CoreError> {
+/// The execution gate is enforced before any executor method is called, for
+/// both real and dry-run execution. Dry-runs use only static idempotency
+/// checks and never spawn subprocesses. Any failure after the first mutation
+/// compensates exactly the steps executed in this run, in reverse order.
+pub fn apply(
+    plan: &Plan,
+    executor: &mut dyn SystemExecutor,
+    gate: &ExecutionGate,
+) -> Result<ApplyReport, CoreError> {
+    gate.check()?;
     let dry_run = executor.dry_run();
+
     let mut executed = Vec::new();
     let mut skipped = Vec::new();
-    let mut applied_steps: Vec<&Step> = Vec::new();
-
-    for step in &plan.steps {
-        let satisfied = executor
-            .is_satisfied(step)
-            .map_err(|source| CoreError::StepFailed {
-                step: step.id.clone(),
-                source,
-            })?;
-        if satisfied {
-            skipped.push(step.id.clone());
-            continue;
-        }
-
-        match executor.run(step) {
-            Ok(()) => {
-                executed.push(step.id.clone());
-                applied_steps.push(step);
-            }
-            Err(source) => {
-                let mut rolled_back = Vec::new();
-                for applied in applied_steps.iter().rev() {
-                    if executor.rollback(applied).is_ok() {
-                        rolled_back.push(applied.id.clone());
-                    }
-                }
-                return Ok(ApplyReport {
-                    plan_id: plan.id.clone(),
-                    app_id: plan.app_id.clone(),
-                    dry_run,
-                    status: ApplyStatus::RolledBack,
-                    executed,
-                    skipped,
-                    rolled_back,
-                    error: Some(source.to_string()),
-                    verify: None,
-                });
-            }
-        }
-    }
 
     if dry_run {
+        for step in &plan.steps {
+            if executor.statically_satisfied(step) {
+                skipped.push(step.id.clone());
+            } else {
+                executed.push(step.id.clone());
+            }
+        }
         return Ok(ApplyReport {
             plan_id: plan.id.clone(),
             app_id: plan.app_id.clone(),
-            dry_run,
+            dry_run: true,
             status: ApplyStatus::DryRun,
             executed,
             skipped,
             rolled_back: Vec::new(),
+            rollback_errors: Vec::new(),
             error: None,
             verify: None,
         });
     }
 
-    let verify = verify(plan, executor)?;
-    let status = if verify.ok {
-        ApplyStatus::Applied
-    } else {
+    let mut applied: Vec<&Step> = Vec::new();
+
+    for step in &plan.steps {
+        match executor.is_satisfied(step) {
+            Ok(true) => {
+                skipped.push(step.id.clone());
+                continue;
+            }
+            Ok(false) => {}
+            Err(source) => {
+                let original = CoreError::StepFailed {
+                    step: step.id.clone(),
+                    source,
+                }
+                .to_string();
+                return Ok(compensate(
+                    plan, executor, executed, skipped, &applied, original, None,
+                ));
+            }
+        }
+
+        match executor.run(step) {
+            Ok(()) => {
+                executed.push(step.id.clone());
+                applied.push(step);
+            }
+            Err(source) => {
+                let original = CoreError::StepFailed {
+                    step: step.id.clone(),
+                    source,
+                }
+                .to_string();
+                return Ok(compensate(
+                    plan, executor, executed, skipped, &applied, original, None,
+                ));
+            }
+        }
+    }
+
+    match verify(plan, executor) {
+        Ok(verify_report) if verify_report.ok => Ok(ApplyReport {
+            plan_id: plan.id.clone(),
+            app_id: plan.app_id.clone(),
+            dry_run: false,
+            status: ApplyStatus::Applied,
+            executed,
+            skipped,
+            rolled_back: Vec::new(),
+            rollback_errors: Vec::new(),
+            error: None,
+            verify: Some(verify_report),
+        }),
+        Ok(verify_report) => {
+            let failed: Vec<String> = verify_report
+                .checks
+                .iter()
+                .filter(|check| !check.ok)
+                .map(|check| check.step_id.clone())
+                .collect();
+            let original = format!("verification failed for steps: {}", failed.join(", "));
+            Ok(compensate(
+                plan,
+                executor,
+                executed,
+                skipped,
+                &applied,
+                original,
+                Some(verify_report),
+            ))
+        }
+        Err(err) => Ok(compensate(
+            plan,
+            executor,
+            executed,
+            skipped,
+            &applied,
+            err.to_string(),
+            None,
+        )),
+    }
+}
+
+/// Reverse-compensate only the steps executed in this run.
+fn compensate(
+    plan: &Plan,
+    executor: &mut dyn SystemExecutor,
+    executed: Vec<String>,
+    skipped: Vec<String>,
+    applied: &[&Step],
+    original_error: String,
+    verify_report: Option<VerifyReport>,
+) -> ApplyReport {
+    let mut rolled_back = Vec::new();
+    let mut rollback_errors = Vec::new();
+
+    for step in applied.iter().rev() {
+        match executor.rollback(step) {
+            Ok(()) => rolled_back.push(step.id.clone()),
+            Err(source) => rollback_errors.push(StepFailure {
+                step_id: step.id.clone(),
+                message: source.to_string(),
+            }),
+        }
+    }
+
+    let status = if applied.is_empty() {
         ApplyStatus::Failed
+    } else if rollback_errors.is_empty() {
+        ApplyStatus::RolledBack
+    } else if rolled_back.is_empty() {
+        ApplyStatus::RollbackFailed
+    } else {
+        ApplyStatus::PartiallyRolledBack
     };
 
-    Ok(ApplyReport {
+    ApplyReport {
         plan_id: plan.id.clone(),
         app_id: plan.app_id.clone(),
-        dry_run,
+        dry_run: false,
         status,
         executed,
         skipped,
-        rolled_back: Vec::new(),
-        error: None,
-        verify: Some(verify),
-    })
+        rolled_back,
+        rollback_errors,
+        error: Some(original_error),
+        verify: verify_report,
+    }
 }
 
 /// Re-evaluate every idempotency probe after apply.
@@ -185,49 +289,84 @@ pub fn verify(plan: &Plan, executor: &mut dyn SystemExecutor) -> Result<VerifyRe
     })
 }
 
-/// Roll back steps in reverse order, skipping those already satisfied as absent.
+/// Roll back steps in reverse order.
+///
+/// Dry-runs use only static idempotency checks and never spawn subprocesses.
 pub fn rollback(
     plan: &Plan,
     executor: &mut dyn SystemExecutor,
+    gate: &ExecutionGate,
 ) -> Result<RollbackReport, CoreError> {
+    gate.check()?;
     let dry_run = executor.dry_run();
     let mut rolled_back = Vec::new();
     let mut skipped = Vec::new();
+    let mut errors = Vec::new();
 
     for step in plan.steps.iter().rev() {
-        let satisfied = executor
-            .is_satisfied(step)
-            .map_err(|source| CoreError::StepFailed {
-                step: step.id.clone(),
-                source,
-            })?;
-        if !satisfied && !matches!(step.idempotency, IdempotencyCheck::Always) {
+        let needs_rollback = if matches!(step.idempotency, IdempotencyCheck::Always) {
+            true
+        } else if dry_run {
+            executor.statically_satisfied(step)
+        } else {
+            match executor.is_satisfied(step) {
+                Ok(value) => value,
+                Err(source) => {
+                    errors.push(StepFailure {
+                        step_id: step.id.clone(),
+                        message: format!("probe failed: {source}"),
+                    });
+                    continue;
+                }
+            }
+        };
+
+        if !needs_rollback {
             skipped.push(step.id.clone());
             continue;
         }
-        executor
-            .rollback(step)
-            .map_err(|source| CoreError::StepFailed {
-                step: step.id.clone(),
-                source,
-            })?;
-        rolled_back.push(step.id.clone());
+        if dry_run {
+            rolled_back.push(step.id.clone());
+            continue;
+        }
+        match executor.rollback(step) {
+            Ok(()) => rolled_back.push(step.id.clone()),
+            Err(source) => errors.push(StepFailure {
+                step_id: step.id.clone(),
+                message: source.to_string(),
+            }),
+        }
     }
+
+    let status = if dry_run {
+        RollbackStatus::DryRun
+    } else if errors.is_empty() {
+        RollbackStatus::Complete
+    } else if rolled_back.is_empty() {
+        RollbackStatus::Failed
+    } else {
+        RollbackStatus::Partial
+    };
 
     Ok(RollbackReport {
         plan_id: plan.id.clone(),
         app_id: plan.app_id.clone(),
         dry_run,
+        status,
         rolled_back,
         skipped,
+        errors,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use crate::action::{Action, IdempotencyCheck, Step};
-    use crate::executor::MockExecutor;
+    use crate::executor::{LocalExecutor, MockExecutor};
+    use crate::os::OsInfo;
 
     fn step(id: &str) -> Step {
         Step::new(
@@ -239,7 +378,7 @@ mod tests {
                 sudo: false,
             },
             IdempotencyCheck::FileExists {
-                path: std::path::PathBuf::from(format!("/nonexistent/{id}")),
+                path: PathBuf::from(format!("/nonexistent/{id}")),
             },
         )
         .with_rollback(Action::Command {
@@ -253,8 +392,83 @@ mod tests {
         Plan::new("demo", "Demo", vec![step("one"), step("two")])
     }
 
+    fn supported_gate() -> ExecutionGate {
+        ExecutionGate::new(
+            OsInfo {
+                id: "debian".to_string(),
+                version_id: "12".to_string(),
+                pretty_name: "Debian 12".to_string(),
+            },
+            vec!["debian-12".to_string(), "ubuntu-24.04".to_string()],
+        )
+    }
+
+    fn unsupported_host_gate() -> ExecutionGate {
+        ExecutionGate::new(
+            OsInfo {
+                id: "ubuntu".to_string(),
+                version_id: "22.04".to_string(),
+                pretty_name: "Ubuntu 22.04".to_string(),
+            },
+            vec!["debian-12".to_string(), "ubuntu-24.04".to_string()],
+        )
+    }
+
+    fn app_mismatch_gate() -> ExecutionGate {
+        ExecutionGate::new(
+            OsInfo {
+                id: "debian".to_string(),
+                version_id: "12".to_string(),
+                pretty_name: "Debian 12".to_string(),
+            },
+            vec!["ubuntu-24.04".to_string()],
+        )
+    }
+
+    fn temp_marker(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "tuxup-tx-test-{}-{nanos}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn side_effect_plan(probe_marker: &Path, action_marker: &Path, rollback_marker: &Path) -> Plan {
+        let step = Step::new(
+            "side-effect",
+            "side effect",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("touch '{}'", action_marker.display()),
+                ],
+                sudo: false,
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("touch '{}'", probe_marker.display()),
+                ],
+            },
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("touch '{}'", rollback_marker.display()),
+            ],
+            sudo: false,
+        });
+        Plan::new("side-effect", "Side Effect", vec![step])
+    }
+
     #[test]
-    fn preview_lists_pending_steps() {
+    fn preview_lists_pending_steps_without_live_calls() {
         let plan = plan();
         let mut executor = MockExecutor::new();
         let preview = preview(&plan, &mut executor).unwrap();
@@ -262,56 +476,219 @@ mod tests {
         assert!(!preview.already_satisfied);
         assert!(preview.steps.iter().all(|step| !step.satisfied));
         assert!(preview.steps[0].rollback.is_some());
+        assert_eq!(executor.call_count(), 0);
+    }
+
+    #[test]
+    fn preview_never_spawns_subprocesses_with_local_executor() {
+        let probe = temp_marker("preview-probe");
+        let action = temp_marker("preview-action");
+        let rollback = temp_marker("preview-rollback");
+        let plan = side_effect_plan(&probe, &action, &rollback);
+
+        let mut executor = LocalExecutor::new(false);
+        let preview = preview(&plan, &mut executor).unwrap();
+        assert!(!preview.already_satisfied);
+        assert!(!probe.exists());
+        assert!(!action.exists());
+        assert!(!rollback.exists());
     }
 
     #[test]
     fn apply_then_reapply_is_idempotent() {
         let plan = plan();
         let mut executor = MockExecutor::new();
+        let gate = supported_gate();
 
-        let first = apply(&plan, &mut executor).unwrap();
+        let first = apply(&plan, &mut executor, &gate).unwrap();
         assert_eq!(first.status, ApplyStatus::Applied);
         assert_eq!(first.executed, vec!["one", "two"]);
         assert!(first.verify.as_ref().unwrap().ok);
 
-        let second = apply(&plan, &mut executor).unwrap();
+        let second = apply(&plan, &mut executor, &gate).unwrap();
         assert_eq!(second.status, ApplyStatus::Applied);
         assert!(second.executed.is_empty());
         assert_eq!(second.skipped, vec!["one", "two"]);
     }
 
     #[test]
-    fn dry_run_does_not_satisfy_steps() {
+    fn dry_run_does_not_satisfy_steps_or_call_executor() {
         let plan = plan();
         let mut executor = MockExecutor::dry_run();
-        let report = apply(&plan, &mut executor).unwrap();
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
         assert_eq!(report.status, ApplyStatus::DryRun);
         assert!(report.dry_run);
         assert_eq!(report.executed, vec!["one", "two"]);
         assert!(!executor.is_marked_satisfied("one"));
         assert!(report.verify.is_none());
+        assert_eq!(executor.call_count(), 0);
+    }
+
+    #[test]
+    fn dry_run_apply_is_side_effect_free_with_local_executor() {
+        let probe = temp_marker("dryrun-probe");
+        let action = temp_marker("dryrun-action");
+        let rollback = temp_marker("dryrun-rollback");
+        let plan = side_effect_plan(&probe, &action, &rollback);
+
+        let mut executor = LocalExecutor::new(true);
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::DryRun);
+        assert!(!probe.exists());
+        assert!(!action.exists());
+        assert!(!rollback.exists());
+    }
+
+    #[test]
+    fn rollback_dry_run_is_side_effect_free_with_local_executor() {
+        let probe = temp_marker("rb-probe");
+        let action = temp_marker("rb-action");
+        let rollback_marker = temp_marker("rb-rollback");
+        let plan = side_effect_plan(&probe, &action, &rollback_marker);
+
+        let mut executor = LocalExecutor::new(true);
+        let report = rollback(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, RollbackStatus::DryRun);
+        assert!(report.errors.is_empty());
+        assert!(!probe.exists());
+        assert!(!action.exists());
+        assert!(!rollback_marker.exists());
     }
 
     #[test]
     fn failure_rolls_back_applied_steps() {
         let plan = plan();
         let mut executor = MockExecutor::new().fail_on("two");
-        let report = apply(&plan, &mut executor).unwrap();
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
         assert_eq!(report.status, ApplyStatus::RolledBack);
         assert_eq!(report.executed, vec!["one"]);
         assert_eq!(report.rolled_back, vec!["one"]);
+        assert!(report.rollback_errors.is_empty());
         assert!(report.error.is_some());
         assert!(!executor.is_marked_satisfied("one"));
     }
 
     #[test]
-    fn rollback_undoes_satisfied_steps() {
+    fn probe_failure_compensates_applied_steps() {
         let plan = plan();
-        let mut executor = MockExecutor::new();
-        apply(&plan, &mut executor).unwrap();
-        let report = rollback(&plan, &mut executor).unwrap();
-        assert_eq!(report.rolled_back, vec!["two", "one"]);
+        let mut executor = MockExecutor::new().fail_probe_on("two");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert_eq!(report.executed, vec!["one"]);
+        assert_eq!(report.rolled_back, vec!["one"]);
+        assert!(report.error.unwrap().contains("two"));
         assert!(!executor.is_marked_satisfied("one"));
+    }
+
+    #[test]
+    fn verify_error_compensates_applied_steps() {
+        let plan = plan();
+        let mut executor = MockExecutor::new().fail_probe_after_run("one");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert_eq!(report.executed, vec!["one", "two"]);
+        assert_eq!(report.rolled_back, vec!["two", "one"]);
+        assert!(report.error.is_some());
+        assert!(report.rollback_errors.is_empty());
+    }
+
+    #[test]
+    fn verify_mismatch_compensates_applied_steps() {
+        let plan = plan();
+        let mut executor = MockExecutor::new().without_satisfying("two");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert_eq!(report.rolled_back, vec!["two", "one"]);
+        let verify = report.verify.as_ref().unwrap();
+        assert!(!verify.ok);
+        assert!(report.error.unwrap().contains("verification failed"));
+    }
+
+    #[test]
+    fn rollback_failure_never_reports_rolled_back() {
+        let plan = plan();
+        let mut executor = MockExecutor::new().fail_on("two").fail_rollback_on("one");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert_eq!(report.executed, vec!["one"]);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert_eq!(report.rollback_errors[0].step_id, "one");
+        assert!(report.error.is_some());
+    }
+
+    #[test]
+    fn partial_rollback_failure_reports_partially_rolled_back() {
+        let plan = Plan::new(
+            "demo",
+            "Demo",
+            vec![step("one"), step("two"), step("three")],
+        );
+        let mut executor = MockExecutor::new().fail_on("three").fail_rollback_on("two");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::PartiallyRolledBack);
+        assert_eq!(report.rolled_back, vec!["one"]);
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert_eq!(report.rollback_errors[0].step_id, "two");
+        assert!(report.error.is_some());
+    }
+
+    #[test]
+    fn compensation_only_targets_steps_executed_in_this_run() {
+        let plan = Plan::new(
+            "demo",
+            "Demo",
+            vec![step("existing"), step("one"), step("failing")],
+        );
+        let mut executor = MockExecutor::with_satisfied(["existing"]).fail_on("failing");
+        let report = apply(&plan, &mut executor, &supported_gate()).unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert_eq!(report.skipped, vec!["existing"]);
+        assert_eq!(report.rolled_back, vec!["one"]);
+        assert!(executor.is_marked_satisfied("existing"));
+        assert!(!executor.is_marked_satisfied("one"));
+    }
+
+    #[test]
+    fn apply_rejects_unsupported_host_before_executor_calls() {
+        let mut executor = MockExecutor::new();
+        let err = apply(&plan(), &mut executor, &unsupported_host_gate()).unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedOs(_)));
+        assert_eq!(executor.call_count(), 0);
+        assert!(!executor.is_marked_satisfied("one"));
+    }
+
+    #[test]
+    fn apply_dry_run_rejects_unsupported_host_before_executor_calls() {
+        let mut executor = MockExecutor::dry_run();
+        let err = apply(&plan(), &mut executor, &unsupported_host_gate()).unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedOs(_)));
+        assert_eq!(executor.call_count(), 0);
+    }
+
+    #[test]
+    fn apply_rejects_app_os_mismatch_before_executor_calls() {
+        let mut executor = MockExecutor::new();
+        let err = apply(&plan(), &mut executor, &app_mismatch_gate()).unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedAppOs { .. }));
+        assert_eq!(executor.call_count(), 0);
+    }
+
+    #[test]
+    fn rollback_rejects_unsupported_host_before_executor_calls() {
+        let mut executor = MockExecutor::new();
+        let err = rollback(&plan(), &mut executor, &unsupported_host_gate()).unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedOs(_)));
+        assert_eq!(executor.call_count(), 0);
+        assert!(executor.rolled_back.is_empty());
+    }
+
+    #[test]
+    fn rollback_rejects_app_os_mismatch_before_executor_calls() {
+        let mut executor = MockExecutor::new();
+        let err = rollback(&plan(), &mut executor, &app_mismatch_gate()).unwrap_err();
+        assert!(matches!(err, CoreError::UnsupportedAppOs { .. }));
+        assert_eq!(executor.call_count(), 0);
     }
 
     #[test]
@@ -331,11 +708,46 @@ mod tests {
             )],
         );
         let mut executor = MockExecutor::new();
-        let first = apply(&plan, &mut executor).unwrap();
+        let first = apply(&plan, &mut executor, &supported_gate()).unwrap();
         assert_eq!(first.executed, vec!["run"]);
         assert!(first.verify.as_ref().unwrap().ok);
-        let second = apply(&plan, &mut executor).unwrap();
+        let second = apply(&plan, &mut executor, &supported_gate()).unwrap();
         assert_eq!(second.executed, vec!["run"]);
+    }
+
+    #[test]
+    fn rollback_undoes_satisfied_steps() {
+        let plan = plan();
+        let mut executor = MockExecutor::new();
+        let gate = supported_gate();
+        apply(&plan, &mut executor, &gate).unwrap();
+        let report = rollback(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(report.status, RollbackStatus::Complete);
+        assert_eq!(report.rolled_back, vec!["two", "one"]);
+        assert!(report.errors.is_empty());
+        assert!(!executor.is_marked_satisfied("one"));
+    }
+
+    #[test]
+    fn rollback_reports_partial_and_failed_errors() {
+        let plan = plan();
+        let mut executor = MockExecutor::new();
+        let gate = supported_gate();
+        apply(&plan, &mut executor, &gate).unwrap();
+        executor = MockExecutor::with_satisfied(["one", "two"]).fail_rollback_on("two");
+        let report = rollback(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(report.status, RollbackStatus::Partial);
+        assert_eq!(report.rolled_back, vec!["one"]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].step_id, "two");
+
+        let mut failing = MockExecutor::with_satisfied(["one", "two"])
+            .fail_rollback_on("two")
+            .fail_rollback_on("one");
+        let report = rollback(&plan, &mut failing, &gate).unwrap();
+        assert_eq!(report.status, RollbackStatus::Failed);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.errors.len(), 2);
     }
 
     #[test]

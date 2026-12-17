@@ -2,11 +2,11 @@
 //! Minimal stdio JSON-RPC 2.0 MCP server exposing read-only tuxup tools.
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use tuxup_catalog::{plan_for, Catalog};
-use tuxup_core::{preview, MockExecutor, StateFile};
+use tuxup_core::{preview, CoreError, MockExecutor, StateFile, SupportedOs};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "tuxup-mcp";
@@ -192,45 +192,81 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                 preview(&plan, &mut executor).map_err(|err| ToolError::Tool(err.to_string()))?;
             Ok(tool_result(&preview))
         }
-        "tuxup_status" => Ok(tool_result(&status_payload(ctx))),
+        "tuxup_status" => {
+            let payload = status_payload(ctx);
+            let has_error = !payload["state_error"].is_null() || !payload["os_error"].is_null();
+            Ok(tool_result_with_error(&payload, has_error))
+        }
         other => Err(ToolError::Tool(format!("unknown tool: {other}"))),
     }
 }
 
 fn status_payload(ctx: &ServerContext) -> Value {
-    let state = StateFile::load(&ctx.state_path).unwrap_or_default();
-    let installed: Vec<Value> = state
-        .apps
-        .values()
-        .map(|app| {
+    let state_result = StateFile::load(&ctx.state_path);
+    let detected_result = tuxup_core::detect_current();
+    build_status_payload(&ctx.state_path, state_result, detected_result)
+}
+
+fn build_status_payload(
+    state_path: &Path,
+    state_result: Result<StateFile, CoreError>,
+    detected_result: Result<SupportedOs, CoreError>,
+) -> Value {
+    let (installed_apps, state_error): (Vec<Value>, Value) = match state_result {
+        Ok(state) => {
+            let installed = state
+                .apps
+                .values()
+                .map(|app| {
+                    json!({
+                        "app_id": app.app_id,
+                        "plan_id": app.plan_id,
+                        "steps": app.steps,
+                        "installed_at_unix": app.installed_at_unix
+                    })
+                })
+                .collect();
+            (installed, Value::Null)
+        }
+        Err(err) => (
+            Vec::new(),
+            json!({ "kind": "state_error", "message": err.to_string() }),
+        ),
+    };
+
+    let (detected_os, os_error): (Value, Value) = match detected_result {
+        Ok(os) => (
             json!({
-                "app_id": app.app_id,
-                "plan_id": app.plan_id,
-                "steps": app.steps,
-                "installed_at_unix": app.installed_at_unix
-            })
-        })
-        .collect();
-    let detected_os = tuxup_core::detect_current().ok().map(|os| {
-        json!({
-            "id": os.id(),
-            "name": os.pretty_name()
-        })
-    });
+                "id": os.id(),
+                "name": os.pretty_name()
+            }),
+            Value::Null,
+        ),
+        Err(err) => (
+            Value::Null,
+            json!({ "kind": "os_error", "message": err.to_string() }),
+        ),
+    };
 
     json!({
-        "state_path": ctx.state_path.display().to_string(),
+        "state_path": state_path.display().to_string(),
         "supported_os": tuxup_catalog::SUPPORTED_OS_IDS,
         "detected_os": detected_os,
-        "installed_apps": installed
+        "os_error": os_error,
+        "state_error": state_error,
+        "installed_apps": installed_apps
     })
 }
 
 fn tool_result(value: &impl serde::Serialize) -> Value {
+    tool_result_with_error(value, false)
+}
+
+fn tool_result_with_error(value: &impl serde::Serialize, is_error: bool) -> Value {
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
-        "isError": false
+        "isError": is_error
     })
 }
 
@@ -375,5 +411,71 @@ mod tests {
     fn parse_errors_return_minus_32700() {
         let response = handle_line("{not json", &ctx()).unwrap();
         assert_eq!(response["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn status_surfaces_state_and_os_errors_explicitly() {
+        let payload = build_status_payload(
+            Path::new("/tmp/state.json"),
+            Err(CoreError::State("corrupt state".to_string())),
+            Err(CoreError::UnsupportedOs("unsupported host".to_string())),
+        );
+        assert_eq!(payload["state_error"]["kind"], "state_error");
+        assert!(payload["state_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("corrupt state"));
+        assert_eq!(payload["os_error"]["kind"], "os_error");
+        assert!(payload["os_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported host"));
+        assert!(payload["detected_os"].is_null());
+        assert!(payload["installed_apps"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_reports_corrupt_state_file_as_tool_error() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "tuxup-mcp-corrupt-{}-{nanos}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{not valid json").unwrap();
+        let context = ServerContext::new(builtin(), path.clone());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "tuxup_status", "arguments": {} }
+        });
+        let response = handle_request(&request, &context).unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["state_error"]["kind"], "state_error");
+        assert!(payload["state_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("parse"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn status_includes_installed_apps_without_errors() {
+        let mut state = StateFile::new();
+        state.record_app("caddy", "plan-caddy", vec!["install-caddy".to_string()]);
+        let payload = build_status_payload(
+            Path::new("/tmp/state.json"),
+            Ok(state),
+            Err(CoreError::UnsupportedOs("unsupported host".to_string())),
+        );
+        assert!(payload["state_error"].is_null());
+        assert_eq!(payload["installed_apps"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["installed_apps"][0]["app_id"], "caddy");
+        assert_eq!(payload["os_error"]["kind"], "os_error");
     }
 }

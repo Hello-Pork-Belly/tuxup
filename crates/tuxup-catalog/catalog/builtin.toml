@@ -31,7 +31,7 @@ volumes = ["/var/lib/tuxup/tailscale:/var/lib/tailscale"]
 dependencies = ["docker"]
 image = "tailscale/tailscale:latest"
 sudo = true
-healthcheck = { command = "docker inspect tailscale", interval_seconds = 30 }
+healthcheck = { command = "docker exec tailscale tailscale status", interval_seconds = 30 }
 uninstall = ["docker rm -f tailscale", "rm -rf /var/lib/tuxup/tailscale"]
 
 [[apps]]
@@ -46,7 +46,7 @@ volumes = ["/var/lib/tuxup/wg-easy:/etc/wireguard"]
 dependencies = ["docker"]
 image = "ghcr.io/wg-easy/wg-easy:latest"
 sudo = true
-healthcheck = { command = "docker inspect wg-easy", interval_seconds = 30 }
+healthcheck = { command = "docker exec wg-easy wg show", interval_seconds = 30 }
 uninstall = ["docker rm -f wg-easy", "rm -rf /var/lib/tuxup/wg-easy"]
 
 [[apps]]
@@ -60,7 +60,7 @@ ports = []
 volumes = ["/var/lib/tuxup/cloudflared:/etc/cloudflared"]
 dependencies = ["docker"]
 image = "cloudflare/cloudflared:latest"
-healthcheck = { command = "docker inspect cloudflared", interval_seconds = 60 }
+healthcheck = { command = "docker exec cloudflared cloudflared --version", interval_seconds = 60 }
 uninstall = ["docker rm -f cloudflared", "rm -rf /var/lib/tuxup/cloudflared"]
 
 [[apps]]
@@ -75,7 +75,7 @@ volumes = ["/var/lib/tuxup/wordpress/html:/var/www/html"]
 dependencies = ["docker"]
 image = "wordpress:latest"
 sudo = true
-healthcheck = { command = "docker inspect wordpress", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:8080/wp-login.php", interval_seconds = 30 }
 uninstall = ["docker rm -f wordpress", "rm -rf /var/lib/tuxup/wordpress"]
 
 [[apps]]
@@ -90,7 +90,7 @@ volumes = ["/var/lib/tuxup/caddy/data:/data", "/var/lib/tuxup/caddy/config:/conf
 dependencies = ["docker"]
 image = "caddy:latest"
 sudo = true
-healthcheck = { command = "docker inspect caddy", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1/", interval_seconds = 30 }
 uninstall = ["docker rm -f caddy", "rm -rf /var/lib/tuxup/caddy"]
 
 [[apps]]
@@ -104,7 +104,7 @@ ports = [8222]
 volumes = ["/var/lib/tuxup/vaultwarden:/data"]
 dependencies = ["docker"]
 image = "vaultwarden/server:latest"
-healthcheck = { command = "docker inspect vaultwarden", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:8222/alive", interval_seconds = 30 }
 uninstall = ["docker rm -f vaultwarden", "rm -rf /var/lib/tuxup/vaultwarden"]
 
 [[apps]]
@@ -118,7 +118,7 @@ ports = [3001]
 volumes = ["/var/lib/tuxup/uptime-kuma:/app/data"]
 dependencies = ["docker"]
 image = "louislam/uptime-kuma:1"
-healthcheck = { command = "docker inspect uptime-kuma", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:3001/", interval_seconds = 30 }
 uninstall = ["docker rm -f uptime-kuma", "rm -rf /var/lib/tuxup/uptime-kuma"]
 
 [[apps]]
@@ -132,7 +132,7 @@ ports = [8090]
 volumes = ["/var/lib/tuxup/beszel:/beszel_data"]
 dependencies = ["docker"]
 image = "henrygd/beszel:latest"
-healthcheck = { command = "docker inspect beszel", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:8090/", interval_seconds = 30 }
 uninstall = ["docker rm -f beszel", "rm -rf /var/lib/tuxup/beszel"]
 
 [[apps]]
@@ -146,7 +146,7 @@ ports = [9999]
 volumes = ["/var/run/docker.sock:/var/run/docker.sock:ro"]
 dependencies = ["docker"]
 image = "amir20/dozzle:latest"
-healthcheck = { command = "docker inspect dozzle", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:9999/", interval_seconds = 30 }
 uninstall = ["docker rm -f dozzle"]
 
 [[apps]]
@@ -161,7 +161,7 @@ ports = [5678]
 volumes = ["/var/lib/tuxup/n8n:/home/node/.n8n"]
 dependencies = ["docker"]
 image = "n8nio/n8n:latest"
-healthcheck = { command = "docker inspect n8n", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:5678/healthz", interval_seconds = 30 }
 uninstall = ["docker rm -f n8n", "rm -rf /var/lib/tuxup/n8n"]
 
 [[apps]]
@@ -175,7 +175,7 @@ ports = [3000]
 volumes = ["/var/lib/tuxup/homepage:/app/config"]
 dependencies = ["docker"]
 image = "ghcr.io/gethomepage/homepage:latest"
-healthcheck = { command = "docker inspect homepage", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:3000/", interval_seconds = 30 }
 uninstall = ["docker rm -f homepage", "rm -rf /var/lib/tuxup/homepage"]
 
 [[apps]]
@@ -189,7 +189,7 @@ ports = [4533]
 volumes = ["/var/lib/tuxup/navidrome:/data", "/var/lib/tuxup/navidrome/music:/music:ro"]
 dependencies = ["docker"]
 image = "deluan/navidrome:latest"
-healthcheck = { command = "docker inspect navidrome", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:4533/ping", interval_seconds = 30 }
 uninstall = ["docker rm -f navidrome", "rm -rf /var/lib/tuxup/navidrome"]
 
 [[apps]]
@@ -203,7 +203,7 @@ ports = [8081]
 volumes = ["/var/lib/tuxup/filebrowser/db:/database", "/var/lib/tuxup/filebrowser/files:/srv"]
 dependencies = ["docker"]
 image = "filebrowser/filebrowser:latest"
-healthcheck = { command = "docker inspect filebrowser", interval_seconds = 30 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:8081/health", interval_seconds = 30 }
 uninstall = ["docker rm -f filebrowser", "rm -rf /var/lib/tuxup/filebrowser"]
 
 # Optional media server entry. Hardware transcoding is disabled by default so
@@ -222,5 +222,5 @@ dependencies = ["docker"]
 image = "jellyfin/jellyfin:latest"
 optional = true
 hardware_transcoding = false
-healthcheck = { command = "docker inspect jellyfin", interval_seconds = 60 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:8096/health", interval_seconds = 60 }
 uninstall = ["docker rm -f jellyfin", "rm -rf /var/lib/tuxup/jellyfin"]

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,17 +176,25 @@ impl Catalog {
             }
 
             for volume in &app.volumes {
-                if !volume.contains(':') || volume.trim().is_empty() {
-                    errors.push(format!(
-                        "app `{}` volume `{}` must use host:container form",
+                match volume.split_once(':') {
+                    Some((host, container))
+                        if !host.trim().is_empty() && !container.trim().is_empty() => {}
+                    _ => errors.push(format!(
+                        "app `{}` volume `{}` must use non-empty host:container form",
                         app.id, volume
-                    ));
+                    )),
                 }
             }
 
             if let Some(healthcheck) = &app.healthcheck {
                 if healthcheck.command.trim().is_empty() {
                     errors.push(format!("app `{}` healthcheck command is empty", app.id));
+                }
+                if healthcheck.interval_seconds == 0 || healthcheck.interval_seconds > 3600 {
+                    errors.push(format!(
+                        "app `{}` healthcheck interval_seconds {} must be in 1..=3600",
+                        app.id, healthcheck.interval_seconds
+                    ));
                 }
             }
 
@@ -209,6 +217,10 @@ impl Catalog {
                     errors.push(format!("app `{}` has an empty dependency", app.id));
                     continue;
                 }
+                if dependency == &app.id {
+                    errors.push(format!("app `{}` depends on itself", app.id));
+                    continue;
+                }
                 let known = app_ids.contains(dependency)
                     || SYSTEM_DEPENDENCIES.contains(&dependency.as_str());
                 if !known {
@@ -220,11 +232,66 @@ impl Catalog {
             }
         }
 
+        detect_dependency_cycles(&self.apps, &app_ids, &mut errors);
+
         if errors.is_empty() {
             Ok(())
         } else {
             Err(CatalogError::Validation(errors))
         }
+    }
+}
+
+fn detect_dependency_cycles(apps: &[App], app_ids: &BTreeSet<String>, errors: &mut Vec<String>) {
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for app in apps {
+        let deps = app
+            .dependencies
+            .iter()
+            .filter(|dependency| {
+                dependency.as_str() != app.id && app_ids.contains(dependency.as_str())
+            })
+            .cloned()
+            .collect();
+        edges.insert(app.id.clone(), deps);
+    }
+
+    fn visit(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        marks: &mut BTreeMap<String, u8>,
+        stack: &mut Vec<String>,
+        errors: &mut Vec<String>,
+    ) {
+        match marks.get(node).copied() {
+            Some(2) => return,
+            Some(1) => {
+                if let Some(position) = stack.iter().position(|entry| entry == node) {
+                    let mut cycle: Vec<String> = stack[position..].to_vec();
+                    cycle.push(node.to_string());
+                    errors.push(format!("dependency cycle detected: {}", cycle.join(" -> ")));
+                }
+                return;
+            }
+            _ => {}
+        }
+        marks.insert(node.to_string(), 1);
+        stack.push(node.to_string());
+        if let Some(dependencies) = edges.get(node) {
+            for dependency in dependencies {
+                if edges.contains_key(dependency) {
+                    visit(dependency, edges, marks, stack, errors);
+                }
+            }
+        }
+        stack.pop();
+        marks.insert(node.to_string(), 2);
+    }
+
+    let mut marks = BTreeMap::new();
+    let mut stack = Vec::new();
+    for node in edges.keys() {
+        visit(node, &edges, &mut marks, &mut stack, errors);
     }
 }
 
@@ -315,5 +382,63 @@ mod tests {
         app.dependencies = vec!["mystery".to_string()];
         let catalog = base_catalog(vec![app]);
         assert!(catalog.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_volumes_with_empty_side() {
+        for bad in [":/data", "/data:", ":", "no-colon"] {
+            let mut app = base_app("demo", "web");
+            app.volumes = vec![bad.to_string()];
+            let catalog = base_catalog(vec![app]);
+            assert!(
+                catalog.validate().is_err(),
+                "volume `{bad}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_volumes_with_options() {
+        let mut app = base_app("demo", "web");
+        app.volumes = vec!["/var/run/docker.sock:/var/run/docker.sock:ro".to_string()];
+        let catalog = base_catalog(vec![app]);
+        assert!(catalog.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_self_dependency() {
+        let mut app = base_app("demo", "web");
+        app.dependencies = vec!["demo".to_string()];
+        let catalog = base_catalog(vec![app]);
+        let err = catalog.validate().unwrap_err().to_string();
+        assert!(err.contains("depends on itself"), "{err}");
+    }
+
+    #[test]
+    fn rejects_dependency_cycles() {
+        let mut a = base_app("a", "web");
+        a.dependencies = vec!["b".to_string()];
+        let mut b = base_app("b", "web");
+        b.dependencies = vec!["a".to_string()];
+        let catalog = base_catalog(vec![a, b]);
+        let err = catalog.validate().unwrap_err().to_string();
+        assert!(err.contains("dependency cycle"), "{err}");
+    }
+
+    #[test]
+    fn validates_healthcheck_interval_bounds() {
+        for (interval, expected_ok) in [(0, false), (1, true), (3600, true), (3601, false)] {
+            let mut app = base_app("demo", "web");
+            app.healthcheck = Some(Healthcheck {
+                command: "true".to_string(),
+                interval_seconds: interval,
+            });
+            let catalog = base_catalog(vec![app]);
+            assert_eq!(
+                catalog.validate().is_ok(),
+                expected_ok,
+                "interval {interval}"
+            );
+        }
     }
 }

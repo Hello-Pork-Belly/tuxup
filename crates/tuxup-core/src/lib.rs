@@ -13,10 +13,10 @@ pub mod transaction;
 pub use action::{Action, IdempotencyCheck, Step};
 pub use error::{CoreError, ExecutorError};
 pub use executor::{LocalExecutor, MockExecutor, SystemExecutor};
-pub use os::{detect_current, OsInfo, SupportedOs};
+pub use os::{detect_current, ExecutionGate, OsInfo, SupportedOs};
 pub use plan::{ChangePreview, Plan, StepPreview};
 pub use state::{InstalledApp, StateFile};
 pub use transaction::{
-    apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, VerifyCheck,
-    VerifyReport,
+    apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, RollbackStatus,
+    StepFailure, VerifyCheck, VerifyReport,
 };

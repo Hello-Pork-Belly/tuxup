@@ -26,6 +26,14 @@ pub enum ExecutorError {
 pub enum CoreError {
     #[error("unsupported operating system: {0}")]
     UnsupportedOs(String),
+    #[error(
+        "application does not support host operating system `{host_os}` (supported: {})",
+        app_supported_os.join(", ")
+    )]
+    UnsupportedAppOs {
+        host_os: String,
+        app_supported_os: Vec<String>,
+    },
     #[error("could not read /etc/os-release: {0}")]
     OsReleaseRead(String),
     #[error("could not parse /etc/os-release: {0}")]
