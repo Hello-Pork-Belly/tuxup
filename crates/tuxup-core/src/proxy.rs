@@ -97,7 +97,7 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet caddy; then systemctl reload caddy; fi".to_string(),
                 "_".to_string(),
                 main_caddyfile_str.clone(),
                 main_caddyfile_bak.clone(),
@@ -195,9 +195,9 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             IdempotencyCheck::Always,
         )
         .with_rollback(Action::Command {
-            program: "systemctl".to_string(),
-            args: vec!["reload".to_string(), "caddy".to_string()],
-            sudo: true,
+            program: "true".to_string(),
+            args: vec![],
+            sudo: false,
         })
         .with_verify_retry(VerifyRetry::new(500, 2)),
         Step::new(

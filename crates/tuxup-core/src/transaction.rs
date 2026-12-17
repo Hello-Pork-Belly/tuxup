@@ -200,6 +200,7 @@ pub fn apply(
 
     match verify(plan, executor) {
         Ok(verify_report) if verify_report.ok => {
+            let mut cleanup_warnings = Vec::new();
             for step in plan.steps.iter().filter(|s| s.post_verify_cleanup) {
                 match executor.is_satisfied(step) {
                     Ok(true) => {
@@ -208,46 +209,19 @@ pub fn apply(
                     }
                     Ok(false) => {}
                     Err(source) => {
-                        return Ok(ApplyReport {
-                            plan_id: plan.id.clone(),
-                            app_id: plan.app_id.clone(),
-                            dry_run: false,
-                            status: ApplyStatus::Failed,
-                            executed,
-                            skipped,
-                            rolled_back: Vec::new(),
-                            rollback_errors: Vec::new(),
-                            error: Some(
-                                CoreError::StepFailed {
-                                    step: step.id.clone(),
-                                    source,
-                                }
-                                .to_string(),
-                            ),
-                            verify: Some(verify_report),
+                        cleanup_warnings.push(StepFailure {
+                            step_id: step.id.clone(),
+                            message: source.to_string(),
                         });
+                        continue;
                     }
                 }
                 match executor.run(step) {
                     Ok(()) => executed.push(step.id.clone()),
                     Err(source) => {
-                        return Ok(ApplyReport {
-                            plan_id: plan.id.clone(),
-                            app_id: plan.app_id.clone(),
-                            dry_run: false,
-                            status: ApplyStatus::Failed,
-                            executed,
-                            skipped,
-                            rolled_back: Vec::new(),
-                            rollback_errors: Vec::new(),
-                            error: Some(
-                                CoreError::StepFailed {
-                                    step: step.id.clone(),
-                                    source,
-                                }
-                                .to_string(),
-                            ),
-                            verify: Some(verify_report),
+                        cleanup_warnings.push(StepFailure {
+                            step_id: step.id.clone(),
+                            message: source.to_string(),
                         });
                     }
                 }
@@ -260,7 +234,7 @@ pub fn apply(
                 executed,
                 skipped,
                 rolled_back: Vec::new(),
-                rollback_errors: Vec::new(),
+                rollback_errors: cleanup_warnings,
                 error: None,
                 verify: Some(verify_report),
             })
@@ -1261,5 +1235,68 @@ exit 1
             "ownership-drifted container must never be removed by compensation"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_verify_cleanup_runs_only_after_verification_passes_and_skips_on_verify_failure() {
+        let plan = Plan::new(
+            "cleanup-lifecycle",
+            "Cleanup Lifecycle",
+            vec![
+                Step::new(
+                    "mutate",
+                    "Mutate state",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_rollback(Action::Command {
+                    program: "true".to_string(),
+                    args: vec![],
+                    sudo: false,
+                }),
+                Step::new(
+                    "verify-probe",
+                    "Deferred probe",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::CommandSucceeds {
+                        program: "true".to_string(),
+                        args: vec![],
+                    },
+                )
+                .with_read_only()
+                .with_verify_retry(crate::action::VerifyRetry::new(1, 1)),
+                Step::new(
+                    "cleanup-backup",
+                    "Post-verify cleanup",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_post_verify_cleanup(),
+            ],
+        );
+
+        let mut fail_exec = MockExecutor::new().fail_probe_on("verify-probe");
+        let r_fail = apply(&plan, &mut fail_exec, &supported_gate()).unwrap();
+        assert_eq!(r_fail.status, ApplyStatus::RolledBack);
+        assert!(!r_fail.executed.contains(&"cleanup-backup".to_string()));
+        assert!(r_fail.rolled_back.contains(&"mutate".to_string()));
+
+        let mut ok_exec = MockExecutor::new();
+        ok_exec.mark_satisfied("verify-probe");
+        let r_ok = apply(&plan, &mut ok_exec, &supported_gate()).unwrap();
+        assert_eq!(r_ok.status, ApplyStatus::Applied);
+        assert!(r_ok.executed.contains(&"cleanup-backup".to_string()));
     }
 }
