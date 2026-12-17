@@ -127,6 +127,22 @@ impl ExecutionGate {
         }
     }
 
+    /// Construct a gate permitting the specified supported OS (used by core plans and tests).
+    pub fn allow(os: SupportedOs) -> Self {
+        let (id, version_id) = match os {
+            SupportedOs::DebianBookworm => ("debian", "12"),
+            SupportedOs::UbuntuNoble => ("ubuntu", "24.04"),
+        };
+        Self::new(
+            OsInfo {
+                id: id.to_string(),
+                version_id: version_id.to_string(),
+                pretty_name: os.pretty_name().to_string(),
+            },
+            vec![os.id().to_string()],
+        )
+    }
+
     /// Build a gate from raw `/etc/os-release` contents without touching the host.
     pub fn from_release_contents(
         contents: &str,

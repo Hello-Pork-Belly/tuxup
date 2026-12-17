@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use tuxup_catalog::{plan_for, Catalog};
-use tuxup_core::{preview, CoreError, MockExecutor, StateFile, SupportedOs};
+use tuxup_core::{
+    build_backup_plan, build_docker_install_plan, build_harden_plan, build_proxy_site_plan,
+    build_restore_plan, preview, BackupConfig, CoreError, DockerConfig, HardenConfig, MockExecutor,
+    ProxySiteConfig, StateFile, SupportedOs,
+};
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "tuxup-mcp";
@@ -155,6 +159,70 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "tuxup_harden_plan",
+            "description": "Build a dry-run change preview for VPS hardening.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ssh_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "authorized_keys": { "type": "string" },
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
+                },
+                "required": ["ssh_port", "authorized_keys"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "tuxup_docker_plan",
+            "description": "Build a dry-run change preview for Docker Engine installation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "tuxup_proxy_plan",
+            "description": "Build a dry-run change preview for a Caddy reverse-proxy site.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string" },
+                    "email": { "type": "string" },
+                    "upstream": { "type": "string" }
+                },
+                "required": ["domain", "email", "upstream"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "tuxup_backup_plan",
+            "description": "Build a dry-run change preview for snapshot backup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output": { "type": "string" }
+                },
+                "required": ["output"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "tuxup_restore_plan",
+            "description": "Build a dry-run change preview for checksum-verified restore.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "archive": { "type": "string" },
+                    "sha256": { "type": "string" }
+                },
+                "required": ["archive", "sha256"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -197,6 +265,87 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
             let has_error = !payload["state_error"].is_null() || !payload["os_error"].is_null();
             Ok(tool_result_with_error(&payload, has_error))
         }
+        "tuxup_harden_plan" => {
+            let port = arguments
+                .get("ssh_port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| ToolError::InvalidParams("missing valid `ssh_port`".to_string()))?;
+            let keys = arguments
+                .get("authorized_keys")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ToolError::InvalidParams("missing string `authorized_keys`".to_string())
+                })?;
+            let os = parse_optional_os(arguments.get("os"))?;
+            let plan = build_harden_plan(&HardenConfig::new(port, keys), os)
+                .map_err(|e| ToolError::Tool(e.to_string()))?;
+            let mut executor = MockExecutor::dry_run();
+            let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
+            Ok(tool_result(&prev))
+        }
+        "tuxup_docker_plan" => {
+            let os = parse_optional_os(arguments.get("os"))?;
+            let plan = build_docker_install_plan(&DockerConfig::default(), os)
+                .map_err(|e| ToolError::Tool(e.to_string()))?;
+            let mut executor = MockExecutor::dry_run();
+            let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
+            Ok(tool_result(&prev))
+        }
+        "tuxup_proxy_plan" => {
+            let site = ProxySiteConfig {
+                domain: arguments
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidParams("missing `domain`".to_string()))?
+                    .to_string(),
+                email: arguments
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidParams("missing `email`".to_string()))?
+                    .to_string(),
+                upstream: arguments
+                    .get("upstream")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidParams("missing `upstream`".to_string()))?
+                    .to_string(),
+            };
+            let plan = build_proxy_site_plan(&site).map_err(|e| ToolError::Tool(e.to_string()))?;
+            let mut executor = MockExecutor::dry_run();
+            let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
+            Ok(tool_result(&prev))
+        }
+        "tuxup_backup_plan" => {
+            let output = arguments
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidParams("missing `output`".to_string()))?;
+            let cfg = BackupConfig {
+                state_dir: PathBuf::from("/var/lib/tuxup"),
+                proxy_dir: PathBuf::from("/etc/caddy"),
+                apps_dir: PathBuf::from("/opt/tuxup"),
+                output_archive: PathBuf::from(output),
+            };
+            let plan = build_backup_plan(&cfg).map_err(|e| ToolError::Tool(e.to_string()))?;
+            let mut executor = MockExecutor::dry_run();
+            let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
+            Ok(tool_result(&prev))
+        }
+        "tuxup_restore_plan" => {
+            let archive = arguments
+                .get("archive")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidParams("missing `archive`".to_string()))?;
+            let sha256 = arguments
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidParams("missing `sha256`".to_string()))?;
+            let plan = build_restore_plan(Path::new(archive), sha256, Path::new("/"))
+                .map_err(|e| ToolError::Tool(e.to_string()))?;
+            let mut executor = MockExecutor::dry_run();
+            let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
+            Ok(tool_result(&prev))
+        }
         other => Err(ToolError::Tool(format!("unknown tool: {other}"))),
     }
 }
@@ -205,6 +354,19 @@ fn status_payload(ctx: &ServerContext) -> Value {
     let state_result = StateFile::load(&ctx.state_path);
     let detected_result = tuxup_core::detect_current();
     build_status_payload(&ctx.state_path, state_result, detected_result)
+}
+
+fn parse_optional_os(value: Option<&Value>) -> Result<SupportedOs, ToolError> {
+    match value {
+        None | Some(Value::Null) => Ok(SupportedOs::DebianBookworm),
+        Some(v) => match v.as_str() {
+            Some("debian-12") => Ok(SupportedOs::DebianBookworm),
+            Some("ubuntu-24.04") => Ok(SupportedOs::UbuntuNoble),
+            _ => Err(ToolError::InvalidParams(
+                "invalid `os`: expected `debian-12` or `ubuntu-24.04`".to_string(),
+            )),
+        },
+    }
 }
 
 fn build_status_payload(
@@ -319,14 +481,65 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_three_tools() {
+    fn tools_list_exposes_all_m2_tools() {
         let response = call("tools/list", json!({}));
         let tools = response["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["tuxup_list_apps", "tuxup_plan", "tuxup_status"]);
+        assert_eq!(
+            names,
+            vec![
+                "tuxup_list_apps",
+                "tuxup_plan",
+                "tuxup_status",
+                "tuxup_harden_plan",
+                "tuxup_docker_plan",
+                "tuxup_proxy_plan",
+                "tuxup_backup_plan",
+                "tuxup_restore_plan",
+            ]
+        );
+    }
+
+    #[test]
+    fn m2_plan_tools_return_dry_run_previews() {
+        let r1 = call(
+            "tools/call",
+            json!({
+                "name": "tuxup_harden_plan",
+                "arguments": { "ssh_port": 2222, "authorized_keys": "/root/.ssh/authorized_keys" }
+            }),
+        );
+        assert_eq!(r1["result"]["isError"], false);
+
+        let r2 = call(
+            "tools/call",
+            json!({ "name": "tuxup_docker_plan", "arguments": {} }),
+        );
+        assert_eq!(r2["result"]["isError"], false);
+
+        let r3 = call(
+            "tools/call",
+            json!({
+                "name": "tuxup_proxy_plan",
+                "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "localhost:8080" }
+            }),
+        );
+        assert_eq!(r3["result"]["isError"], false);
+
+        let r4 = call(
+            "tools/call",
+            json!({ "name": "tuxup_backup_plan", "arguments": { "output": "/tmp/snap.tar.gz" } }),
+        );
+        assert_eq!(r4["result"]["isError"], false);
+
+        let r5 = call(
+            "tools/call",
+            json!({ "name": "tuxup_restore_plan", "arguments": { "archive": "/tmp/snap.tar.gz", "sha256": "a".repeat(64) } }),
+        );
+        assert_eq!(r5["result"]["isError"], false);
     }
 
     #[test]

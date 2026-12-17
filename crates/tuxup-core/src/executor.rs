@@ -95,32 +95,99 @@ impl LocalExecutor {
             Action::WriteFile { path, contents } => {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|source| ExecutorError::Io {
-                            path: parent.display().to_string(),
-                            source,
-                        })?;
+                        if let Err(source) = fs::create_dir_all(parent) {
+                            if step_sudo && source.kind() == std::io::ErrorKind::PermissionDenied {
+                                run_command(
+                                    "mkdir",
+                                    &["-p".to_string(), parent.display().to_string()],
+                                    true,
+                                )?;
+                            } else {
+                                return Err(ExecutorError::Io {
+                                    path: parent.display().to_string(),
+                                    source,
+                                });
+                            }
+                        }
                     }
                 }
-                fs::write(path, contents).map_err(|source| ExecutorError::Io {
-                    path: path.display().to_string(),
-                    source,
-                })
+                if let Err(source) = fs::write(path, contents) {
+                    if step_sudo && source.kind() == std::io::ErrorKind::PermissionDenied {
+                        use std::io::Write;
+                        let (program, args) =
+                            command_parts("tee", &[path.display().to_string()], true);
+                        let mut child = Command::new(&program)
+                            .args(&args)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                            .map_err(|err| ExecutorError::Spawn {
+                                program: program.clone(),
+                                source: err,
+                            })?;
+                        if let Some(mut stdin) = child.stdin.take() {
+                            stdin.write_all(contents.as_bytes()).map_err(|err| {
+                                ExecutorError::Io {
+                                    path: path.display().to_string(),
+                                    source: err,
+                                }
+                            })?;
+                        }
+                        let status = child.wait().map_err(|err| ExecutorError::Spawn {
+                            program: program.clone(),
+                            source: err,
+                        })?;
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(ExecutorError::CommandFailed {
+                                program,
+                                status: status.code().unwrap_or(-1),
+                            })
+                        }
+                    } else {
+                        Err(ExecutorError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        })
+                    }
+                } else {
+                    Ok(())
+                }
             }
             Action::RemoveFile { path } => {
                 if path.exists() {
-                    fs::remove_file(path).map_err(|source| ExecutorError::Io {
-                        path: path.display().to_string(),
-                        source,
-                    })?;
+                    if let Err(source) = fs::remove_file(path) {
+                        if step_sudo && source.kind() == std::io::ErrorKind::PermissionDenied {
+                            return run_command(
+                                "rm",
+                                &["-f".to_string(), path.display().to_string()],
+                                true,
+                            );
+                        }
+                        return Err(ExecutorError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        });
+                    }
                 }
                 Ok(())
             }
             Action::RemoveDir { path } => {
                 if path.exists() {
-                    fs::remove_dir_all(path).map_err(|source| ExecutorError::Io {
-                        path: path.display().to_string(),
-                        source,
-                    })?;
+                    if let Err(source) = fs::remove_dir_all(path) {
+                        if step_sudo && source.kind() == std::io::ErrorKind::PermissionDenied {
+                            return run_command(
+                                "rm",
+                                &["-rf".to_string(), path.display().to_string()],
+                                true,
+                            );
+                        }
+                        return Err(ExecutorError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        });
+                    }
                 }
                 Ok(())
             }

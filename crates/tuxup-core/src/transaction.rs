@@ -137,7 +137,8 @@ pub fn apply(
     for step in &plan.steps {
         // Verification-only probes are evaluated after all mutations, with
         // their bounded retry policy, instead of rolling back mid-apply.
-        if step.read_only && step.retry.is_some() {
+        // Post-verify cleanup steps run only after verification succeeds.
+        if (step.read_only && step.retry.is_some()) || step.post_verify_cleanup {
             continue;
         }
         match executor.is_satisfied(step) {
@@ -198,18 +199,46 @@ pub fn apply(
     }
 
     match verify(plan, executor) {
-        Ok(verify_report) if verify_report.ok => Ok(ApplyReport {
-            plan_id: plan.id.clone(),
-            app_id: plan.app_id.clone(),
-            dry_run: false,
-            status: ApplyStatus::Applied,
-            executed,
-            skipped,
-            rolled_back: Vec::new(),
-            rollback_errors: Vec::new(),
-            error: None,
-            verify: Some(verify_report),
-        }),
+        Ok(verify_report) if verify_report.ok => {
+            let mut cleanup_warnings = Vec::new();
+            for step in plan.steps.iter().filter(|s| s.post_verify_cleanup) {
+                match executor.is_satisfied(step) {
+                    Ok(true) => {
+                        skipped.push(step.id.clone());
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(source) => {
+                        cleanup_warnings.push(StepFailure {
+                            step_id: step.id.clone(),
+                            message: source.to_string(),
+                        });
+                        continue;
+                    }
+                }
+                match executor.run(step) {
+                    Ok(()) => executed.push(step.id.clone()),
+                    Err(source) => {
+                        cleanup_warnings.push(StepFailure {
+                            step_id: step.id.clone(),
+                            message: source.to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(ApplyReport {
+                plan_id: plan.id.clone(),
+                app_id: plan.app_id.clone(),
+                dry_run: false,
+                status: ApplyStatus::Applied,
+                executed,
+                skipped,
+                rolled_back: Vec::new(),
+                rollback_errors: cleanup_warnings,
+                error: None,
+                verify: Some(verify_report),
+            })
+        }
         Ok(verify_report) => {
             let failed: Vec<String> = verify_report
                 .checks
@@ -1206,5 +1235,75 @@ exit 1
             "ownership-drifted container must never be removed by compensation"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_verify_cleanup_runs_only_after_verification_passes_and_skips_on_verify_failure() {
+        let plan = Plan::new(
+            "cleanup-lifecycle",
+            "Cleanup Lifecycle",
+            vec![
+                Step::new(
+                    "mutate",
+                    "Mutate state",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_rollback(Action::Command {
+                    program: "true".to_string(),
+                    args: vec![],
+                    sudo: false,
+                }),
+                Step::new(
+                    "verify-probe",
+                    "Deferred probe",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::CommandSucceeds {
+                        program: "true".to_string(),
+                        args: vec![],
+                    },
+                )
+                .with_read_only()
+                .with_verify_retry(crate::action::VerifyRetry::new(1, 1)),
+                Step::new(
+                    "cleanup-backup",
+                    "Post-verify cleanup",
+                    Action::Command {
+                        program: "true".to_string(),
+                        args: vec![],
+                        sudo: false,
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_post_verify_cleanup(),
+            ],
+        );
+
+        let mut fail_exec = MockExecutor::new().fail_probe_on("verify-probe");
+        let r_fail = apply(&plan, &mut fail_exec, &supported_gate()).unwrap();
+        assert_eq!(r_fail.status, ApplyStatus::RolledBack);
+        assert!(!r_fail.executed.contains(&"cleanup-backup".to_string()));
+        assert!(r_fail.rolled_back.contains(&"mutate".to_string()));
+
+        let mut ok_exec = MockExecutor::new();
+        ok_exec.mark_satisfied("verify-probe");
+        let r_ok = apply(&plan, &mut ok_exec, &supported_gate()).unwrap();
+        assert_eq!(r_ok.status, ApplyStatus::Applied);
+        assert!(r_ok.executed.contains(&"cleanup-backup".to_string()));
+
+        let mut cleanup_fail_exec = MockExecutor::new().fail_on("cleanup-backup");
+        cleanup_fail_exec.mark_satisfied("verify-probe");
+        let r_cleanup_fail = apply(&plan, &mut cleanup_fail_exec, &supported_gate()).unwrap();
+        assert_eq!(r_cleanup_fail.status, ApplyStatus::Applied);
+        assert_eq!(r_cleanup_fail.rollback_errors.len(), 1);
+        assert_eq!(r_cleanup_fail.rollback_errors[0].step_id, "cleanup-backup");
     }
 }
