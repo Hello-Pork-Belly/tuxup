@@ -242,14 +242,11 @@ mod tests {
     fn category_names_are_localized() {
         let en = I18n::new(Lang::En);
         let zh = I18n::new(Lang::Zh);
-        for id in [
-            "networking-access",
-            "web-sites",
-            "ops-automation",
-            "media-cloud",
-        ] {
-            let en_name = en.category_name(id);
-            let zh_name = zh.category_name(id);
+        for category in tuxup_catalog::builtin().categories {
+            let id = category.id;
+
+            let en_name = en.category_name(&id);
+            let zh_name = zh.category_name(&id);
             assert_ne!(en_name, "???");
             assert_ne!(zh_name, "???");
             assert!(!en_name.is_empty());

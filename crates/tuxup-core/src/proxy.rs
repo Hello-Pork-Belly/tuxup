@@ -43,8 +43,10 @@ impl ProxySiteConfig {
             return Err(CoreError::State(format!("invalid email: {e}")));
         }
         if let Some(url) = &self.guide_url {
-            if !url.starts_with("https://") || url.chars().any(char::is_control) {
-                return Err(CoreError::State("guide_url must use https://".to_string()));
+            if !crate::is_valid_https_url(url) {
+                return Err(CoreError::State(
+                    "guide_url must be a valid https:// URL".to_string(),
+                ));
             }
         }
         let u = self.upstream.trim();

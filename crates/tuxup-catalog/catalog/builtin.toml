@@ -88,7 +88,7 @@ uninstall = ["docker rm -f wordpress", "rm -rf /var/lib/tuxup/wordpress"]
 id = "vaultwarden"
 name = "Vaultwarden"
 description = "Lightweight Bitwarden-compatible password manager server."
-category = "web-publishing"
+category = "ops-security"
 ram_mib = 256
 supported_os = ["debian-12", "ubuntu-24.04"]
 ports = ["8222:80"]
@@ -219,13 +219,12 @@ uninstall = ["docker rm -f jellyfin", "rm -rf /var/lib/tuxup/jellyfin"]
 [[apps]]
 id = "headscale"
 name = "Headscale"
-description = "Headscale service managed with a declarative container configuration."
+description = "Open-source coordination server for self-hosted Tailscale clients."
 category = "networking-access"
 ram_mib = 256
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8082]
-volumes = ["/var/lib/tuxup/headscale:/data"]
+ports = ["8082:8080"]
+volumes = ["/var/lib/tuxup/headscale:/etc/headscale"]
 dependencies = ["docker"]
 image = "headscale/headscale:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8082/", interval_seconds = 60 }
@@ -234,29 +233,28 @@ uninstall = ["docker rm -f headscale", "rm -rf /var/lib/tuxup/headscale"]
 [[apps]]
 id = "frp"
 name = "FRP"
-description = "FRP service managed with a declarative container configuration."
+description = "Client/server reverse proxy for exposing services behind NAT."
 category = "networking-access"
 ram_mib = 128
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [7000]
-volumes = ["/var/lib/tuxup/frp:/data"]
+ports = ["7000:7000"]
+volumes = ["/var/lib/tuxup/frp:/etc/frp"]
 dependencies = ["docker"]
-image = "snowdreamtech/frpc:latest"
-healthcheck = { command = "curl -fsS http://127.0.0.1:7000/", interval_seconds = 60 }
+image = "snowdreamtech/frps:latest"
+healthcheck = { command = "docker exec frp sh -c 'kill -0 1'", interval_seconds = 60 }
 uninstall = ["docker rm -f frp", "rm -rf /var/lib/tuxup/frp"]
 
 [[apps]]
 id = "halo"
 name = "Halo"
-description = "Halo service managed with a declarative container configuration."
+description = "Modern Java-based content management system and publishing platform."
 category = "web-publishing"
 ram_mib = 4096
 ram_note = "Recommended RAM is 4 GiB or more; confirm available memory before deployment."
 optional = true
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8091]
-volumes = ["/var/lib/tuxup/halo:/data"]
+ports = ["8091:8090"]
+volumes = ["/var/lib/tuxup/halo:/root/.halo2"]
 dependencies = ["docker"]
 image = "halohub/halo:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8091/", interval_seconds = 60 }
@@ -265,10 +263,9 @@ uninstall = ["docker rm -f halo", "rm -rf /var/lib/tuxup/halo"]
 [[apps]]
 id = "ghost"
 name = "Ghost"
-description = "Ghost service managed with a declarative container configuration."
+description = "Publishing platform for creating and managing blogs and newsletters."
 category = "web-publishing"
 ram_mib = 512
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
 ports = [2368]
 volumes = ["/var/lib/tuxup/ghost:/data"]
@@ -280,13 +277,12 @@ uninstall = ["docker rm -f ghost", "rm -rf /var/lib/tuxup/ghost"]
 [[apps]]
 id = "static-site"
 name = "Static Site"
-description = "Static Site service managed with a declarative container configuration."
+description = "Nginx web server for serving static website files."
 category = "web-publishing"
 ram_mib = 64
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8083]
-volumes = ["/var/lib/tuxup/static-site:/data"]
+ports = ["8083:80"]
+volumes = ["/var/lib/tuxup/static-site:/usr/share/nginx/html"]
 dependencies = ["docker"]
 image = "nginx:alpine"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8083/", interval_seconds = 60 }
@@ -295,28 +291,28 @@ uninstall = ["docker rm -f static-site", "rm -rf /var/lib/tuxup/static-site"]
 [[apps]]
 id = "plex"
 name = "Plex"
-description = "Plex service managed with a declarative container configuration."
+description = "Media server for organizing and streaming personal video and music."
 category = "media-cloud"
 ram_mib = 1024
 ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [32400]
-volumes = ["/var/lib/tuxup/plex:/data"]
+ports = ["32400:32400"]
+volumes = ["/var/lib/tuxup/plex:/config"]
 dependencies = ["docker"]
 image = "plexinc/pms-docker:latest"
-healthcheck = { command = "curl -fsS http://127.0.0.1:32400/", interval_seconds = 60 }
+healthcheck = { command = "curl -fsS http://127.0.0.1:32400/identity", interval_seconds = 60 }
 uninstall = ["docker rm -f plex", "rm -rf /var/lib/tuxup/plex"]
 
 [[apps]]
 id = "emby"
 name = "Emby"
-description = "Emby service managed with a declarative container configuration."
+description = "Media server for organizing and streaming personal media libraries."
 category = "media-cloud"
 ram_mib = 1024
 ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [8097]
-volumes = ["/var/lib/tuxup/emby:/data"]
+ports = ["8097:8096"]
+volumes = ["/var/lib/tuxup/emby:/config"]
 dependencies = ["docker"]
 image = "emby/embyserver:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8097/", interval_seconds = 60 }
@@ -325,13 +321,12 @@ uninstall = ["docker rm -f emby", "rm -rf /var/lib/tuxup/emby"]
 [[apps]]
 id = "audiobookshelf"
 name = "Audiobookshelf"
-description = "Audiobookshelf service managed with a declarative container configuration."
+description = "Self-hosted server for streaming audiobooks and podcasts."
 category = "media-cloud"
 ram_mib = 256
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
-ports = [13378]
-volumes = ["/var/lib/tuxup/audiobookshelf:/data"]
+ports = ["13378:80"]
+volumes = ["/var/lib/tuxup/audiobookshelf:/config"]
 dependencies = ["docker"]
 image = "ghcr.io/advplyr/audiobookshelf:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:13378/", interval_seconds = 60 }
@@ -340,13 +335,12 @@ uninstall = ["docker rm -f audiobookshelf", "rm -rf /var/lib/tuxup/audiobookshel
 [[apps]]
 id = "dockge"
 name = "Dockge"
-description = "Dockge service managed with a declarative container configuration."
+description = "Web interface for managing Docker Compose stacks."
 category = "ops-security"
 ram_mib = 128
-ram_note = "Direct Play recommended; software transcoding is not enabled by default."
 supported_os = ["debian-12", "ubuntu-24.04"]
 ports = [5001]
-volumes = ["/var/lib/tuxup/dockge:/data"]
+volumes = ["/var/lib/tuxup/dockge:/app/data", "/var/run/docker.sock:/var/run/docker.sock"]
 dependencies = ["docker"]
 image = "louislam/dockge:1"
 healthcheck = { command = "curl -fsS http://127.0.0.1:5001/", interval_seconds = 60 }

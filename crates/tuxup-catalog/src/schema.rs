@@ -638,15 +638,7 @@ impl Catalog {
                 errors.push(format!("app `{}` must have a description", app.id));
             }
             if let Some(url) = &app.guide_url {
-                let host = url
-                    .strip_prefix("https://")
-                    .and_then(|rest| rest.split(['/', '?', '#']).next())
-                    .unwrap_or_default();
-                if host.is_empty()
-                    || host.contains(' ')
-                    || !url.starts_with("https://")
-                    || url.chars().any(char::is_control)
-                {
+                if !tuxup_core::is_valid_https_url(url) {
                     errors.push(format!(
                         "app `{}` guide_url must be a valid https:// URL",
                         app.id

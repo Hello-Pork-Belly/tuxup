@@ -1,6 +1,6 @@
 # Changelog
 
-## [v0.2.5-m2] - 2026-12-19
+## [v0.2.5-m2] - 2026-12-18
 
 ### Added
 - Expanded the built-in catalog to five categories with new networking, publishing, media, and operations services; added container memory limits, health checks, and clean uninstall actions.

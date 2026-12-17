@@ -5,12 +5,12 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tuxup_catalog::{plan_for, Catalog};
+use tuxup_catalog::Catalog;
 use tuxup_core::{
-    build_backup_plan, build_docker_install_plan, build_harden_plan, build_proxy_engine_plan,
-    build_proxy_site_plan, build_restore_plan, preview, BackupConfig, CoreError, DockerConfig,
-    HardenConfig, MockExecutor, ProxyEngine, ProxyEngineConfig, ProxySiteConfig, SslMode,
-    StateFile, SupportedOs,
+    build_backup_plan, build_docker_install_plan, build_harden_plan,
+    build_proxy_engine_plan_with_installed, build_proxy_site_plan, build_restore_plan, preview,
+    BackupConfig, CoreError, DockerConfig, HardenConfig, MockExecutor, ProxyEngine,
+    ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile, SupportedOs,
 };
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -145,7 +145,8 @@ fn tool_definitions() -> Vec<Value> {
                     "app": {
                         "type": "string",
                         "description": "Application id from the catalog."
-                    }
+                    },
+                    "deployment_option": { "type": "string", "enum": ["lightweight-caddy-nginx", "openlitespeed-lscache"] }
                 },
                 "required": ["app"],
                 "additionalProperties": false
@@ -200,7 +201,7 @@ fn tool_definitions() -> Vec<Value> {
                     "key_path": { "type": "string" },
                     "guide_url": { "type": "string" }
                 },
-                "required": ["domain", "email", "upstream"],
+                "required": ["domain", "upstream"],
                 "additionalProperties": false
             }
         }),
@@ -259,8 +260,19 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                 .ok_or_else(|| {
                     ToolError::InvalidParams("missing string parameter `app`".to_string())
                 })?;
-            let plan =
-                plan_for(&ctx.catalog, app_id).map_err(|err| ToolError::Tool(err.to_string()))?;
+            let app = ctx
+                .catalog
+                .app(app_id)
+                .ok_or_else(|| ToolError::Tool(format!("unknown app `{app_id}`")))?;
+            let deployment_option = arguments.get("deployment_option").and_then(Value::as_str);
+            let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+                app,
+                &[],
+                &[],
+                None,
+                deployment_option,
+            )
+            .map_err(|err| ToolError::Tool(err.to_string()))?;
             let mut executor = MockExecutor::dry_run();
             let preview =
                 preview(&plan, &mut executor).map_err(|err| ToolError::Tool(err.to_string()))?;
@@ -308,7 +320,7 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                 email: arguments
                     .get("email")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ToolError::InvalidParams("missing `email`".to_string()))?
+                    .unwrap_or("")
                     .to_string(),
                 upstream: arguments
                     .get("upstream")
@@ -347,22 +359,33 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                     ))
                 }
             };
-            let engine_plan = build_proxy_engine_plan(&ProxyEngineConfig {
-                engine,
-                ssl,
-                certificate_path: arguments
-                    .get("cert_path")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from),
-                private_key_path: arguments
-                    .get("key_path")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from),
-                domain: Some(site.domain.clone()),
-                email: Some(site.email.clone()),
-                upstream: Some(site.upstream.clone()),
-                guide_url: site.guide_url.clone(),
-            })
+            if ssl == SslMode::Acme && site.email.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "`email` is required for ACME SSL".into(),
+                ));
+            }
+            let installed = StateFile::load(&ctx.state_path)
+                .map_err(|e| ToolError::Tool(e.to_string()))?
+                .proxy_engine;
+            let engine_plan = build_proxy_engine_plan_with_installed(
+                &ProxyEngineConfig {
+                    engine,
+                    ssl,
+                    certificate_path: arguments
+                        .get("cert_path")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    private_key_path: arguments
+                        .get("key_path")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    domain: Some(site.domain.clone()),
+                    email: Some(site.email.clone()),
+                    upstream: Some(site.upstream.clone()),
+                    guide_url: site.guide_url.clone(),
+                },
+                installed,
+            )
             .map_err(|e| ToolError::Tool(e.to_string()))?;
             let mut plan = engine_plan;
             if engine == ProxyEngine::Caddy && ssl == SslMode::Acme {

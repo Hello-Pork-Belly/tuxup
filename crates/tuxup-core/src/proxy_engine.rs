@@ -76,18 +76,18 @@ fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) 
             SslMode::CloudflareOrigin => format!("{domain} {{\n    tls {} {}\n    reverse_proxy {upstream}\n}}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()),
         },
         ProxyEngine::Nginx => {
-            let tls = if config.ssl == SslMode::CloudflareOrigin { format!("    ssl_certificate {};\n    ssl_certificate_key {};\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
-            format!("server {{\n    listen 80;\n    listen 443 ssl;\n    server_name {domain};\n{tls}    location / {{ proxy_pass http://{upstream}; }}\n}}\n")
+            if config.ssl == SslMode::Acme {
+                format!("server {{\n    listen 80;\n    server_name {domain};\n    location /.well-known/acme-challenge/ {{ root /var/www/html; }}\n    location / {{ proxy_pass http://{upstream}; }}\n}}\n")
+            } else {
+                format!("server {{\n    listen 80;\n    listen 443 ssl;\n    server_name {domain};\n    ssl_certificate {};\n    ssl_certificate_key {};\n    location / {{ proxy_pass http://{upstream}; }}\n}}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display())
+            }
         }
-        ProxyEngine::Ols => format!("virtualHost {domain} {{\n  vhRoot /var/www/{domain}/\n  configFile /usr/local/lsws/conf/vhosts/{domain}.conf\n}}\n# upstream {upstream}; SSL mode {:?}\n", config.ssl),
+        ProxyEngine::Ols => format!("docRoot /var/www/{domain}/html\nindex {{ index.php, index.html }}\ncontext / {{\n  type proxy\n  handler {domain}\n  addDefaultCharset off\n}}\nextprocessor {domain} {{\n  type proxy\n  address http://{upstream}\n  maxConns 100\n  pcKeepAliveTimeout 60\n}}\n{}", if config.ssl == SslMode::CloudflareOrigin { format!("vhssl {{\n  keyFile {}\n  certFile {}\n  certChain 1\n}}\n", config.private_key_path.as_ref().unwrap().display(), config.certificate_path.as_ref().unwrap().display()) } else { String::new() }),
     }
 }
 
 fn validate_https_url(url: &str) -> bool {
-    url.strip_prefix("https://").is_some_and(|rest| {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        !host.is_empty() && !host.contains(' ') && !url.chars().any(char::is_control)
-    })
+    crate::is_valid_https_url(url)
 }
 
 fn pem_block_is_well_formed(contents: &str, begin: &str, end: &str) -> bool {
@@ -142,7 +142,7 @@ pub fn validate_cloudflare_pem(cert_path: &Path, key_path: &Path) -> Result<(), 
             .permissions()
             .mode()
             & 0o777;
-        if mode & 0o077 != 0 {
+        if mode & !0o600 != 0 {
             return Err(CoreError::State(
                 "private key permissions must be 0600 or more restrictive".into(),
             ));
@@ -153,7 +153,137 @@ pub fn validate_cloudflare_pem(cert_path: &Path, key_path: &Path) -> Result<(), 
 
 /// Build a fail-closed engine installation plan. The marker is durable state
 /// for primary-engine ownership; every plan probes it before any mutation.
+pub fn build_proxy_engine_remove_plan(
+    engine: ProxyEngine,
+    domain: &str,
+) -> Result<Plan, CoreError> {
+    if domain.is_empty()
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(CoreError::State("invalid proxy site domain".into()));
+    }
+    let mut steps = Vec::new();
+    let remove_path = match engine {
+        ProxyEngine::Caddy => format!("/etc/caddy/sites/{domain}.caddy"),
+        ProxyEngine::Nginx => format!("/etc/nginx/sites-available/{domain}.conf"),
+        ProxyEngine::Ols => format!("/usr/local/lsws/conf/vhosts/{domain}/vhconf.conf"),
+    };
+    steps.push(
+        Step::new(
+            "proxy-remove-site",
+            "Remove per-domain proxy configuration",
+            Action::RemoveFile {
+                path: PathBuf::from(remove_path),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
+    );
+    if engine == ProxyEngine::Nginx {
+        steps.push(
+            Step::new(
+                "proxy-remove-nginx-link",
+                "Remove enabled Nginx site link",
+                Action::RemoveFile {
+                    path: PathBuf::from(format!("/etc/nginx/sites-enabled/{domain}.conf")),
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true),
+        );
+    }
+    if engine == ProxyEngine::Ols {
+        let script = "set -eu; f=/usr/local/lsws/conf/httpd_config.conf; bak=\"$f.tuxup.bak\"; cp -p \"$f\" \"$bak\"; sed -i \"/virtualHost $1 {/,/^}/d; /map $1 $1/d\" \"$f\"";
+        steps.push(
+            Step::new(
+                "proxy-remove-ols-registration",
+                "Remove OpenLiteSpeed vhost registration",
+                Action::Command {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script.into(), "_".into(), domain.into()],
+                    sudo: true,
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_rollback(Action::Command {
+                program: "mv".into(),
+                args: vec![
+                    "/usr/local/lsws/conf/httpd_config.conf.tuxup.bak".into(),
+                    "/usr/local/lsws/conf/httpd_config.conf".into(),
+                ],
+                sudo: true,
+            }),
+        );
+    }
+    let (preflight, reload): (Vec<String>, Vec<String>) = match engine {
+        ProxyEngine::Caddy => (
+            vec![
+                "caddy".into(),
+                "validate".into(),
+                "--config".into(),
+                "/etc/caddy/Caddyfile".into(),
+            ],
+            vec!["reload".into(), "caddy".into()],
+        ),
+        ProxyEngine::Nginx => (
+            vec!["nginx".into(), "-t".into()],
+            vec!["reload".into(), "nginx".into()],
+        ),
+        ProxyEngine::Ols => (
+            vec!["/usr/local/lsws/bin/lswsctrl".into(), "configtest".into()],
+            vec!["reload".into()],
+        ),
+    };
+    let prog = preflight[0].clone();
+    steps.push(
+        Step::new(
+            "proxy-remove-preflight",
+            "Validate proxy configuration after site removal",
+            Action::Command {
+                program: prog,
+                args: preflight[1..].to_vec(),
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_read_only(),
+    );
+    let prog = if engine == ProxyEngine::Ols {
+        "/usr/local/lsws/bin/lswsctrl".into()
+    } else {
+        "systemctl".into()
+    };
+    steps.push(Step::new(
+        "proxy-remove-reload",
+        "Reload proxy after site removal",
+        Action::Command {
+            program: prog,
+            args: reload,
+            sudo: true,
+        },
+        IdempotencyCheck::Always,
+    ));
+    Ok(Plan::new(
+        format!(
+            "proxy-remove-{}-{domain}",
+            format!("{engine:?}").to_ascii_lowercase()
+        ),
+        format!("Remove {engine:?} site {domain}"),
+        steps,
+    ))
+}
+
 pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreError> {
+    build_proxy_engine_plan_with_installed(config, None)
+}
+
+pub fn build_proxy_engine_plan_with_installed(
+    config: &ProxyEngineConfig,
+    installed: Option<ProxyEngine>,
+) -> Result<Plan, CoreError> {
+    ensure_engine_compatible(installed, config.engine)?;
     if let Some(url) = &config.guide_url {
         if !validate_https_url(url) {
             return Err(CoreError::State(
@@ -168,6 +298,21 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
             ))
         }
         SslMode::CloudflareOrigin => {
+            for path in config
+                .certificate_path
+                .iter()
+                .chain(config.private_key_path.iter())
+            {
+                if !path
+                    .to_string_lossy()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+                {
+                    return Err(CoreError::State(
+                        "certificate paths contain unsupported characters".into(),
+                    ));
+                }
+            }
             let cert = config.certificate_path.as_deref().ok_or_else(|| {
                 CoreError::State("cloudflare-origin requires a certificate path".into())
             })?;
@@ -202,7 +347,18 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
                 args: vec!["-c".into(), install_cmd.into()],
                 sudo: true,
             },
-            IdempotencyCheck::Always,
+            IdempotencyCheck::CommandSucceeds {
+                program: "dpkg-query".into(),
+                args: vec![
+                    "-W".into(),
+                    "-f=${Status}".into(),
+                    match engine {
+                        ProxyEngine::Caddy => "caddy".into(),
+                        ProxyEngine::Nginx => "nginx".into(),
+                        ProxyEngine::Ols => "openlitespeed".into(),
+                    },
+                ],
+            },
         )
         .with_rollback(Action::Command {
             program: "sh".into(),
@@ -256,9 +412,13 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
                 ));
             }
             let path = match engine {
-                ProxyEngine::Caddy => PathBuf::from("/etc/caddy/sites/tuxup.caddy"),
-                ProxyEngine::Nginx => PathBuf::from("/etc/nginx/conf.d/tuxup.conf"),
-                ProxyEngine::Ols => PathBuf::from("/usr/local/lsws/conf/vhosts/tuxup.conf"),
+                ProxyEngine::Caddy => PathBuf::from(format!("/etc/caddy/sites/{domain}.caddy")),
+                ProxyEngine::Nginx => {
+                    PathBuf::from(format!("/etc/nginx/sites-available/{domain}.conf"))
+                }
+                ProxyEngine::Ols => {
+                    PathBuf::from(format!("/usr/local/lsws/conf/vhosts/{domain}/vhconf.conf"))
+                }
             };
             let backup = PathBuf::from(format!("{}.tuxup.bak", path.display()));
             for path in config
@@ -277,8 +437,101 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
                 }
             }
             let contents = render_engine_site(config, domain, upstream);
-            steps.push(Step::new("proxy-site-snapshot", "Snapshot existing proxy site configuration", Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$p\" ]; then cp -p \"$p\" \"$b\"; else rm -f \"$b\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }, IdempotencyCheck::Always).with_rollback(Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$b\" ]; then mv \"$b\" \"$p\"; else rm -f \"$p\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }));
+            steps.push(Step::new("proxy-site-snapshot", "Snapshot existing proxy site configuration", Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$p\" ]; then cp -p \"$p\" \"$b\"; else rm -f \"$b\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }, IdempotencyCheck::Always).with_read_only());
             steps.push(Step::new("proxy-site-write", "Write proxy site configuration", Action::WriteFile { path: path.clone(), contents }, IdempotencyCheck::Always).with_rollback(Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$b\" ]; then mv \"$b\" \"$p\"; else rm -f \"$p\"; fi".into(), "_".into(), path.display().to_string(), backup.display().to_string()], sudo: true }).with_sudo(true));
+            if engine == ProxyEngine::Ols {
+                let main = "/usr/local/lsws/conf/httpd_config.conf";
+                let backup_main = format!("{main}.tuxup.bak");
+                let vhost = format!("\nvirtualHost {domain} {{\n  vhRoot /var/www/{domain}/\n  configFile /usr/local/lsws/conf/vhosts/{domain}/vhconf.conf\n  allowSymbolLink 1\n  enableScript 1\n}}\n");
+                let (listener_name, listener) = if config.ssl == SslMode::CloudflareOrigin {
+                    (
+                        "SSL",
+                        "\nlistener SSL {\n  address *:443\n  secure 1\n}\n".to_string(),
+                    )
+                } else {
+                    (
+                        "Default",
+                        "\nlistener Default {\n  address *:80\n  secure 0\n}\n".to_string(),
+                    )
+                };
+                steps.push(
+                    Step::new(
+                        "ols-httpd-snapshot",
+                        "Snapshot OpenLiteSpeed registration",
+                        Action::Command {
+                            program: "sh".into(),
+                            args: vec![
+                                "-c".into(),
+                                "set -eu; cp -p \"$1\" \"$2\"".into(),
+                                "_".into(),
+                                main.into(),
+                                backup_main.clone(),
+                            ],
+                            sudo: true,
+                        },
+                        IdempotencyCheck::Always,
+                    )
+                    .with_read_only(),
+                );
+                let register_script = "set -eu; f=\"$1\"; d=\"$2\"; l=\"$3\"; grep -qF \"virtualHost $d {\" \"$f\" || printf '%s' \"$4\" >> \"$f\"; grep -qF \"listener $l {\" \"$f\" || printf '%s' \"$5\" >> \"$f\"; grep -qF \"map $d $d\" \"$f\" || sed -i \"/listener $l {/a\\\\  map $d $d\" \"$f\"";
+                steps.push(
+                    Step::new(
+                        "ols-httpd-register",
+                        "Register OpenLiteSpeed vhost and listener",
+                        Action::Command {
+                            program: "sh".into(),
+                            args: vec![
+                                "-c".into(),
+                                register_script.into(),
+                                "_".into(),
+                                main.into(),
+                                domain.clone(),
+                                listener_name.into(),
+                                vhost,
+                                listener,
+                            ],
+                            sudo: true,
+                        },
+                        IdempotencyCheck::Always,
+                    )
+                    .with_rollback(Action::Command {
+                        program: "mv".into(),
+                        args: vec![backup_main.clone(), main.into()],
+                        sudo: true,
+                    }),
+                );
+            }
+            if engine == ProxyEngine::Caddy {
+                steps.push(Step::new("proxy-caddy-import", "Ensure Caddy imports per-domain site fragments", Action::Command { program: "sh".into(), args: vec!["-c".into(), "set -eu; f=/etc/caddy/Caddyfile; mkdir -p /etc/caddy/sites; touch \"$f\"; grep -qF 'import /etc/caddy/sites/*.caddy' \"$f\" || printf '\\nimport /etc/caddy/sites/*.caddy\\n' >> \"$f\"".into()], sudo: true }, IdempotencyCheck::Always).with_rollback(Action::Command { program: "true".into(), args: vec![], sudo: false }));
+            }
+            if engine == ProxyEngine::Nginx {
+                let enabled = format!("/etc/nginx/sites-enabled/{domain}.conf");
+                let available = path.display().to_string();
+                steps.push(
+                    Step::new(
+                        "proxy-nginx-enable-site",
+                        "Enable per-domain Nginx site",
+                        Action::Command {
+                            program: "sh".into(),
+                            args: vec![
+                                "-c".into(),
+                                "set -eu; mkdir -p /etc/nginx/sites-enabled; ln -sfn \"$1\" \"$2\""
+                                    .into(),
+                                "_".into(),
+                                available,
+                                enabled.clone(),
+                            ],
+                            sudo: true,
+                        },
+                        IdempotencyCheck::Always,
+                    )
+                    .with_rollback(Action::Command {
+                        program: "rm".into(),
+                        args: vec![enabled],
+                        sudo: true,
+                    }),
+                );
+            }
         }
     }
     let preflight: Vec<String> = match engine {
@@ -289,7 +542,7 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
             "/etc/caddy/Caddyfile".into(),
         ],
         ProxyEngine::Nginx => vec!["nginx".into(), "-t".into()],
-        ProxyEngine::Ols => vec!["/usr/local/lsws/bin/openlitespeed".into(), "-t".into()],
+        ProxyEngine::Ols => vec!["/usr/local/lsws/bin/lswsctrl".into(), "configtest".into()],
     };
     steps.push(
         Step::new(
@@ -304,6 +557,64 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
         )
         .with_read_only(),
     );
+    let reload = match engine {
+        ProxyEngine::Caddy => ("systemctl", vec!["reload", "caddy"]),
+        ProxyEngine::Nginx => ("systemctl", vec!["reload", "nginx"]),
+        ProxyEngine::Ols => ("/usr/local/lsws/bin/lswsctrl", vec!["reload"]),
+    };
+    steps.push(
+        Step::new(
+            "proxy-engine-reload",
+            "Reload proxy after successful preflight",
+            Action::Command {
+                program: reload.0.into(),
+                args: reload.1.into_iter().map(String::from).collect(),
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "true".into(),
+            args: vec![],
+            sudo: false,
+        }),
+    );
+    if engine == ProxyEngine::Ols && config.domain.is_some() {
+        steps.push(
+            Step::new(
+                "ols-httpd-backup-cleanup",
+                "Remove OpenLiteSpeed registration backup after verification",
+                Action::RemoveFile {
+                    path: PathBuf::from("/usr/local/lsws/conf/httpd_config.conf.tuxup.bak"),
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true)
+            .with_post_verify_cleanup(),
+        );
+    }
+    if let Some(domain) = &config.domain {
+        let path = match engine {
+            ProxyEngine::Caddy => PathBuf::from(format!("/etc/caddy/sites/{domain}.caddy")),
+            ProxyEngine::Nginx => {
+                PathBuf::from(format!("/etc/nginx/sites-available/{domain}.conf"))
+            }
+            ProxyEngine::Ols => {
+                PathBuf::from(format!("/usr/local/lsws/conf/vhosts/{domain}/vhconf.conf"))
+            }
+        };
+        let backup = PathBuf::from(format!("{}.tuxup.bak", path.display()));
+        steps.push(
+            Step::new(
+                "proxy-site-backup-cleanup",
+                "Remove proxy site backup after verification",
+                Action::RemoveFile { path: backup },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true)
+            .with_post_verify_cleanup(),
+        );
+    }
     let marker_write = format!(
         "install -d {}; printf '%s\n' '{}' > '{}.tmp'; mv '{}.tmp' '{}'",
         marker.parent().unwrap().display(),
@@ -323,7 +634,8 @@ pub fn build_proxy_engine_plan(config: &ProxyEngineConfig) -> Result<Plan, CoreE
             },
             IdempotencyCheck::Always,
         )
-        .with_rollback(Action::RemoveFile { path: marker }),
+        .with_rollback(Action::RemoveFile { path: marker })
+        .with_sudo(true),
     );
     Ok(Plan::new(
         format!(
@@ -343,6 +655,33 @@ mod tests {
         os::{ExecutionGate, SupportedOs},
         transaction::{apply, ApplyStatus},
     };
+
+    #[test]
+    fn proxy_engine_remove_targets_engine_specific_site_and_reload() {
+        for (engine, expected) in [
+            (ProxyEngine::Caddy, "/etc/caddy/sites/example.com.caddy"),
+            (
+                ProxyEngine::Nginx,
+                "/etc/nginx/sites-available/example.com.conf",
+            ),
+            (
+                ProxyEngine::Ols,
+                "/usr/local/lsws/conf/vhosts/example.com/vhconf.conf",
+            ),
+        ] {
+            let plan = build_proxy_engine_remove_plan(engine, "example.com").unwrap();
+            assert!(plan.steps.iter().any(|step| matches!(&step.action, Action::RemoveFile { path } if path == Path::new(expected))));
+            assert!(plan
+                .steps
+                .iter()
+                .any(|step| step.id == "proxy-remove-preflight"));
+            assert!(plan
+                .steps
+                .iter()
+                .any(|step| step.id == "proxy-remove-reload"));
+        }
+        assert!(build_proxy_engine_remove_plan(ProxyEngine::Nginx, "bad domain").is_err());
+    }
 
     #[test]
     fn primary_proxy_engines_are_mutually_exclusive() {
@@ -430,6 +769,140 @@ mod tests {
             .rolled_back
             .iter()
             .any(|id| id == "proxy-site-write"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cloudflare_origin_rejects_missing_paths_bad_pem_and_permissive_modes() {
+        let missing = ProxyEngineConfig {
+            ssl: SslMode::CloudflareOrigin,
+            ..Default::default()
+        };
+        assert!(build_proxy_engine_plan(&missing).is_err());
+        let root = std::env::temp_dir().join(format!("tuxup-cf-negative-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cert = root.join("cert.pem");
+        let key = root.join("key.pem");
+        std::fs::write(&cert, "not pem").unwrap();
+        std::fs::write(&key, "not pem").unwrap();
+        let cfg = ProxyEngineConfig {
+            ssl: SslMode::CloudflareOrigin,
+            certificate_path: Some(cert.clone()),
+            private_key_path: Some(key.clone()),
+            ..Default::default()
+        };
+        assert!(build_proxy_engine_plan(&cfg).is_err());
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o644, 0o700] {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert!(
+                    build_proxy_engine_plan(&cfg).is_err(),
+                    "accepted mode {mode:o}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn site_write_rollback_restores_snapshot_after_lifo_failure() {
+        let root = std::env::temp_dir().join(format!("tuxup-site-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("site.conf");
+        let backup = root.join("site.conf.tuxup.bak");
+        std::fs::write(&path, "existing config").unwrap();
+        std::fs::copy(&path, &backup).unwrap();
+        std::fs::write(&path, "new config").unwrap();
+        let status = std::process::Command::new("sh").arg("-c").arg("set -eu; p=\"$1\"; b=\"$2\"; if [ -f \"$b\" ]; then mv \"$b\" \"$p\"; else rm -f \"$p\"; fi").arg("_").arg(&path).arg(&backup).status().unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing config");
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nginx_acme_and_ols_registration_render_valid_plan_steps() {
+        let nginx = build_proxy_engine_plan(&ProxyEngineConfig {
+            engine: ProxyEngine::Nginx,
+            domain: Some("site.example.com".into()),
+            upstream: Some("localhost:8080".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let nginx_site = nginx
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { contents, .. } => Some(contents),
+                _ => None,
+            })
+            .unwrap();
+        assert!(nginx_site.contains("/.well-known/acme-challenge/"));
+        assert!(!nginx_site.contains("listen 443 ssl"));
+        assert!(nginx
+            .steps
+            .iter()
+            .any(|step| step.id == "proxy-nginx-enable-site"));
+
+        let root = std::env::temp_dir().join(format!("tuxup-ols-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cert = root.join("cert.pem");
+        let key = root.join("key.pem");
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let ols = build_proxy_engine_plan(&ProxyEngineConfig {
+            engine: ProxyEngine::Ols,
+            ssl: SslMode::CloudflareOrigin,
+            certificate_path: Some(cert),
+            private_key_path: Some(key),
+            domain: Some("site.example.com".into()),
+            upstream: Some("wordpress:8080".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let vhconf = ols
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { path, contents }
+                    if path.to_string_lossy().ends_with("vhconf.conf") =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(vhconf.contains("extprocessor site.example.com"));
+        assert!(vhconf.contains("type proxy"));
+        assert!(vhconf.contains("vhssl"));
+        assert!(vhconf.contains("certChain 1"));
+        assert!(ols.steps.iter().any(|step| step.id == "ols-httpd-register"));
+        assert!(ols.steps.iter().any(|step| matches!(&step.action, Action::Command { program, args, .. } if program.ends_with("lswsctrl") && args.iter().any(|arg| arg == "configtest"))));
         let _ = std::fs::remove_dir_all(root);
     }
 

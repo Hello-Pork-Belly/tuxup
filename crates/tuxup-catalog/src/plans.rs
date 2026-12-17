@@ -231,7 +231,7 @@ pub fn build_compose_plan(
     env_overrides: &[(String, String)],
     proxy_site: Option<&tuxup_core::ProxySiteConfig>,
 ) -> Result<Plan, CatalogError> {
-    build_compose_plan_with_installed(app, &[], env_overrides, proxy_site)
+    build_compose_plan_with_deployment_option(app, &[], env_overrides, proxy_site, None)
 }
 
 /// Build a declarative Docker Compose deployment plan, validating against currently installed apps.
@@ -240,6 +240,16 @@ pub fn build_compose_plan_with_installed(
     installed: &[&App],
     env_overrides: &[(String, String)],
     proxy_site: Option<&tuxup_core::ProxySiteConfig>,
+) -> Result<Plan, CatalogError> {
+    build_compose_plan_with_deployment_option(app, installed, env_overrides, proxy_site, None)
+}
+
+pub fn build_compose_plan_with_deployment_option(
+    app: &App,
+    installed: &[&App],
+    env_overrides: &[(String, String)],
+    proxy_site: Option<&tuxup_core::ProxySiteConfig>,
+    deployment_option: Option<&str>,
 ) -> Result<Plan, CatalogError> {
     validate_app_deployment(app, installed, env_overrides)?;
     for (k, v) in env_overrides {
@@ -251,17 +261,37 @@ pub fn build_compose_plan_with_installed(
     }
     let compose_dir = std::path::PathBuf::from(format!("/opt/tuxup/apps/{}", app.id));
     let compose_file = compose_dir.join("docker-compose.yml");
-    let mut compose = format!(
-        "services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n",
-        app.id, app.image, app.id, app.id
-    );
-    if !app.ports.is_empty() {
+    let selected_option = deployment_option.unwrap_or("lightweight-caddy-nginx");
+    if app.id == "wordpress"
+        && !["lightweight-caddy-nginx", "openlitespeed-lscache"].contains(&selected_option)
+    {
+        return Err(CatalogError::Validation(vec![format!(
+            "unsupported WordPress deployment option `{selected_option}`"
+        )]));
+    }
+    if let Some(option) = deployment_option.filter(|_| app.id != "wordpress") {
+        return Err(CatalogError::Validation(vec![format!(
+            "deployment options are not supported for `{}`: `{option}`",
+            app.id
+        )]));
+    }
+    let mut compose = if app.id == "wordpress" && selected_option == "openlitespeed-lscache" {
+        format!("services:\n  wordpress:\n    image: wordpress:php8.3-apache\n    container_name: wordpress\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: wordpress\n    mem_limit: {}m\n    environment:\n      WORDPRESS_DB_HOST: mariadb\n      WORDPRESS_DB_NAME: wordpress\n      WORDPRESS_DB_USER: wordpress\n      WORDPRESS_DB_PASSWORD: tuxup-local-change-me\n      WORDPRESS_CONFIG_EXTRA: \"define('WP_CACHE', true);\"\n      LSCACHE_ENABLED: \"true\"\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    depends_on:\n      - mariadb\n  mariadb:\n    image: mariadb:11\n    restart: unless-stopped\n    mem_limit: 512m\n    environment:\n      MARIADB_DATABASE: wordpress\n      MARIADB_USER: wordpress\n      MARIADB_PASSWORD: tuxup-local-change-me\n      MARIADB_ROOT_PASSWORD: tuxup-root-change-me\n    volumes:\n      - /var/lib/tuxup/wordpress/db:/var/lib/mysql\n  openlitespeed:\n    image: litespeedtech/openlitespeed:latest\n    container_name: wordpress-openlitespeed\n    restart: unless-stopped\n    mem_limit: 512m\n    ports:\n      - \"8080:80\"\n    environment:\n      WORDPRESS_UPSTREAM: wordpress:80\n      LSCache: enabled\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/vhosts/localhost/html\n  lscache-setup:\n    image: wordpress:cli\n    depends_on:\n      - wordpress\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    entrypoint: [\"sh\", \"-c\"]\n    command: [\"until wp core is-installed --path=/var/www/html --allow-root; do sleep 5; done; wp plugin install litespeed-cache --activate --path=/var/www/html --allow-root\"]\n", app.ram_mib)
+    } else {
+        format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
+    };
+    let custom_wordpress_stack =
+        app.id == "wordpress" && selected_option == "openlitespeed-lscache";
+    if !custom_wordpress_stack {
+        compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
+    }
+    if !custom_wordpress_stack && !app.ports.is_empty() {
         compose.push_str("    ports:\n");
         for p in &app.ports {
             compose.push_str(&format!("      - \"{}\"\n", p));
         }
     }
-    if !app.volumes.is_empty() {
+    if !custom_wordpress_stack && !app.volumes.is_empty() {
         compose.push_str("    volumes:\n");
         for v in &app.volumes {
             compose.push_str(&format!("      - {v}\n"));
@@ -443,6 +473,45 @@ mod m2_tests {
                 app.id
             );
         }
+    }
+
+    #[test]
+    fn wordpress_deployment_options_generate_distinct_compose_stacks() {
+        let app = load_builtin().unwrap();
+        let wordpress = app.app("wordpress").unwrap();
+        let default =
+            build_compose_plan_with_deployment_option(wordpress, &[], &[], None, None).unwrap();
+        let ols = build_compose_plan_with_deployment_option(
+            wordpress,
+            &[],
+            &[],
+            None,
+            Some("openlitespeed-lscache"),
+        )
+        .unwrap();
+        let content = |plan: &Plan| {
+            plan.steps
+                .iter()
+                .find_map(|step| match &step.action {
+                    Action::WriteFile { contents, .. } => Some(contents.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(content(&default).contains("image: wordpress:latest"));
+        assert!(!content(&default).contains("openlitespeed:"));
+        assert!(content(&ols).contains("image: litespeedtech/openlitespeed:latest"));
+        assert!(content(&ols).contains("LSCACHE_ENABLED: \"true\""));
+        assert!(content(&ols).contains("image: mariadb:11"));
+        assert_ne!(content(&default), content(&ols));
+        assert!(build_compose_plan_with_deployment_option(
+            wordpress,
+            &[],
+            &[],
+            None,
+            Some("bogus")
+        )
+        .is_err());
     }
 
     #[test]

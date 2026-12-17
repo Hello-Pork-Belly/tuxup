@@ -8,8 +8,9 @@ pub mod source;
 
 pub use error::CatalogError;
 pub use plans::{
-    build_compose_plan, build_compose_plan_with_installed, build_plan, build_uninstall_plan,
-    plan_for, uninstall_plan_for, validate_app_deployment,
+    build_compose_plan, build_compose_plan_with_deployment_option,
+    build_compose_plan_with_installed, build_plan, build_uninstall_plan, plan_for,
+    uninstall_plan_for, validate_app_deployment,
 };
 pub use schema::{
     App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, UninstallEntry, UninstallStep,
@@ -42,7 +43,7 @@ mod tests {
         ("wg-easy", "networking-access"),
         ("cloudflared", "networking-access"),
         ("wordpress", "web-publishing"),
-        ("vaultwarden", "web-publishing"),
+        ("vaultwarden", "ops-security"),
         ("uptime-kuma", "ops-security"),
         ("beszel", "ops-security"),
         ("dozzle", "ops-security"),
