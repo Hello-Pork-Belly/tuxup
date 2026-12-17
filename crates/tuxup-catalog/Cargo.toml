@@ -1,0 +1,14 @@
+[package]
+name = "tuxup-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative application catalog and validator for tuxup"
+
+[dependencies]
+tuxup-core.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true

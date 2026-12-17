@@ -1,3 +1,685 @@
+#![forbid(unsafe_code)]
+
+mod tui;
+
+use std::io::{self, Write};
+
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use tuxup_catalog::{
+    plan_for, uninstall_plan_for, App, Catalog, CatalogError, CatalogSource, SUPPORTED_OS_IDS,
+};
+use tuxup_core::{
+    apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, ExecutionGate,
+    LocalExecutor, Plan, StateFile, StateLock, StepReversibility,
+};
+use tuxup_i18n::{visible_apps, I18n, Lang};
+use tuxup_mcp::ServerContext;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tuxup",
+    version,
+    about = "One-command Linux workstation bootstrap and environment orchestrator"
+)]
+struct Cli {
+    /// UI language: en or zh
+    #[arg(long, global = true, default_value = "en", value_name = "en|zh")]
+    lang: String,
+
+    /// External catalog location: local path or http(s) URL
+    #[arg(long, global = true, value_name = "PATH_OR_URL")]
+    catalog: Option<String>,
+
+    /// Emit machine-readable JSON
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Skip interactive confirmation
+    #[arg(long, global = true)]
+    yes: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum Commands {
+    /// List applications in the catalog
+    List,
+    /// Preview the change plan for an application
+    Plan {
+        /// Application id
+        app: String,
+    },
+    /// Apply the change plan for an application
+    Apply {
+        /// Application id
+        app: String,
+        /// Show what would happen without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show supported OS and installed applications
+    Status,
+    /// Run clean uninstall actions for an application
+    Rollback {
+        /// Application id
+        app: String,
+        /// Show what would happen without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run the read-only stdio MCP server
+    Mcp,
+    /// Launch the interactive TUI
+    Tui,
+}
+
 fn main() {
-    println!("tuxup v{}", env!("CARGO_PKG_VERSION"));
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let command = cli.command.clone().unwrap_or(Commands::Tui);
+    match command {
+        Commands::List => cmd_list(&cli),
+        Commands::Plan { app } => cmd_plan(&cli, &app),
+        Commands::Apply { app, dry_run } => cmd_apply(&cli, &app, dry_run),
+        Commands::Status => cmd_status(&cli),
+        Commands::Rollback { app, dry_run } => cmd_rollback(&cli, &app, dry_run),
+        Commands::Mcp => cmd_mcp(&cli),
+        Commands::Tui => cmd_tui(&cli),
+    }
+}
+
+fn parse_lang(cli: &Cli) -> Result<Lang, String> {
+    Lang::parse(&cli.lang).map_err(|err| err.to_string())
+}
+
+fn load_catalog(cli: &Cli) -> Result<Catalog, String> {
+    match &cli.catalog {
+        Some(source) => CatalogSource::parse(source)
+            .and_then(|parsed| parsed.load())
+            .map_err(|err| err.to_string()),
+        None => tuxup_catalog::load_builtin().map_err(|err| err.to_string()),
+    }
+}
+
+fn cmd_list(cli: &Cli) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let catalog = load_catalog(cli)?;
+    let visible = visible_apps(&catalog, lang);
+
+    if cli.json {
+        let categories: Vec<Value> = catalog
+            .categories
+            .iter()
+            .map(|category| {
+                let app_ids: Vec<&str> = visible
+                    .iter()
+                    .filter(|app| app.category == category.id)
+                    .map(|app| app.id.as_str())
+                    .collect();
+                json!({
+                    "id": category.id,
+                    "name": category.name,
+                    "display_name": i18n.category_name(&category.id),
+                    "apps": app_ids
+                })
+            })
+            .collect();
+        let payload = json!({
+            "language": lang.code(),
+            "categories": categories,
+            "apps": catalog.apps
+        });
+        print_json(&payload)?;
+        return Ok(());
+    }
+
+    println!("{}:", i18n.t("cli.list_header"));
+    for category in &catalog.categories {
+        println!("\n{} [{}]", i18n.category_name(&category.id), category.id);
+        for app in visible.iter().filter(|app| app.category == category.id) {
+            let optional = if app.optional {
+                format!(" ({})", i18n.t("cli.optional"))
+            } else {
+                String::new()
+            };
+            let note = app
+                .ram_note
+                .as_ref()
+                .map(|note| format!(" — {note}"))
+                .unwrap_or_default();
+            println!(
+                "  - {} ({}) · {} MiB{optional} — {}{note}",
+                app.name, app.id, app.ram_mib, app.description
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_plan(cli: &Cli, app_id: &str) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let catalog = load_catalog(cli)?;
+    let plan = plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+
+    let mut executor = LocalExecutor::new(true);
+    let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+
+    if cli.json {
+        print_json(&change_preview)?;
+    } else {
+        print_preview(&change_preview, &i18n);
+    }
+    Ok(())
+}
+
+fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let catalog = load_catalog(cli)?;
+    let plan = plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+    let gate = gate_for(&catalog, app_id)?;
+    gate.check().map_err(|err| err.to_string())?;
+
+    let state_path = StateFile::default_path();
+    let _state_lock = if dry_run {
+        None
+    } else {
+        Some(StateLock::acquire(&state_path).map_err(|err| err.to_string())?)
+    };
+    let mut state = if dry_run {
+        None
+    } else {
+        Some(StateFile::load(&state_path).map_err(|err| err.to_string())?)
+    };
+
+    let mut executor = LocalExecutor::new(dry_run);
+
+    if !dry_run {
+        let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+        if cli.json {
+            print_json(&change_preview)?;
+        } else {
+            print_preview(&change_preview, &i18n);
+        }
+        if !cli.yes && !confirm(&i18n)? {
+            println!("{}", i18n.t("cli.cancelled"));
+            return Ok(());
+        }
+    }
+
+    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+
+    if !dry_run && report.status == ApplyStatus::Applied {
+        if let Some(state) = state.as_mut() {
+            if let Some(recorded_steps) = recorded_steps_for_apply(&plan, &report, state) {
+                state
+                    .record_app(plan.app_id.clone(), plan.id.clone(), recorded_steps)
+                    .map_err(|err| {
+                        format!(
+                            "application changes were applied but recording state failed: {err}; manual recovery is required"
+                        )
+                    })?;
+                state.save(&state_path).map_err(|err| {
+                    format!(
+                        "application changes were applied but saving state failed: {err}; manual recovery is required"
+                    )
+                })?;
+            }
+        }
+    }
+
+    if cli.json {
+        print_json(&report)?;
+    } else {
+        print_apply(&report, &i18n, "cli.apply_header");
+    }
+
+    if is_failure_status(report.status) {
+        return Err(report
+            .error
+            .unwrap_or_else(|| "application failed and was rolled back".to_string()));
+    }
+    Ok(())
+}
+
+fn cmd_status(cli: &Cli) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let state_path = StateFile::default_path();
+    let state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
+    let detected = detect_current();
+
+    if cli.json {
+        let detected_json = match &detected {
+            Ok(os) => json!({ "id": os.id(), "name": os.pretty_name() }),
+            Err(err) => json!({ "error": err.to_string() }),
+        };
+        let payload = json!({
+            "state_path": state_path.display().to_string(),
+            "supported_os": SUPPORTED_OS_IDS,
+            "detected_os": detected_json,
+            "installed_apps": state.apps.values().collect::<Vec<_>>()
+        });
+        print_json(&payload)?;
+        return Ok(());
+    }
+
+    println!("{}", i18n.t("cli.status_header"));
+    println!(
+        "  {}: {}",
+        i18n.t("cli.supported_os"),
+        SUPPORTED_OS_IDS.join(", ")
+    );
+    match &detected {
+        Ok(os) => println!("  OS: {}", os.pretty_name()),
+        Err(err) => println!("  OS: {err}"),
+    }
+    if state.apps.is_empty() {
+        println!("  {}: -", i18n.t("cli.installed"));
+    } else {
+        for app in state.apps.values() {
+            println!(
+                "  - {} [{}] ({})",
+                app.app_id, app.plan_id, app.installed_at_unix
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let catalog = load_catalog(cli)?;
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
+    let plan = uninstall_plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+
+    let state_path = StateFile::default_path();
+    let _state_lock = if dry_run {
+        None
+    } else {
+        Some(StateLock::acquire(&state_path).map_err(|err| err.to_string())?)
+    };
+    let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
+    ensure_managed(&state, app_id)?;
+
+    let gate = gate_for(&catalog, app_id)?;
+    gate.check().map_err(|err| err.to_string())?;
+
+    let mut executor = LocalExecutor::new(dry_run);
+
+    if !dry_run {
+        let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+        print_rollback_preview(&change_preview, app, &i18n, cli.json)?;
+        if !cli.yes && !confirm(&i18n)? {
+            println!("{}", i18n.t("cli.cancelled"));
+            return Ok(());
+        }
+    }
+
+    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+
+    if !dry_run && report.status == ApplyStatus::Applied {
+        state.remove_app(app_id);
+        state.save(&state_path).map_err(|err| {
+            format!(
+                "uninstall changes were applied but saving state failed: {err}; manual recovery is required"
+            )
+        })?;
+    }
+
+    if cli.json {
+        print_json(&report)?;
+    } else {
+        print_apply(&report, &i18n, "cli.rollback_header");
+    }
+
+    if is_failure_status(report.status) {
+        return Err(report
+            .error
+            .unwrap_or_else(|| "uninstall failed".to_string()));
+    }
+    Ok(())
+}
+
+fn gate_for(catalog: &Catalog, app_id: &str) -> Result<ExecutionGate, String> {
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
+    ExecutionGate::detect(&app.supported_os).map_err(|err| err.to_string())
+}
+
+fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
+    match state.apps.get(app_id) {
+        Some(record) if !record.steps.is_empty() => Ok(()),
+        Some(_) => Err(format!(
+            "refusing to roll back `{app_id}`: installed record has no applied steps"
+        )),
+        None => Err(format!(
+            "refusing to roll back `{app_id}`: not managed by tuxup (no installed record)"
+        )),
+    }
+}
+
+fn is_failure_status(status: ApplyStatus) -> bool {
+    !matches!(status, ApplyStatus::Applied | ApplyStatus::DryRun)
+}
+
+fn print_rollback_preview(
+    change_preview: &ChangePreview,
+    app: &App,
+    i18n: &I18n,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        let payload = json!({
+            "preview": change_preview,
+            "volume_scope": app.volumes,
+            "uninstall_actions": app.uninstall,
+        });
+        print_json(&payload)?;
+    } else {
+        print_preview(change_preview, i18n);
+        if !app.volumes.is_empty() {
+            println!("  data scope: {}", app.volumes.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mcp(cli: &Cli) -> Result<(), String> {
+    let catalog = load_catalog(cli)?;
+    let ctx = ServerContext::new(catalog, StateFile::default_path());
+    tuxup_mcp::serve_stdio(&ctx).map_err(|err| format!("mcp server: {err}"))
+}
+
+fn cmd_tui(cli: &Cli) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let catalog = load_catalog(cli)?;
+    tui::run(&catalog, lang)
+}
+
+fn confirm(i18n: &I18n) -> Result<bool, String> {
+    eprint!("{} ", i18n.t("cli.confirm"));
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|err| format!("read confirmation: {err}"))?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn print_preview(change_preview: &ChangePreview, i18n: &I18n) {
+    println!(
+        "{}: {} ({})",
+        i18n.t("cli.plan_header"),
+        change_preview.app_name,
+        change_preview.plan_id
+    );
+    if change_preview.requires_sudo {
+        println!("  [{}]", i18n.t("cli.sudo"));
+    }
+    if change_preview.steps.is_empty() {
+        println!("  {}", i18n.t("cli.no_steps"));
+    }
+    for step in &change_preview.steps {
+        let status = if step.satisfied {
+            i18n.t("cli.satisfied")
+        } else {
+            i18n.t("cli.pending")
+        };
+        let sudo = if step.sudo {
+            format!("[{}] ", i18n.t("cli.sudo"))
+        } else {
+            String::new()
+        };
+        println!("  - {} ({}) {sudo}{}", step.id, status, step.action);
+        if let Some(rollback) = &step.rollback {
+            println!("      rollback: {rollback}");
+        }
+    }
+}
+
+fn recorded_steps_for_apply(
+    plan: &Plan,
+    report: &ApplyReport,
+    state: &StateFile,
+) -> Option<Vec<String>> {
+    if report.status != ApplyStatus::Applied {
+        return None;
+    }
+    let executed: std::collections::BTreeSet<&str> =
+        report.executed.iter().map(String::as_str).collect();
+    let mutating_executed: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| {
+            step.reversibility() != StepReversibility::ReadOnly
+                && executed.contains(step.id.as_str())
+        })
+        .map(|step| step.id.clone())
+        .collect();
+    if !mutating_executed.is_empty() {
+        return Some(mutating_executed);
+    }
+
+    // A re-apply that only ran read-only guards (all mutations already
+    // satisfied) must not replace a real install record with guard ids.
+    if state.is_installed(&plan.app_id) {
+        return None;
+    }
+    let mutating_plan: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.reversibility() != StepReversibility::ReadOnly)
+        .map(|step| step.id.clone())
+        .collect();
+    if mutating_plan.is_empty() {
+        None
+    } else {
+        Some(mutating_plan)
+    }
+}
+
+fn print_apply(report: &ApplyReport, i18n: &I18n, header_key: &str) {
+    println!("{}: {}", i18n.t(header_key), report.app_id);
+    if report.dry_run {
+        println!("  [{}]", i18n.t("cli.dry_run"));
+    }
+    println!("  status: {:?}", report.status);
+    if !report.executed.is_empty() {
+        println!("  executed: {}", report.executed.join(", "));
+    }
+    if !report.skipped.is_empty() {
+        println!(
+            "  {}: {}",
+            i18n.t("cli.satisfied"),
+            report.skipped.join(", ")
+        );
+    }
+    if !report.rolled_back.is_empty() {
+        println!("  rolled_back: {}", report.rolled_back.join(", "));
+    }
+    for failure in &report.rollback_errors {
+        println!(
+            "  rollback error ({}): {}",
+            failure.step_id, failure.message
+        );
+    }
+    if let Some(err) = &report.error {
+        println!("  error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse_from(std::iter::once("tuxup").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn parses_global_flags_and_subcommand() {
+        let cli = parse(&["--lang", "zh", "--catalog", "custom.toml", "--json", "list"]);
+        assert_eq!(cli.lang, "zh");
+        assert_eq!(cli.catalog.as_deref(), Some("custom.toml"));
+        assert!(cli.json);
+        assert!(matches!(cli.command, Some(Commands::List)));
+    }
+
+    #[test]
+    fn no_subcommand_defaults_to_tui() {
+        let cli = parse(&[]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.lang, "en");
+    }
+
+    #[test]
+    fn parses_apply_dry_run_and_yes() {
+        let cli = parse(&["--yes", "apply", "navidrome", "--dry-run"]);
+        assert!(cli.yes);
+        match cli.command {
+            Some(Commands::Apply { app, dry_run }) => {
+                assert_eq!(app, "navidrome");
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_rollback_dry_run() {
+        let cli = parse(&["rollback", "caddy", "--dry-run"]);
+        match cli.command {
+            Some(Commands::Rollback { app, dry_run }) => {
+                assert_eq!(app, "caddy");
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_language() {
+        let cli = parse(&["--lang", "fr", "list"]);
+        assert!(parse_lang(&cli).is_err());
+    }
+
+    #[test]
+    fn loads_builtin_and_external_catalogs() {
+        let builtin_cli = parse(&["list"]);
+        assert!(load_catalog(&builtin_cli)
+            .unwrap()
+            .app("tailscale")
+            .is_some());
+
+        let cli = parse(&["--catalog", "https://example.com/catalog.toml", "list"]);
+        assert!(load_catalog(&cli).is_err());
+    }
+
+    #[test]
+    fn consecutive_apply_preserves_existing_installed_record() {
+        use tuxup_core::{ExecutionGate, MockExecutor, OsInfo};
+
+        let catalog = tuxup_catalog::builtin();
+        let plan = plan_for(&catalog, "caddy").unwrap();
+        let app = catalog.app("caddy").unwrap();
+        let gate = ExecutionGate::new(
+            OsInfo {
+                id: "debian".to_string(),
+                version_id: "12".to_string(),
+                pretty_name: "Debian 12".to_string(),
+            },
+            app.supported_os.clone(),
+        );
+        let verify_checks = plan
+            .steps
+            .iter()
+            .filter(|step| step.read_only && step.retry.is_some())
+            .map(|step| step.id.clone());
+        let mut executor = MockExecutor::with_satisfied(verify_checks);
+        let mut state = StateFile::new();
+
+        let first = apply(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(first.status, ApplyStatus::Applied);
+        let recorded = recorded_steps_for_apply(&plan, &first, &state).unwrap();
+        assert_eq!(recorded, vec!["install-caddy".to_string()]);
+        assert!(recorded.iter().all(|step| !step.starts_with("guard-")));
+        state
+            .record_app(plan.app_id.clone(), plan.id.clone(), recorded)
+            .unwrap();
+        let installed_record = state.apps.get("caddy").unwrap().clone();
+
+        let second = apply(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(second.status, ApplyStatus::Applied);
+        assert_eq!(second.executed, vec!["guard-caddy".to_string()]);
+        assert_eq!(recorded_steps_for_apply(&plan, &second, &state), None);
+        assert_eq!(state.apps.get("caddy"), Some(&installed_record));
+        assert_eq!(installed_record.steps, vec!["install-caddy".to_string()]);
+    }
+
+    #[test]
+    fn unmanaged_apps_cannot_be_rolled_back() {
+        let state = StateFile::new();
+        let err = ensure_managed(&state, "caddy").unwrap_err();
+        assert!(err.contains("not managed"), "{err}");
+
+        let mut managed = StateFile::new();
+        managed
+            .record_app("caddy", "plan-caddy", vec!["install-caddy".into()])
+            .unwrap();
+        assert!(ensure_managed(&managed, "caddy").is_ok());
+
+        let mut empty_record = StateFile::new();
+        empty_record.apps.insert(
+            "caddy".to_string(),
+            tuxup_core::InstalledApp {
+                app_id: "caddy".to_string(),
+                plan_id: "plan-caddy".to_string(),
+                steps: Vec::new(),
+                installed_at_unix: 0,
+            },
+        );
+        let err = ensure_managed(&empty_record, "caddy").unwrap_err();
+        assert!(err.contains("no applied steps"), "{err}");
+    }
+
+    #[test]
+    fn gate_for_unknown_app_fails() {
+        let catalog = tuxup_catalog::builtin();
+        assert!(gate_for(&catalog, "does-not-exist").is_err());
+    }
+
+    #[test]
+    fn failure_statuses_are_not_successes() {
+        assert!(!is_failure_status(ApplyStatus::Applied));
+        assert!(!is_failure_status(ApplyStatus::DryRun));
+        assert!(is_failure_status(ApplyStatus::RolledBack));
+        assert!(is_failure_status(ApplyStatus::PartiallyRolledBack));
+        assert!(is_failure_status(ApplyStatus::RollbackFailed));
+        assert!(is_failure_status(ApplyStatus::Failed));
+    }
 }

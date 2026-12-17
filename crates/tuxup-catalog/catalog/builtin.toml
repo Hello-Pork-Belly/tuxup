@@ -1,0 +1,226 @@
+# Built-in tuxup application catalog.
+#
+# All applications target a 2 GiB RAM VPS baseline (Debian 12 / Ubuntu 24.04).
+version = 1
+
+[[categories]]
+id = "networking-access"
+name = "Networking & Access"
+
+[[categories]]
+id = "web-sites"
+name = "Web & Sites"
+
+[[categories]]
+id = "ops-automation"
+name = "Ops & Automation"
+
+[[categories]]
+id = "media-cloud"
+name = "Media & Cloud"
+
+[[apps]]
+id = "tailscale"
+name = "Tailscale"
+description = "WireGuard-based mesh VPN for private access to your server."
+category = "networking-access"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["41641/udp"]
+volumes = ["/var/lib/tuxup/tailscale:/var/lib/tailscale"]
+dependencies = ["docker"]
+image = "tailscale/tailscale:latest"
+sudo = true
+healthcheck = { command = "docker exec tailscale tailscale status", interval_seconds = 30 }
+uninstall = ["docker rm -f tailscale", "rm -rf /var/lib/tuxup/tailscale"]
+
+[[apps]]
+id = "wg-easy"
+name = "wg-easy"
+description = "All-in-one WireGuard VPN server with a web admin UI."
+category = "networking-access"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["51820/udp", 51821]
+volumes = ["/var/lib/tuxup/wg-easy:/etc/wireguard"]
+dependencies = ["docker"]
+image = "ghcr.io/wg-easy/wg-easy:latest"
+sudo = true
+healthcheck = { command = "docker exec wg-easy wg show", interval_seconds = 30 }
+uninstall = ["docker rm -f wg-easy", "rm -rf /var/lib/tuxup/wg-easy"]
+
+[[apps]]
+id = "cloudflared"
+name = "Cloudflared"
+description = "Cloudflare Tunnel client for publishing services without opening ports."
+category = "networking-access"
+ram_mib = 64
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = []
+volumes = ["/var/lib/tuxup/cloudflared:/etc/cloudflared"]
+dependencies = ["docker"]
+image = "cloudflare/cloudflared:latest"
+healthcheck = { command = "test \"$(docker inspect -f '{{.State.Running}}' cloudflared)\" = \"true\"", interval_seconds = 60 }
+uninstall = ["docker rm -f cloudflared", "rm -rf /var/lib/tuxup/cloudflared"]
+
+[[apps]]
+id = "wordpress"
+name = "WordPress"
+description = "Self-hosted publishing platform with a MariaDB backend."
+category = "web-sites"
+ram_mib = 512
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["8080:80"]
+volumes = ["/var/lib/tuxup/wordpress/html:/var/www/html"]
+dependencies = ["docker"]
+image = "wordpress:latest"
+sudo = true
+healthcheck = { command = "curl -fsS http://127.0.0.1:8080/wp-login.php", interval_seconds = 30 }
+uninstall = ["docker rm -f wordpress", "rm -rf /var/lib/tuxup/wordpress"]
+
+[[apps]]
+id = "caddy"
+name = "Caddy"
+description = "Automatic HTTPS reverse proxy and web server."
+category = "web-sites"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [80, 443]
+volumes = ["/var/lib/tuxup/caddy/data:/data", "/var/lib/tuxup/caddy/config:/config"]
+dependencies = ["docker"]
+image = "caddy:latest"
+sudo = true
+healthcheck = { command = "curl -fsS http://127.0.0.1/", interval_seconds = 30 }
+uninstall = ["docker rm -f caddy", "rm -rf /var/lib/tuxup/caddy"]
+
+[[apps]]
+id = "vaultwarden"
+name = "Vaultwarden"
+description = "Lightweight Bitwarden-compatible password manager server."
+category = "web-sites"
+ram_mib = 256
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["8222:80"]
+volumes = ["/var/lib/tuxup/vaultwarden:/data"]
+dependencies = ["docker"]
+image = "vaultwarden/server:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:8222/alive", interval_seconds = 30 }
+uninstall = ["docker rm -f vaultwarden", "rm -rf /var/lib/tuxup/vaultwarden"]
+
+[[apps]]
+id = "uptime-kuma"
+name = "Uptime Kuma"
+description = "Self-hosted uptime and service monitoring dashboard."
+category = "ops-automation"
+ram_mib = 256
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [3001]
+volumes = ["/var/lib/tuxup/uptime-kuma:/app/data"]
+dependencies = ["docker"]
+image = "louislam/uptime-kuma:1"
+healthcheck = { command = "curl -fsS http://127.0.0.1:3001/", interval_seconds = 30 }
+uninstall = ["docker rm -f uptime-kuma", "rm -rf /var/lib/tuxup/uptime-kuma"]
+
+[[apps]]
+id = "beszel"
+name = "Beszel"
+description = "Lightweight server and container resource monitor."
+category = "ops-automation"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [8090]
+volumes = ["/var/lib/tuxup/beszel:/beszel_data"]
+dependencies = ["docker"]
+image = "henrygd/beszel:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:8090/", interval_seconds = 30 }
+uninstall = ["docker rm -f beszel", "rm -rf /var/lib/tuxup/beszel"]
+
+[[apps]]
+id = "dozzle"
+name = "Dozzle"
+description = "Real-time container log viewer in the browser."
+category = "ops-automation"
+ram_mib = 64
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["9999:8080"]
+volumes = ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+dependencies = ["docker"]
+image = "amir20/dozzle:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:9999/", interval_seconds = 30 }
+uninstall = ["docker rm -f dozzle"]
+
+[[apps]]
+id = "n8n"
+name = "n8n"
+description = "Workflow automation engine with a visual editor."
+category = "ops-automation"
+ram_mib = 1024
+ram_note = "n8n can exceed 1 GiB under heavy workflow load; reserve headroom on 2 GiB hosts."
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [5678]
+volumes = ["/var/lib/tuxup/n8n:/home/node/.n8n"]
+dependencies = ["docker"]
+image = "n8nio/n8n:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:5678/healthz", interval_seconds = 30 }
+uninstall = ["docker rm -f n8n", "rm -rf /var/lib/tuxup/n8n"]
+
+[[apps]]
+id = "homepage"
+name = "Homepage"
+description = "Customizable application dashboard for self-hosted services."
+category = "ops-automation"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [3000]
+volumes = ["/var/lib/tuxup/homepage:/app/config"]
+dependencies = ["docker"]
+image = "ghcr.io/gethomepage/homepage:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:3000/", interval_seconds = 30 }
+uninstall = ["docker rm -f homepage", "rm -rf /var/lib/tuxup/homepage"]
+
+[[apps]]
+id = "navidrome"
+name = "Navidrome"
+description = "Modern self-hosted music server and streaming service."
+category = "media-cloud"
+ram_mib = 256
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [4533]
+volumes = ["/var/lib/tuxup/navidrome:/data", "/var/lib/tuxup/navidrome/music:/music:ro"]
+dependencies = ["docker"]
+image = "deluan/navidrome:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:4533/ping", interval_seconds = 30 }
+uninstall = ["docker rm -f navidrome", "rm -rf /var/lib/tuxup/navidrome"]
+
+[[apps]]
+id = "filebrowser"
+name = "File Browser"
+description = "Web-based file manager for browsing and sharing server files."
+category = "media-cloud"
+ram_mib = 128
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = ["8081:80"]
+volumes = ["/var/lib/tuxup/filebrowser/db:/database", "/var/lib/tuxup/filebrowser/files:/srv"]
+dependencies = ["docker"]
+image = "filebrowser/filebrowser:latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:8081/health", interval_seconds = 30 }
+uninstall = ["docker rm -f filebrowser", "rm -rf /var/lib/tuxup/filebrowser"]
+
+# Optional media server entry. Hardware transcoding is disabled by default so
+# it fits a 2 GiB CPU-only VPS baseline.
+[[apps]]
+id = "jellyfin"
+name = "Jellyfin"
+description = "Self-hosted media server. Optional; hardware transcoding is disabled by default."
+category = "media-cloud"
+ram_mib = 1024
+ram_note = "Media libraries and software transcoding require more RAM; enable hardware transcoding only when available."
+supported_os = ["debian-12", "ubuntu-24.04"]
+ports = [8096]
+volumes = ["/var/lib/tuxup/jellyfin/config:/config", "/var/lib/tuxup/jellyfin/cache:/cache"]
+dependencies = ["docker"]
+image = "jellyfin/jellyfin:latest"
+optional = true
+hardware_transcoding = false
+healthcheck = { command = "curl -fsS http://127.0.0.1:8096/health", interval_seconds = 60 }
+uninstall = ["docker rm -f jellyfin", "rm -rf /var/lib/tuxup/jellyfin"]

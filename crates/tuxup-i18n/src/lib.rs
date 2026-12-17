@@ -1,0 +1,249 @@
+#![forbid(unsafe_code)]
+//! Pure UI localization for tuxup.
+//!
+//! Localization only maps labels and messages. It never filters, reorders or
+//! hides catalog entries: every language exposes the exact same set of apps.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tuxup_catalog::{App, Catalog};
+
+#[derive(Debug, Error)]
+pub enum LangError {
+    #[error("unsupported language `{0}` (expected `en` or `zh`)")]
+    Unsupported(String),
+}
+
+/// Supported UI languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    En,
+    Zh,
+}
+
+impl Lang {
+    pub fn parse(value: &str) -> Result<Self, LangError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "en" => Ok(Lang::En),
+            "zh" => Ok(Lang::Zh),
+            other => Err(LangError::Unsupported(other.to_string())),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Zh => "zh",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Lang::En => Lang::Zh,
+            Lang::Zh => Lang::En,
+        }
+    }
+}
+
+/// Localizer bound to a single language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I18n {
+    lang: Lang,
+}
+
+impl Default for I18n {
+    fn default() -> Self {
+        Self::new(Lang::En)
+    }
+}
+
+impl I18n {
+    pub fn new(lang: Lang) -> Self {
+        Self { lang }
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    pub fn toggle(&mut self) -> Lang {
+        self.lang = self.lang.toggle();
+        self.lang
+    }
+
+    /// Translate a UI label or message key.
+    pub fn t(&self, key: &str) -> &'static str {
+        lookup(self.lang, key)
+    }
+
+    /// Localized display name for a catalog category id.
+    pub fn category_name(&self, category_id: &str) -> &'static str {
+        lookup(self.lang, &format!("category.{category_id}"))
+    }
+}
+
+/// Localized category name without constructing an [`I18n`].
+pub fn category_name(lang: Lang, category_id: &str) -> &'static str {
+    lookup(lang, &format!("category.{category_id}"))
+}
+
+/// Return every catalog application visible in the given language.
+///
+/// Hard invariant: language is ignored for visibility so `en` and `zh` expose
+/// the exact same set of apps, in the same order.
+pub fn visible_apps(catalog: &Catalog, _lang: Lang) -> Vec<&App> {
+    catalog.apps.iter().collect()
+}
+
+fn lookup(lang: Lang, key: &str) -> &'static str {
+    use Lang::{En, Zh};
+    match (lang, key) {
+        (En, "app.title") => "tuxup",
+        (Zh, "app.title") => "tuxup",
+
+        (En, "lang.label") => "Language",
+        (Zh, "lang.label") => "语言",
+        (En, "lang.en") => "English",
+        (Zh, "lang.en") => "English",
+        (En, "lang.zh") => "中文",
+        (Zh, "lang.zh") => "中文",
+
+        (En, "category.networking-access") => "Networking & Access",
+        (Zh, "category.networking-access") => "网络与访问",
+        (En, "category.web-sites") => "Web & Sites",
+        (Zh, "category.web-sites") => "网站与服务",
+        (En, "category.ops-automation") => "Ops & Automation",
+        (Zh, "category.ops-automation") => "运维与自动化",
+        (En, "category.media-cloud") => "Media & Cloud",
+        (Zh, "category.media-cloud") => "媒体与云",
+
+        (En, "cli.list_header") => "Available applications",
+        (Zh, "cli.list_header") => "可用应用",
+        (En, "cli.plan_header") => "Change preview",
+        (Zh, "cli.plan_header") => "变更预览",
+        (En, "cli.apply_header") => "Apply result",
+        (Zh, "cli.apply_header") => "应用结果",
+        (En, "cli.status_header") => "System status",
+        (Zh, "cli.status_header") => "系统状态",
+        (En, "cli.rollback_header") => "Rollback result",
+        (Zh, "cli.rollback_header") => "回滚结果",
+        (En, "cli.dry_run") => "dry run",
+        (Zh, "cli.dry_run") => "演练模式",
+        (En, "cli.confirm") => "Apply this plan? [y/N]",
+        (Zh, "cli.confirm") => "是否应用此计划？[y/N]",
+        (En, "cli.cancelled") => "Cancelled.",
+        (Zh, "cli.cancelled") => "已取消。",
+        (En, "cli.sudo") => "sudo",
+        (Zh, "cli.sudo") => "提权",
+        (En, "cli.satisfied") => "already satisfied",
+        (Zh, "cli.satisfied") => "已满足",
+        (En, "cli.pending") => "pending",
+        (Zh, "cli.pending") => "待执行",
+        (En, "cli.no_steps") => "No steps.",
+        (Zh, "cli.no_steps") => "没有步骤。",
+        (En, "cli.installed") => "installed",
+        (Zh, "cli.installed") => "已安装",
+        (En, "cli.not_installed") => "not installed",
+        (Zh, "cli.not_installed") => "未安装",
+        (En, "cli.supported_os") => "Supported OS",
+        (Zh, "cli.supported_os") => "支持的系统",
+        (En, "cli.optional") => "optional",
+        (Zh, "cli.optional") => "可选",
+
+        (En, "tui.title") => "tuxup · Applications",
+        (Zh, "tui.title") => "tuxup · 应用目录",
+        (En, "tui.categories") => "Categories",
+        (Zh, "tui.categories") => "分类",
+        (En, "tui.apps") => "Applications",
+        (Zh, "tui.apps") => "应用",
+        (En, "tui.preview") => "Change preview",
+        (Zh, "tui.preview") => "变更预览",
+        (En, "tui.preview_placeholder") => "Select an app and press Enter to preview changes.",
+        (Zh, "tui.preview_placeholder") => "选择应用并按 Enter 查看变更预览。",
+        (En, "tui.help") => {
+            "←/→ switch category · ↑/↓ select · l toggle lang · Enter preview · q quit"
+        }
+        (Zh, "tui.help") => "←/→ 切换分类 · ↑/↓ 选择 · l 切换语言 · Enter 预览 · q 退出",
+        (En, "tui.ram") => "Recommended RAM",
+        (Zh, "tui.ram") => "建议内存",
+        (En, "tui.unavailable") => "Unavailable",
+        (Zh, "tui.unavailable") => "不可用",
+
+        (En, "mcp.list_description") => "List all built-in catalog applications with metadata.",
+        (Zh, "mcp.list_description") => "列出内置目录中的全部应用及元数据。",
+        (En, "mcp.plan_description") => "Build a dry-run change preview for an application.",
+        (Zh, "mcp.plan_description") => "为应用生成演练模式的变更预览。",
+        (En, "mcp.status_description") => "Report supported OS and installed applications.",
+        (Zh, "mcp.status_description") => "报告支持的系统与已安装应用。",
+
+        (_, _) => "???",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuxup_catalog::builtin;
+
+    #[test]
+    fn default_language_is_english() {
+        let i18n = I18n::default();
+        assert_eq!(i18n.lang(), Lang::En);
+        assert_eq!(i18n.t("cli.plan_header"), "Change preview");
+    }
+
+    #[test]
+    fn parses_languages() {
+        assert_eq!(Lang::parse("en").unwrap(), Lang::En);
+        assert_eq!(Lang::parse("ZH").unwrap(), Lang::Zh);
+        assert!(Lang::parse("fr").is_err());
+    }
+
+    #[test]
+    fn toggle_switches_language() {
+        let mut i18n = I18n::new(Lang::En);
+        assert_eq!(i18n.toggle(), Lang::Zh);
+        assert_eq!(i18n.toggle(), Lang::En);
+    }
+
+    #[test]
+    fn category_names_are_localized() {
+        let en = I18n::new(Lang::En);
+        let zh = I18n::new(Lang::Zh);
+        for id in [
+            "networking-access",
+            "web-sites",
+            "ops-automation",
+            "media-cloud",
+        ] {
+            let en_name = en.category_name(id);
+            let zh_name = zh.category_name(id);
+            assert_ne!(en_name, "???");
+            assert_ne!(zh_name, "???");
+            assert!(!en_name.is_empty());
+            assert!(!zh_name.is_empty());
+            assert_ne!(en_name, zh_name);
+        }
+    }
+
+    #[test]
+    fn language_never_hides_apps() {
+        let catalog = builtin();
+        let en_ids: Vec<String> = visible_apps(&catalog, Lang::En)
+            .into_iter()
+            .map(|app| app.id.clone())
+            .collect();
+        let zh_ids: Vec<String> = visible_apps(&catalog, Lang::Zh)
+            .into_iter()
+            .map(|app| app.id.clone())
+            .collect();
+        assert_eq!(en_ids, zh_ids);
+        assert_eq!(en_ids.len(), catalog.apps.len());
+    }
+}

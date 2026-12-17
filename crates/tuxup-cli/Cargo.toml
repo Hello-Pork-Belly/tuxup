@@ -2,10 +2,22 @@
 name = "tuxup-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "CLI entrypoint for tuxup"
+description = "CLI and TUI entrypoint for tuxup"
 
 [[bin]]
 name = "tuxup"
 path = "src/main.rs"
+
+[dependencies]
+tuxup-core.workspace = true
+tuxup-catalog.workspace = true
+tuxup-i18n.workspace = true
+tuxup-mcp.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
