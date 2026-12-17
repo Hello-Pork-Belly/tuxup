@@ -7,7 +7,10 @@ pub mod schema;
 pub mod source;
 
 pub use error::CatalogError;
-pub use plans::{build_plan, build_uninstall_plan, plan_for, uninstall_plan_for};
+pub use plans::{
+    build_compose_plan, build_plan, build_uninstall_plan, plan_for, uninstall_plan_for,
+    validate_app_deployment,
+};
 pub use schema::{
     App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, UninstallEntry, UninstallStep,
     MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,

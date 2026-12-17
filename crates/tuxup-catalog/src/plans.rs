@@ -186,3 +186,163 @@ pub fn uninstall_plan_for(catalog: &Catalog, app_id: &str) -> Result<Plan, Catal
         .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()))?;
     build_uninstall_plan(app)
 }
+
+/// Validate host port conflicts and environment keys before deploying an app.
+pub fn validate_app_deployment(
+    app: &App,
+    installed_apps: &[&App],
+    env_overrides: &[(String, String)],
+) -> Result<(), CatalogError> {
+    let mut errors = Vec::new();
+    for (k, _) in env_overrides {
+        if k.trim().is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            errors.push(format!("invalid environment key `{k}`"));
+        }
+    }
+    for existing in installed_apps {
+        if existing.id == app.id {
+            continue;
+        }
+        for p in &app.ports {
+            if existing
+                .ports
+                .iter()
+                .any(|ep| ep.host == p.host && ep.protocol == p.protocol)
+            {
+                errors.push(format!(
+                    "host port {}/{:?} conflicts with installed app `{}`",
+                    p.host, p.protocol, existing.id
+                ));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(CatalogError::Validation(errors));
+    }
+    Ok(())
+}
+
+/// Build a declarative Docker Compose deployment plan for an app, optionally registering a Caddy site.
+pub fn build_compose_plan(
+    app: &App,
+    env_overrides: &[(String, String)],
+    proxy_site: Option<&tuxup_core::ProxySiteConfig>,
+) -> Result<Plan, CatalogError> {
+    validate_app_deployment(app, &[], env_overrides)?;
+    let compose_dir = std::path::PathBuf::from(format!("/opt/tuxup/apps/{}", app.id));
+    let compose_file = compose_dir.join("docker-compose.yml");
+    let mut compose = format!(
+        "services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n",
+        app.id, app.image, app.id, app.id
+    );
+    if !app.ports.is_empty() {
+        compose.push_str("    ports:\n");
+        for p in &app.ports {
+            compose.push_str(&format!("      - \"{}\"\n", p));
+        }
+    }
+    if !app.volumes.is_empty() {
+        compose.push_str("    volumes:\n");
+        for v in &app.volumes {
+            compose.push_str(&format!("      - {v}\n"));
+        }
+    }
+    if !env_overrides.is_empty() {
+        compose.push_str("    environment:\n");
+        for (k, v) in env_overrides {
+            compose.push_str(&format!("      {k}: \"{v}\"\n"));
+        }
+    }
+
+    let mut steps = vec![Step::new(
+        format!("compose-write-{}", app.id),
+        format!("Write declarative Compose file for {}", app.name),
+        Action::WriteFile {
+            path: compose_file.clone(),
+            contents: compose,
+        },
+        IdempotencyCheck::FileExists {
+            path: compose_file.clone(),
+        },
+    )
+    .with_rollback(Action::RemoveFile { path: compose_file })];
+
+    let mut base_plan = build_plan(app);
+    steps.append(&mut base_plan.steps);
+
+    if let Some(site) = proxy_site {
+        let mut proxy_plan = tuxup_core::build_proxy_site_plan(site)
+            .map_err(|e| CatalogError::Validation(vec![e.to_string()]))?;
+        steps.append(&mut proxy_plan.steps);
+    }
+
+    Ok(Plan::new(app.id.clone(), app.name.clone(), steps))
+}
+
+#[cfg(test)]
+mod m2_tests {
+    use super::*;
+    use crate::load_builtin;
+    use tuxup_core::{
+        apply, preview, ApplyStatus, ExecutionGate, MockExecutor, ProxySiteConfig, SupportedOs,
+    };
+
+    #[test]
+    fn all_four_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
+        let catalog = load_builtin().unwrap();
+        assert!(catalog.apps.len() >= 13);
+        let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
+        for app in &catalog.apps {
+            let mut exec = MockExecutor::new();
+            exec.mark_satisfied(format!("healthcheck-{}", app.id));
+            let plan = build_compose_plan(app, &[], None).unwrap();
+            let prev = preview(&plan, &mut exec).unwrap();
+            assert!(!prev.steps.is_empty(), "empty preview for {}", app.id);
+            let res = apply(&plan, &mut exec, &gate).unwrap();
+            assert_eq!(
+                res.status,
+                ApplyStatus::Applied,
+                "failed apply for {}",
+                app.id
+            );
+
+            let uplan = build_uninstall_plan(app).unwrap();
+            let ures = apply(&uplan, &mut exec, &gate).unwrap();
+            assert_eq!(
+                ures.status,
+                ApplyStatus::Applied,
+                "failed uninstall for {}",
+                app.id
+            );
+        }
+    }
+
+    #[test]
+    fn port_conflict_and_proxy_registration_are_validated() {
+        let catalog = load_builtin().unwrap();
+        let wp = catalog.app("wordpress").unwrap();
+        let mut conflicting = wp.clone();
+        conflicting.id = "other-web".to_string();
+        assert!(validate_app_deployment(wp, &[&conflicting], &[]).is_err());
+        assert!(
+            validate_app_deployment(wp, &[], &[("BAD KEY".to_string(), "1".to_string())]).is_err()
+        );
+
+        let site = ProxySiteConfig {
+            domain: "notes.example.com".to_string(),
+            email: "admin@example.com".to_string(),
+            upstream: "127.0.0.1:8080".to_string(),
+        };
+        let plan = build_compose_plan(
+            wp,
+            &[("WORDPRESS_DB_NAME".to_string(), "wp".to_string())],
+            Some(&site),
+        )
+        .unwrap();
+        let mut exec = MockExecutor::new();
+        exec.mark_satisfied("healthcheck-wordpress");
+        let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
+        let res = apply(&plan, &mut exec, &gate).unwrap();
+        assert_eq!(res.status, ApplyStatus::Applied);
+    }
+}

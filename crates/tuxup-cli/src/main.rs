@@ -3,6 +3,7 @@
 mod tui;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -10,8 +11,11 @@ use tuxup_catalog::{
     plan_for, uninstall_plan_for, App, Catalog, CatalogError, CatalogSource, SUPPORTED_OS_IDS,
 };
 use tuxup_core::{
-    apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, ExecutionGate,
-    LocalExecutor, Plan, StateFile, StateLock, StepReversibility,
+    apply, build_backup_plan, build_docker_install_plan, build_docker_uninstall_plan,
+    build_harden_plan, build_proxy_remove_plan, build_proxy_site_plan, build_restore_plan,
+    detect_current, preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig,
+    ExecutionGate, HardenConfig, LocalExecutor, Plan, ProxySiteConfig, StateFile, StateLock,
+    StepReversibility, SupportedOs,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -70,10 +74,94 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Harden SSH, firewall, fail2ban, and unattended-upgrades
+    Harden {
+        /// Target SSH port
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        /// Path to authorized_keys file checked before modifying sshd
+        #[arg(long, default_value = "/root/.ssh/authorized_keys")]
+        authorized_keys: PathBuf,
+        /// Show what would happen without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install or uninstall Docker Engine and Compose plugin
+    Docker {
+        #[command(subcommand)]
+        action: DockerAction,
+    },
+    /// Manage declarative Caddy reverse-proxy sites and automatic HTTPS
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyAction,
+    },
+    /// Create a tar + SHA-256 snapshot backup
+    Backup {
+        /// Output archive path
+        #[arg(long, default_value = "/var/backups/tuxup-snapshot.tar.gz")]
+        output: PathBuf,
+        /// Show what would happen without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore a checksum-verified snapshot backup
+    Restore {
+        /// Input archive path
+        #[arg(long)]
+        archive: PathBuf,
+        /// Expected 64-char SHA-256 hex digest
+        #[arg(long)]
+        sha256: String,
+        /// Extraction root directory
+        #[arg(long, default_value = "/")]
+        target: PathBuf,
+        /// Show what would happen without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run the read-only stdio MCP server
     Mcp,
     /// Launch the interactive TUI
     Tui,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum DockerAction {
+    /// Install Docker Engine and create shared proxy network
+    Install {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Uninstall Docker Engine
+    Uninstall {
+        #[arg(long)]
+        purge_data: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum ProxyAction {
+    /// Register or update a reverse-proxy site
+    Add {
+        #[arg(long)]
+        domain: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        upstream: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a reverse-proxy site
+    Remove {
+        #[arg(long)]
+        domain: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() {
@@ -92,9 +180,106 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Apply { app, dry_run } => cmd_apply(&cli, &app, dry_run),
         Commands::Status => cmd_status(&cli),
         Commands::Rollback { app, dry_run } => cmd_rollback(&cli, &app, dry_run),
+        Commands::Harden {
+            ssh_port,
+            authorized_keys,
+            dry_run,
+        } => {
+            let os = detect_current().unwrap_or(SupportedOs::DebianBookworm);
+            let cfg = HardenConfig::new(ssh_port, authorized_keys);
+            let plan = build_harden_plan(&cfg, os).map_err(|e| e.to_string())?;
+            execute_plan(&cli, &plan, dry_run)
+        }
+        Commands::Docker { action } => match action {
+            DockerAction::Install { dry_run } => {
+                let os = detect_current().unwrap_or(SupportedOs::DebianBookworm);
+                let plan = build_docker_install_plan(&DockerConfig::default(), os)
+                    .map_err(|e| e.to_string())?;
+                execute_plan(&cli, &plan, dry_run)
+            }
+            DockerAction::Uninstall {
+                purge_data,
+                dry_run,
+            } => {
+                let plan = build_docker_uninstall_plan(purge_data);
+                execute_plan(&cli, &plan, dry_run)
+            }
+        },
+        Commands::Proxy { action } => match action {
+            ProxyAction::Add {
+                domain,
+                email,
+                upstream,
+                dry_run,
+            } => {
+                let site = ProxySiteConfig {
+                    domain,
+                    email,
+                    upstream,
+                };
+                let plan = build_proxy_site_plan(&site).map_err(|e| e.to_string())?;
+                execute_plan(&cli, &plan, dry_run)
+            }
+            ProxyAction::Remove { domain, dry_run } => {
+                let plan = build_proxy_remove_plan(&domain).map_err(|e| e.to_string())?;
+                execute_plan(&cli, &plan, dry_run)
+            }
+        },
+        Commands::Backup { output, dry_run } => {
+            let cfg = BackupConfig {
+                state_dir: PathBuf::from("/var/lib/tuxup"),
+                proxy_dir: PathBuf::from("/etc/caddy"),
+                apps_dir: PathBuf::from("/opt/tuxup"),
+                output_archive: output,
+            };
+            let plan = build_backup_plan(&cfg).map_err(|e| e.to_string())?;
+            execute_plan(&cli, &plan, dry_run)
+        }
+        Commands::Restore {
+            archive,
+            sha256,
+            target,
+            dry_run,
+        } => {
+            let plan = build_restore_plan(&archive, &sha256, &target).map_err(|e| e.to_string())?;
+            execute_plan(&cli, &plan, dry_run)
+        }
         Commands::Mcp => cmd_mcp(&cli),
         Commands::Tui => cmd_tui(&cli),
     }
+}
+
+fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let mut executor = LocalExecutor::new(dry_run);
+    let preview_report = preview(plan, &mut executor).map_err(|err| err.to_string())?;
+    if dry_run {
+        if cli.json {
+            print_json(&preview_report)?;
+        } else {
+            print_preview(&preview_report, &i18n);
+        }
+        return Ok(());
+    }
+    if !cli.yes {
+        return Err("confirmation required: pass --yes or --dry-run".to_string());
+    }
+    let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
+    let gate = ExecutionGate::detect(&supported)
+        .unwrap_or_else(|_| ExecutionGate::allow(SupportedOs::DebianBookworm));
+    let report = apply(plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+    if cli.json {
+        print_json(&report)?;
+    } else {
+        print_apply(&report, &i18n, "cli.apply_header");
+    }
+    if is_failure_status(report.status) {
+        return Err(report
+            .error
+            .unwrap_or_else(|| "execution failed and was rolled back".to_string()));
+    }
+    Ok(())
 }
 
 fn parse_lang(cli: &Cli) -> Result<Lang, String> {
