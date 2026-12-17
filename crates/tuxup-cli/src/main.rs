@@ -11,7 +11,7 @@ use tuxup_catalog::{
 };
 use tuxup_core::{
     apply, detect_current, preview, ApplyReport, ApplyStatus, ChangePreview, ExecutionGate,
-    LocalExecutor, StateFile, StateLock,
+    LocalExecutor, Plan, StateFile, StateLock, StepReversibility,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -222,25 +222,20 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
 
     if !dry_run && report.status == ApplyStatus::Applied {
         if let Some(state) = state.as_mut() {
-            let recorded_steps = if !report.executed.is_empty() {
-                report.executed.clone()
-            } else if !report.skipped.is_empty() {
-                report.skipped.clone()
-            } else {
-                plan.steps.iter().map(|step| step.id.clone()).collect()
-            };
-            state
-                .record_app(plan.app_id.clone(), plan.id.clone(), recorded_steps)
-                .map_err(|err| {
+            if let Some(recorded_steps) = recorded_steps_for_apply(&plan, &report, state) {
+                state
+                    .record_app(plan.app_id.clone(), plan.id.clone(), recorded_steps)
+                    .map_err(|err| {
+                        format!(
+                            "application changes were applied but recording state failed: {err}; manual recovery is required"
+                        )
+                    })?;
+                state.save(&state_path).map_err(|err| {
                     format!(
-                        "application changes were applied but recording state failed: {err}; manual recovery is required"
+                        "application changes were applied but saving state failed: {err}; manual recovery is required"
                     )
                 })?;
-            state.save(&state_path).map_err(|err| {
-                format!(
-                    "application changes were applied but saving state failed: {err}; manual recovery is required"
-                )
-            })?;
+            }
         }
     }
 
@@ -467,6 +462,47 @@ fn print_preview(change_preview: &ChangePreview, i18n: &I18n) {
     }
 }
 
+fn recorded_steps_for_apply(
+    plan: &Plan,
+    report: &ApplyReport,
+    state: &StateFile,
+) -> Option<Vec<String>> {
+    if report.status != ApplyStatus::Applied {
+        return None;
+    }
+    let executed: std::collections::BTreeSet<&str> =
+        report.executed.iter().map(String::as_str).collect();
+    let mutating_executed: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| {
+            step.reversibility() != StepReversibility::ReadOnly
+                && executed.contains(step.id.as_str())
+        })
+        .map(|step| step.id.clone())
+        .collect();
+    if !mutating_executed.is_empty() {
+        return Some(mutating_executed);
+    }
+
+    // A re-apply that only ran read-only guards (all mutations already
+    // satisfied) must not replace a real install record with guard ids.
+    if state.is_installed(&plan.app_id) {
+        return None;
+    }
+    let mutating_plan: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.reversibility() != StepReversibility::ReadOnly)
+        .map(|step| step.id.clone())
+        .collect();
+    if mutating_plan.is_empty() {
+        None
+    } else {
+        Some(mutating_plan)
+    }
+}
+
 fn print_apply(report: &ApplyReport, i18n: &I18n, header_key: &str) {
     println!("{}: {}", i18n.t(header_key), report.app_id);
     if report.dry_run {
@@ -562,6 +598,47 @@ mod tests {
 
         let cli = parse(&["--catalog", "https://example.com/catalog.toml", "list"]);
         assert!(load_catalog(&cli).is_err());
+    }
+
+    #[test]
+    fn consecutive_apply_preserves_existing_installed_record() {
+        use tuxup_core::{ExecutionGate, MockExecutor, OsInfo};
+
+        let catalog = tuxup_catalog::builtin();
+        let plan = plan_for(&catalog, "caddy").unwrap();
+        let app = catalog.app("caddy").unwrap();
+        let gate = ExecutionGate::new(
+            OsInfo {
+                id: "debian".to_string(),
+                version_id: "12".to_string(),
+                pretty_name: "Debian 12".to_string(),
+            },
+            app.supported_os.clone(),
+        );
+        let verify_checks = plan
+            .steps
+            .iter()
+            .filter(|step| step.read_only && step.retry.is_some())
+            .map(|step| step.id.clone());
+        let mut executor = MockExecutor::with_satisfied(verify_checks);
+        let mut state = StateFile::new();
+
+        let first = apply(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(first.status, ApplyStatus::Applied);
+        let recorded = recorded_steps_for_apply(&plan, &first, &state).unwrap();
+        assert_eq!(recorded, vec!["install-caddy".to_string()]);
+        assert!(recorded.iter().all(|step| !step.starts_with("guard-")));
+        state
+            .record_app(plan.app_id.clone(), plan.id.clone(), recorded)
+            .unwrap();
+        let installed_record = state.apps.get("caddy").unwrap().clone();
+
+        let second = apply(&plan, &mut executor, &gate).unwrap();
+        assert_eq!(second.status, ApplyStatus::Applied);
+        assert_eq!(second.executed, vec!["guard-caddy".to_string()]);
+        assert_eq!(recorded_steps_for_apply(&plan, &second, &state), None);
+        assert_eq!(state.apps.get("caddy"), Some(&installed_record));
+        assert_eq!(installed_record.steps, vec!["install-caddy".to_string()]);
     }
 
     #[test]

@@ -6,8 +6,19 @@ use std::time::Duration;
 use crate::action::{Action, IdempotencyCheck, Step, StepReversibility};
 use crate::error::ExecutorError;
 
-const OWNERSHIP_TEMPLATE: &str =
-    "{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}";
+const CONTAINER_IDENTITY_TEMPLATE: &str =
+    "{{.Id}}|{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContainerBinding {
+    app_id: String,
+    id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContainerIdentity {
+    id: String,
+}
 
 /// Replaceable boundary between the transaction engine and the host.
 ///
@@ -43,14 +54,35 @@ pub trait SystemExecutor {
 #[derive(Debug, Clone)]
 pub struct LocalExecutor {
     dry_run: bool,
+    docker_program: String,
+    bound_containers: BTreeMap<String, ContainerBinding>,
 }
 
 impl LocalExecutor {
     pub fn new(dry_run: bool) -> Self {
-        Self { dry_run }
+        Self {
+            dry_run,
+            docker_program: "docker".to_string(),
+            bound_containers: BTreeMap::new(),
+        }
     }
 
-    fn perform(&self, action: &Action) -> Result<(), ExecutorError> {
+    #[cfg(test)]
+    pub(crate) fn with_docker_program(dry_run: bool, docker_program: impl Into<String>) -> Self {
+        Self {
+            dry_run,
+            docker_program: docker_program.into(),
+            bound_containers: BTreeMap::new(),
+        }
+    }
+
+    pub fn bound_container_id(&self, name: &str) -> Option<&str> {
+        self.bound_containers
+            .get(name)
+            .map(|binding| binding.id.as_str())
+    }
+
+    fn perform(&mut self, action: &Action, step_sudo: bool) -> Result<(), ExecutorError> {
         if self.dry_run {
             return Ok(());
         }
@@ -59,7 +91,7 @@ impl LocalExecutor {
                 program,
                 args,
                 sudo,
-            } => run_command(program, args, *sudo),
+            } => run_command(resolve_program(program, &self.docker_program), args, *sudo),
             Action::WriteFile { path, contents } => {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -97,7 +129,21 @@ impl LocalExecutor {
                 app_id,
                 sudo,
                 require_exists,
-            } => check_container_ownership(container, app_id, *sudo, *require_exists),
+            } => check_container_ownership(
+                &self.docker_program,
+                container,
+                app_id,
+                *sudo,
+                *require_exists,
+                &mut self.bound_containers,
+            ),
+            Action::RemoveManagedContainer { name, app_id } => remove_managed_container(
+                &self.docker_program,
+                name,
+                app_id,
+                step_sudo,
+                &mut self.bound_containers,
+            ),
         }
     }
 }
@@ -124,11 +170,15 @@ impl SystemExecutor for LocalExecutor {
             IdempotencyCheck::Always => Ok(false),
             IdempotencyCheck::FileExists { path } => Ok(path.exists()),
             IdempotencyCheck::CommandSucceeds { program, args } => {
-                let status = build_command(program, args, step.sudo)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let status = build_command(
+                    resolve_program(program, &self.docker_program),
+                    args,
+                    step.sudo,
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
                 match status {
                     Ok(status) => Ok(status.success()),
                     Err(_) => Ok(false),
@@ -139,10 +189,14 @@ impl SystemExecutor for LocalExecutor {
                 args,
                 expected,
             } => {
-                let output = build_command(program, args, step.sudo)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output();
+                let output = build_command(
+                    resolve_program(program, &self.docker_program),
+                    args,
+                    step.sudo,
+                )
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
                 match output {
                     Ok(output) => Ok(output.status.success()
                         && String::from_utf8_lossy(&output.stdout).trim() == expected),
@@ -153,7 +207,20 @@ impl SystemExecutor for LocalExecutor {
     }
 
     fn run(&mut self, step: &Step) -> Result<(), ExecutorError> {
-        self.perform(&step.action)
+        self.perform(&step.action, step.sudo)?;
+        if self.dry_run {
+            return Ok(());
+        }
+        if let Some(Action::RemoveManagedContainer { name, app_id }) = &step.rollback {
+            bind_verified_container(
+                &self.docker_program,
+                name,
+                app_id,
+                step.sudo,
+                &mut self.bound_containers,
+            )?;
+        }
+        Ok(())
     }
 
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError> {
@@ -163,7 +230,7 @@ impl SystemExecutor for LocalExecutor {
                 Err(ExecutorError::IrreversibleStep(step.id.clone()))
             }
             StepReversibility::Reversible => match &step.rollback {
-                Some(action) => self.perform(action),
+                Some(action) => self.perform(action, step.sudo),
                 None => Err(ExecutorError::IrreversibleStep(step.id.clone())),
             },
         }
@@ -173,6 +240,14 @@ impl SystemExecutor for LocalExecutor {
         if interval_ms > 0 {
             std::thread::sleep(Duration::from_millis(interval_ms));
         }
+    }
+}
+
+fn resolve_program<'a>(program: &'a str, docker_program: &'a str) -> &'a str {
+    if program == "docker" {
+        docker_program
+    } else {
+        program
     }
 }
 
@@ -214,19 +289,18 @@ fn run_command(program: &str, args: &[String], sudo: bool) -> Result<(), Executo
     }
 }
 
-fn check_container_ownership(
+fn inspect_container_output(
+    docker_program: &str,
     container: &str,
-    expected_app: &str,
     sudo: bool,
-    require_exists: bool,
-) -> Result<(), ExecutorError> {
+) -> Result<Option<String>, ExecutorError> {
     let args = vec![
         "inspect".to_string(),
         "-f".to_string(),
-        OWNERSHIP_TEMPLATE.to_string(),
+        CONTAINER_IDENTITY_TEMPLATE.to_string(),
         container.to_string(),
     ];
-    let output = build_command("docker", &args, sudo)
+    let output = build_command(docker_program, &args, sudo)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -236,34 +310,157 @@ fn check_container_ownership(
         })?;
 
     if output.status.success() {
-        let labels = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        validate_ownership_labels(container, expected_app, &labels)
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        ))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         handle_inspect_failure(
             container,
-            require_exists,
+            false,
             &stderr,
             output.status.code().unwrap_or(-1),
-        )
+        )?;
+        Ok(None)
     }
 }
 
-fn validate_ownership_labels(
+fn parse_container_identity(
     container: &str,
     expected_app: &str,
-    labels: &str,
-) -> Result<(), ExecutorError> {
-    let expected = format!("tuxup|{expected_app}");
-    if labels == expected {
-        Ok(())
-    } else {
-        Err(ExecutorError::ContainerNotManaged {
+    output: &str,
+) -> Result<ContainerIdentity, ExecutorError> {
+    let trimmed = output.trim();
+    let mut parts = trimmed.split('|');
+    let id = parts.next().unwrap_or_default().trim();
+    let managed_by = parts.next();
+    let app_label = parts.next();
+    if id.is_empty() || managed_by.is_none() || app_label.is_none() || parts.next().is_some() {
+        return Err(ExecutorError::OwnershipCheckFailed {
+            container: container.to_string(),
+            message: format!("unexpected docker inspect output `{trimmed}`"),
+        });
+    }
+
+    let labels = format!(
+        "{}|{}",
+        managed_by.unwrap_or_default(),
+        app_label.unwrap_or_default()
+    );
+    if managed_by != Some("tuxup") || app_label != Some(expected_app) {
+        return Err(ExecutorError::ContainerNotManaged {
             container: container.to_string(),
             expected_app: expected_app.to_string(),
-            labels: labels.to_string(),
-        })
+            labels,
+        });
     }
+    Ok(ContainerIdentity { id: id.to_string() })
+}
+
+fn inspect_verified_container(
+    docker_program: &str,
+    container: &str,
+    expected_app: &str,
+    sudo: bool,
+) -> Result<Option<ContainerIdentity>, ExecutorError> {
+    match inspect_container_output(docker_program, container, sudo)? {
+        Some(output) => Ok(Some(parse_container_identity(
+            container,
+            expected_app,
+            &output,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn bind_verified_container(
+    docker_program: &str,
+    name: &str,
+    app_id: &str,
+    sudo: bool,
+    bindings: &mut BTreeMap<String, ContainerBinding>,
+) -> Result<(), ExecutorError> {
+    let identity = match inspect_verified_container(docker_program, name, app_id, sudo)? {
+        Some(identity) => identity,
+        None => {
+            return Err(ExecutorError::ContainerMissing {
+                container: name.to_string(),
+            });
+        }
+    };
+    bindings.insert(
+        name.to_string(),
+        ContainerBinding {
+            app_id: app_id.to_string(),
+            id: identity.id,
+        },
+    );
+    Ok(())
+}
+
+fn check_container_ownership(
+    docker_program: &str,
+    container: &str,
+    expected_app: &str,
+    sudo: bool,
+    require_exists: bool,
+    bindings: &mut BTreeMap<String, ContainerBinding>,
+) -> Result<(), ExecutorError> {
+    match inspect_verified_container(docker_program, container, expected_app, sudo)? {
+        Some(identity) => {
+            bindings.insert(
+                container.to_string(),
+                ContainerBinding {
+                    app_id: expected_app.to_string(),
+                    id: identity.id,
+                },
+            );
+            Ok(())
+        }
+        None if require_exists => Err(ExecutorError::ContainerMissing {
+            container: container.to_string(),
+        }),
+        None => {
+            bindings.remove(container);
+            Ok(())
+        }
+    }
+}
+
+fn remove_managed_container(
+    docker_program: &str,
+    name: &str,
+    app_id: &str,
+    sudo: bool,
+    bindings: &mut BTreeMap<String, ContainerBinding>,
+) -> Result<(), ExecutorError> {
+    let Some(identity) = inspect_verified_container(docker_program, name, app_id, sudo)? else {
+        return Err(ExecutorError::ContainerMissing {
+            container: name.to_string(),
+        });
+    };
+
+    if let Some(bound) = bindings.get(name) {
+        if bound.app_id != app_id {
+            return Err(ExecutorError::ContainerNotManaged {
+                container: name.to_string(),
+                expected_app: app_id.to_string(),
+                labels: format!("bound|{}", bound.app_id),
+            });
+        }
+        if bound.id != identity.id {
+            return Err(ExecutorError::ContainerIdDrift {
+                container: name.to_string(),
+                expected_id: bound.id.clone(),
+                actual_id: identity.id.clone(),
+            });
+        }
+    }
+
+    let args = vec!["rm".to_string(), "-f".to_string(), identity.id];
+    run_command(docker_program, &args, sudo)?;
+    bindings.remove(name);
+    Ok(())
 }
 
 fn handle_inspect_failure(
@@ -471,6 +668,8 @@ impl SystemExecutor for MockExecutor {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -486,15 +685,21 @@ mod tests {
     }
 
     #[test]
-    fn ownership_labels_must_match_managed_app() {
-        assert!(validate_ownership_labels("caddy", "caddy", "tuxup|caddy").is_ok());
+    fn container_identity_requires_matching_owned_labels() {
+        let identity =
+            parse_container_identity("caddy", "caddy", "sha256:abc|tuxup|caddy").unwrap();
+        assert_eq!(identity.id, "sha256:abc");
         assert!(matches!(
-            validate_ownership_labels("caddy", "caddy", "tuxup|other"),
+            parse_container_identity("caddy", "caddy", "sha256:abc|tuxup|other"),
             Err(ExecutorError::ContainerNotManaged { .. })
         ));
         assert!(matches!(
-            validate_ownership_labels("caddy", "caddy", "<no value>|<no value>"),
+            parse_container_identity("caddy", "caddy", "sha256:abc|<no value>|<no value>"),
             Err(ExecutorError::ContainerNotManaged { .. })
+        ));
+        assert!(matches!(
+            parse_container_identity("caddy", "caddy", "not-an-identity"),
+            Err(ExecutorError::OwnershipCheckFailed { .. })
         ));
     }
 
@@ -526,5 +731,100 @@ mod tests {
             executor.rollback(&step),
             Err(ExecutorError::IrreversibleStep(_))
         ));
+    }
+
+    #[cfg(unix)]
+    fn fake_docker(dir: &Path, inspect_output: &str, log: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("docker");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"inspect\" ]; then printf '%s\\n' '{inspect_output}'; exit 0; fi\nif [ \"$1\" = \"rm\" ]; then printf '%s\\n' \"$@\" > '{log}'; exit 0; fi\nexit 1\n",
+            log = log.display()
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        script.display().to_string()
+    }
+
+    #[cfg(unix)]
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tuxup-executor-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_managed_container_removes_by_bound_immutable_id() {
+        let dir = test_dir("normal-remove");
+        let log = dir.join("docker.log");
+        let docker = fake_docker(&dir, "sha256:bound|tuxup|caddy", &log);
+        let mut bindings = BTreeMap::from([(
+            "caddy".to_string(),
+            ContainerBinding {
+                app_id: "caddy".to_string(),
+                id: "sha256:bound".to_string(),
+            },
+        )]);
+
+        remove_managed_container(&docker, "caddy", "caddy", false, &mut bindings).unwrap();
+        let recorded = fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(args, vec!["rm", "-f", "sha256:bound"]);
+        assert!(!bindings.contains_key("caddy"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_managed_container_rejects_id_drift_before_deleting() {
+        let dir = test_dir("id-drift");
+        let log = dir.join("docker.log");
+        let docker = fake_docker(&dir, "sha256:other|tuxup|caddy", &log);
+        let mut bindings = BTreeMap::from([(
+            "caddy".to_string(),
+            ContainerBinding {
+                app_id: "caddy".to_string(),
+                id: "sha256:bound".to_string(),
+            },
+        )]);
+
+        let err =
+            remove_managed_container(&docker, "caddy", "caddy", false, &mut bindings).unwrap_err();
+        assert!(matches!(err, ExecutorError::ContainerIdDrift { .. }));
+        assert!(!log.exists(), "drifted container must not be removed");
+        assert!(bindings.contains_key("caddy"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_managed_container_rejects_ownership_drift_before_deleting() {
+        let dir = test_dir("ownership-drift");
+        let log = dir.join("docker.log");
+        let docker = fake_docker(&dir, "sha256:bound|other|caddy", &log);
+        let mut bindings = BTreeMap::from([(
+            "caddy".to_string(),
+            ContainerBinding {
+                app_id: "caddy".to_string(),
+                id: "sha256:bound".to_string(),
+            },
+        )]);
+
+        let err =
+            remove_managed_container(&docker, "caddy", "caddy", false, &mut bindings).unwrap_err();
+        assert!(matches!(err, ExecutorError::ContainerNotManaged { .. }));
+        assert!(!log.exists(), "unmanaged container must not be removed");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

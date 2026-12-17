@@ -28,26 +28,57 @@ pub struct Category {
     pub name: String,
 }
 
-/// Host-to-container TCP port mapping.
+/// Transport protocol for a published container port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl fmt::Display for PortProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp => f.write_str("tcp"),
+            Self::Udp => f.write_str("udp"),
+        }
+    }
+}
+
+/// Host-to-container port mapping.
 ///
-/// TOML accepts either an integer shorthand (`8080` maps `8080:8080`) or an
-/// explicit `"host:container"` string. Serialization uses the shorthand when
-/// both ports match so existing catalog files remain concise.
+/// TOML accepts an integer shorthand (`8080` maps TCP `8080:8080`), explicit
+/// `"host:container"` strings, optional `/tcp` or `/udp` suffixes, and compact
+/// single-port protocol strings such as `"41641/udp"`. Serialization keeps the
+/// compact form when both port numbers match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortMapping {
     pub host: u16,
     pub container: u16,
+    pub protocol: PortProtocol,
 }
 
 impl PortMapping {
     pub fn new(host: u16, container: u16) -> Self {
-        Self { host, container }
+        Self::new_with_protocol(host, container, PortProtocol::Tcp)
+    }
+
+    pub fn new_with_protocol(host: u16, container: u16, protocol: PortProtocol) -> Self {
+        Self {
+            host,
+            container,
+            protocol,
+        }
     }
 }
 
 impl fmt::Display for PortMapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.container)
+        match self.protocol {
+            PortProtocol::Tcp => write!(f, "{}:{}", self.host, self.container),
+            PortProtocol::Udp => write!(f, "{}:{}/udp", self.host, self.container),
+        }
     }
 }
 
@@ -56,10 +87,11 @@ impl Serialize for PortMapping {
     where
         S: Serializer,
     {
-        if self.host == self.container {
-            serializer.serialize_u16(self.host)
-        } else {
-            serializer.serialize_str(&self.to_string())
+        match (self.host == self.container, self.protocol) {
+            (true, PortProtocol::Tcp) => serializer.serialize_u16(self.host),
+            (true, PortProtocol::Udp) => serializer.serialize_str(&format!("{}/udp", self.host)),
+            (false, PortProtocol::Tcp) => serializer.serialize_str(&self.to_string()),
+            (false, PortProtocol::Udp) => serializer.serialize_str(&self.to_string()),
         }
     }
 }
@@ -75,7 +107,9 @@ impl<'de> Deserialize<'de> for PortMapping {
             type Value = PortMapping;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a port integer or a \"host:container\" port string")
+                formatter.write_str(
+                    "a port integer or a \"host:container[/tcp|/udp]\" / \"port/udp\" port string",
+                )
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
@@ -100,14 +134,46 @@ impl<'de> Deserialize<'de> for PortMapping {
             where
                 E: de::Error,
             {
-                let (host, container) = value.split_once(':').ok_or_else(|| {
-                    E::custom(format!(
-                        "port `{value}` must be an integer or use host:container form"
-                    ))
-                })?;
-                if container.contains(':') {
+                let (port_part, protocol, has_protocol) = match value.rsplit_once('/') {
+                    Some((ports, protocol_name)) => {
+                        if ports.contains('/') {
+                            return Err(E::custom(format!(
+                                "port `{value}` must contain at most one `/`"
+                            )));
+                        }
+                        let protocol = match protocol_name.to_ascii_lowercase().as_str() {
+                            "tcp" => PortProtocol::Tcp,
+                            "udp" => PortProtocol::Udp,
+                            _ => {
+                                return Err(E::custom(format!(
+                                    "unknown protocol `{protocol_name}` in port `{value}`"
+                                )));
+                            }
+                        };
+                        (ports, protocol, true)
+                    }
+                    None => (value, PortProtocol::Tcp, false),
+                };
+
+                let (host, container) = match port_part.split_once(':') {
+                    Some((host, container)) => {
+                        if container.contains(':') {
+                            return Err(E::custom(format!(
+                                "port `{value}` must contain at most one `:`"
+                            )));
+                        }
+                        (host, container)
+                    }
+                    None if has_protocol => (port_part, port_part),
+                    None => {
+                        return Err(E::custom(format!(
+                            "port `{value}` must use host:container form or a /tcp or /udp suffix"
+                        )));
+                    }
+                };
+                if host.is_empty() || container.is_empty() {
                     return Err(E::custom(format!(
-                        "port `{value}` must contain exactly one colon"
+                        "port `{value}` must have non-empty host and container ports"
                     )));
                 }
                 let host = host
@@ -116,7 +182,7 @@ impl<'de> Deserialize<'de> for PortMapping {
                 let container = container
                     .parse::<u16>()
                     .map_err(|_| E::custom(format!("invalid container port in `{value}`")))?;
-                Ok(PortMapping::new(host, container))
+                Ok(PortMapping::new_with_protocol(host, container, protocol))
             }
         }
 
@@ -271,10 +337,10 @@ impl Catalog {
                         app.id, port
                     ));
                 }
-                if !seen_host_ports.insert(port.host) {
+                if !seen_host_ports.insert((port.host, port.protocol)) {
                     errors.push(format!(
-                        "app `{}` declares duplicate host port {}",
-                        app.id, port.host
+                        "app `{}` declares duplicate host port {}/{}",
+                        app.id, port.host, port.protocol
                     ));
                 }
             }
@@ -594,11 +660,107 @@ mod tests {
     }
 
     #[test]
+    fn port_mappings_support_tcp_and_udp_protocols() {
+        #[derive(Debug, Deserialize)]
+        struct Holder {
+            port: PortMapping,
+        }
+
+        let udp_compact: Holder = toml::from_str("port = \"41641/udp\"").unwrap();
+        assert_eq!(
+            udp_compact.port,
+            PortMapping::new_with_protocol(41641, 41641, PortProtocol::Udp)
+        );
+
+        let udp_explicit: Holder = toml::from_str("port = \"51820:51821/udp\"").unwrap();
+        assert_eq!(
+            udp_explicit.port,
+            PortMapping::new_with_protocol(51820, 51821, PortProtocol::Udp)
+        );
+
+        let tcp_suffix: Holder = toml::from_str("port = \"8080/tcp\"").unwrap();
+        assert_eq!(
+            tcp_suffix.port,
+            PortMapping::new_with_protocol(8080, 8080, PortProtocol::Tcp)
+        );
+
+        let explicit_tcp_suffix: Holder = toml::from_str("port = \"8080:80/tcp\"").unwrap();
+        assert_eq!(explicit_tcp_suffix.port, PortMapping::new(8080, 80));
+
+        for bad in [
+            "port = \"8080/sctp\"",
+            "port = \"8080/udp/extra\"",
+            "port = \"/udp\"",
+            "port = \"8080/\"",
+            "port = \"8080:/udp\"",
+            "port = \"80:81:82/udp\"",
+        ] {
+            assert!(
+                toml::from_str::<Holder>(bad).is_err(),
+                "port mapping should be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_mappings_serialize_protocols_compactly() {
+        #[derive(Debug, Serialize)]
+        struct Holder {
+            port: PortMapping,
+        }
+
+        let compact_tcp = toml::to_string(&Holder {
+            port: PortMapping::new(8080, 8080),
+        })
+        .unwrap();
+        assert!(compact_tcp.contains("port = 8080"), "{compact_tcp}");
+
+        let explicit_tcp = toml::to_string(&Holder {
+            port: PortMapping::new(8080, 80),
+        })
+        .unwrap();
+        assert!(
+            explicit_tcp.contains("port = \"8080:80\""),
+            "{explicit_tcp}"
+        );
+
+        let compact_udp = toml::to_string(&Holder {
+            port: PortMapping::new_with_protocol(41641, 41641, PortProtocol::Udp),
+        })
+        .unwrap();
+        assert!(
+            compact_udp.contains("port = \"41641/udp\""),
+            "{compact_udp}"
+        );
+
+        let explicit_udp = toml::to_string(&Holder {
+            port: PortMapping::new_with_protocol(8080, 80, PortProtocol::Udp),
+        })
+        .unwrap();
+        assert!(
+            explicit_udp.contains("port = \"8080:80/udp\""),
+            "{explicit_udp}"
+        );
+    }
+
+    #[test]
     fn rejects_invalid_and_duplicate_host_port_mappings() {
         let mut app = base_app("demo", "web");
         app.ports = vec![PortMapping::new(8080, 80), PortMapping::new(8080, 81)];
         let catalog = base_catalog(vec![app.clone()]);
         assert!(catalog.validate().is_err());
+
+        app.ports = vec![
+            PortMapping::new(8080, 80),
+            PortMapping::new_with_protocol(8080, 81, PortProtocol::Udp),
+        ];
+        assert!(base_catalog(vec![app.clone()]).validate().is_ok());
+
+        app.ports = vec![
+            PortMapping::new_with_protocol(8080, 80, PortProtocol::Udp),
+            PortMapping::new_with_protocol(8080, 81, PortProtocol::Udp),
+        ];
+        assert!(base_catalog(vec![app.clone()]).validate().is_err());
 
         app.ports = vec![PortMapping::new(0, 80)];
         let catalog = base_catalog(vec![app.clone()]);

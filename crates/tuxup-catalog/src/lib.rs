@@ -9,8 +9,8 @@ pub mod source;
 pub use error::CatalogError;
 pub use plans::{build_plan, build_uninstall_plan, plan_for, uninstall_plan_for};
 pub use schema::{
-    App, Catalog, Category, Healthcheck, PortMapping, MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS,
-    SYSTEM_DEPENDENCIES,
+    App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, MIN_HOST_RAM_MIB,
+    SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
 };
 pub use source::{load_file, CatalogSource};
 
@@ -276,6 +276,17 @@ mod tests {
             ("vaultwarden", PortMapping::new(8222, 80), "8222:80"),
             ("dozzle", PortMapping::new(9999, 8080), "9999:8080"),
             ("filebrowser", PortMapping::new(8081, 80), "8081:80"),
+            (
+                "tailscale",
+                PortMapping::new_with_protocol(41641, 41641, PortProtocol::Udp),
+                "41641:41641/udp",
+            ),
+            (
+                "wg-easy",
+                PortMapping::new_with_protocol(51820, 51820, PortProtocol::Udp),
+                "51820:51820/udp",
+            ),
+            ("wg-easy", PortMapping::new(51821, 51821), "51821:51821"),
         ];
         for (app_id, mapping, rendered) in expected {
             let app = catalog.app(app_id).unwrap();
@@ -298,6 +309,52 @@ mod tests {
                 }
                 other => panic!("unexpected install action: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn managed_container_removals_never_use_mutable_names() {
+        let catalog = builtin();
+        for app in &catalog.apps {
+            let plan = build_plan(app);
+            let install = plan
+                .steps
+                .iter()
+                .find(|step| step.id == format!("install-{}", app.id))
+                .unwrap();
+            assert_eq!(
+                install.rollback,
+                Some(Action::RemoveManagedContainer {
+                    name: app.id.clone(),
+                    app_id: app.id.clone(),
+                })
+            );
+
+            let uninstall = build_uninstall_plan(app).unwrap();
+            let mut saw_managed_remove = false;
+            for step in &uninstall.steps[1..] {
+                if let Action::Command { program, args, .. } = &step.action {
+                    assert!(
+                        !(program == "docker"
+                            && args.first().map(String::as_str) == Some("rm")
+                            && args.contains(&app.id)),
+                        "uninstall still removes container by name: {step:?}"
+                    );
+                }
+                if matches!(
+                    &step.action,
+                    Action::RemoveManagedContainer { name, app_id }
+                        if name == &app.id && app_id == &app.id
+                ) {
+                    assert_eq!(step.sudo, app.sudo);
+                    saw_managed_remove = true;
+                }
+            }
+            assert!(
+                saw_managed_remove,
+                "{} uninstall should remove container via verified id",
+                app.id
+            );
         }
     }
 

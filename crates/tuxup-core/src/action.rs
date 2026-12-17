@@ -35,6 +35,10 @@ pub enum Action {
         #[serde(default)]
         require_exists: bool,
     },
+    RemoveManagedContainer {
+        name: String,
+        app_id: String,
+    },
 }
 
 impl Action {
@@ -42,9 +46,10 @@ impl Action {
     pub fn requires_sudo(&self) -> bool {
         match self {
             Action::Command { sudo, .. } | Action::CheckContainerOwnership { sudo, .. } => *sudo,
-            Action::WriteFile { .. } | Action::RemoveFile { .. } | Action::RemoveDir { .. } => {
-                false
-            }
+            Action::WriteFile { .. }
+            | Action::RemoveFile { .. }
+            | Action::RemoveDir { .. }
+            | Action::RemoveManagedContainer { .. } => false,
         }
     }
 }
@@ -74,6 +79,10 @@ impl fmt::Display for Action {
             } => write!(
                 f,
                 "verify container `{container}` is managed by tuxup for `{app_id}`"
+            ),
+            Action::RemoveManagedContainer { name, app_id } => write!(
+                f,
+                "remove verified container `{name}` for `{app_id}` by immutable id"
             ),
         }
     }
@@ -188,6 +197,11 @@ impl Step {
 
     pub fn with_read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    pub fn with_sudo(mut self, sudo: bool) -> Self {
+        self.sudo = sudo;
         self
     }
 

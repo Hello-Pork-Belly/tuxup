@@ -31,6 +31,14 @@ pub enum ExecutorError {
     },
     #[error("failed to inspect container `{container}`: {message}")]
     OwnershipCheckFailed { container: String, message: String },
+    #[error(
+        "container `{container}` identity drift: bound id `{expected_id}`, current id `{actual_id}`"
+    )]
+    ContainerIdDrift {
+        container: String,
+        expected_id: String,
+        actual_id: String,
+    },
     #[error("step `{0}` is irreversible and cannot be rolled back")]
     IrreversibleStep(String),
 }

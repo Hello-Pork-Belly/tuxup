@@ -32,7 +32,7 @@ pub fn build_plan(app: &App) -> Plan {
     ];
     for port in &app.ports {
         args.push("-p".to_string());
-        args.push(format!("{}:{}", port.host, port.container));
+        args.push(port.to_string());
     }
     for volume in &app.volumes {
         args.push("-v".to_string());
@@ -61,10 +61,9 @@ pub fn build_plan(app: &App) -> Plan {
         },
         running,
     )
-    .with_rollback(Action::Command {
-        program: "docker".to_string(),
-        args: vec!["rm".to_string(), "-f".to_string(), app.id.clone()],
-        sudo: app.sudo,
+    .with_rollback(Action::RemoveManagedContainer {
+        name: app.id.clone(),
+        app_id: app.id.clone(),
     });
     steps.push(install);
 
@@ -118,25 +117,46 @@ pub fn build_uninstall_plan(app: &App) -> Result<Plan, CatalogError> {
         IdempotencyCheck::Always,
     ));
     for (index, command) in commands.into_iter().enumerate() {
-        let mut parts = command.split_whitespace();
-        let program = parts.next().unwrap_or_default().to_string();
-        let args: Vec<String> = parts.map(ToString::to_string).collect();
-        steps.push(Step::new(
-            format!("uninstall-{}-{index}", app.id),
-            format!("Uninstall {}: {command}", app.name),
-            Action::Command {
-                program,
-                args,
-                sudo: app.sudo,
-            },
-            IdempotencyCheck::Always,
-        ));
+        let action = uninstall_action(app, command);
+        steps.push(
+            Step::new(
+                format!("uninstall-{}-{index}", app.id),
+                format!("Uninstall {}: {command}", app.name),
+                action,
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(app.sudo),
+        );
     }
     Ok(Plan::new(
         format!("{}-uninstall", app.id),
         app.name.clone(),
         steps,
     ))
+}
+
+fn uninstall_action(app: &App, command: &str) -> Action {
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    if parts.len() == 4
+        && parts[0] == "docker"
+        && parts[1] == "rm"
+        && (parts[2] == "-f" || parts[2] == "--force")
+        && parts[3] == app.id
+    {
+        return Action::RemoveManagedContainer {
+            name: app.id.clone(),
+            app_id: app.id.clone(),
+        };
+    }
+
+    let mut parts = command.split_whitespace();
+    let program = parts.next().unwrap_or_default().to_string();
+    let args = parts.map(ToString::to_string).collect();
+    Action::Command {
+        program,
+        args,
+        sudo: app.sudo,
+    }
 }
 
 /// Resolve an app id to a plan, failing clearly when unknown.

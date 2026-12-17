@@ -959,4 +959,188 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert!(report.errors[0].message.contains("irreversible"));
     }
+
+    #[cfg(unix)]
+    fn fake_docker_compensation(
+        dir: &Path,
+        first_inspect: &str,
+        second_inspect: &str,
+        rm_log: &Path,
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("docker");
+        let counter = dir.join("inspect.count");
+        let body = format!(
+            r#"#!/bin/sh
+if [ "$1" = "run" ]; then
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  count=0
+  if [ -f "{counter}" ]; then count=$(cat "{counter}"); fi
+  count=$((count + 1))
+  printf '%s\n' "$count" > "{counter}"
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' '{first}'
+  else
+    printf '%s\n' '{second}'
+  fi
+  exit 0
+fi
+if [ "$1" = "rm" ]; then
+  printf '%s\n' "$@" > "{log}"
+  exit 0
+fi
+exit 1
+"#,
+            counter = counter.display(),
+            log = rm_log.display(),
+            first = first_inspect,
+            second = second_inspect,
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        script.display().to_string()
+    }
+
+    #[cfg(unix)]
+    fn managed_install_compensation_plan() -> Plan {
+        let install = Step::new(
+            "install-demo",
+            "start demo container",
+            Action::Command {
+                program: "docker".to_string(),
+                args: vec![
+                    "run".to_string(),
+                    "-d".to_string(),
+                    "--name".to_string(),
+                    "demo".to_string(),
+                    "demo:latest".to_string(),
+                ],
+                sudo: false,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::RemoveManagedContainer {
+            name: "demo".to_string(),
+            app_id: "demo".to_string(),
+        });
+        let fail = Step::new(
+            "fail-after-install",
+            "fail after install",
+            Action::Command {
+                program: "false".to_string(),
+                args: vec![],
+                sudo: false,
+            },
+            IdempotencyCheck::Always,
+        );
+        Plan::new("managed-demo", "Managed Demo", vec![install, fail])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compensation_removes_managed_container_by_bound_immutable_id() {
+        let dir = temp_marker("compensate-ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_compensation(
+            &dir,
+            "sha256:immutable-1|tuxup|demo",
+            "sha256:immutable-1|tuxup|demo",
+            &rm_log,
+        );
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+        let report = apply(
+            &managed_install_compensation_plan(),
+            &mut executor,
+            &supported_gate(),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert_eq!(report.rolled_back, vec!["install-demo"]);
+        assert!(report.rollback_errors.is_empty());
+        let recorded = std::fs::read_to_string(&rm_log).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["rm", "-f", "sha256:immutable-1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compensation_refuses_removal_when_container_id_drifts() {
+        let dir = temp_marker("compensate-id-drift");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_compensation(
+            &dir,
+            "sha256:immutable-1|tuxup|demo",
+            "sha256:replacement-2|tuxup|demo",
+            &rm_log,
+        );
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+        let report = apply(
+            &managed_install_compensation_plan(),
+            &mut executor,
+            &supported_gate(),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert!(
+            report.rollback_errors[0].message.contains("identity drift"),
+            "{:?}",
+            report.rollback_errors
+        );
+        assert!(
+            !rm_log.exists(),
+            "drifted container must never be removed by compensation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compensation_refuses_removal_when_ownership_labels_drift() {
+        let dir = temp_marker("compensate-owner-drift");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rm_log = dir.join("rm.log");
+        let docker = fake_docker_compensation(
+            &dir,
+            "sha256:immutable-1|tuxup|demo",
+            "sha256:immutable-1|tuxup|other",
+            &rm_log,
+        );
+        let mut executor = LocalExecutor::with_docker_program(false, docker);
+        let report = apply(
+            &managed_install_compensation_plan(),
+            &mut executor,
+            &supported_gate(),
+        )
+        .unwrap();
+
+        assert_eq!(report.status, ApplyStatus::RollbackFailed);
+        assert!(report.rolled_back.is_empty());
+        assert_eq!(report.rollback_errors.len(), 1);
+        assert!(
+            report.rollback_errors[0]
+                .message
+                .contains("not managed by tuxup"),
+            "{:?}",
+            report.rollback_errors
+        );
+        assert!(
+            !rm_log.exists(),
+            "ownership-drifted container must never be removed by compensation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
