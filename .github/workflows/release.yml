@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -29,6 +29,8 @@ jobs:
           cross build --release --target '${{ matrix.target }}' -p tuxup-cli
           mkdir -p dist
           tar -czf 'dist/tuxup-${{ matrix.name }}-unknown-linux-musl.tar.gz' -C 'target/${{ matrix.target }}/release' tuxup
+          file 'target/${{ matrix.target }}/release/tuxup'
+          if ldd 'target/${{ matrix.target }}/release/tuxup' 2>&1 | grep -q 'not a dynamic executable'; then :; else exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: tuxup-${{ matrix.name }}
@@ -37,6 +39,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

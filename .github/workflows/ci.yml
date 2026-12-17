@@ -34,6 +34,9 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Installer shell checks
+        run: sh -n scripts/install.sh && sh scripts/test-install.sh
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 

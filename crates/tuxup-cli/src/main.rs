@@ -3,7 +3,7 @@
 mod tui;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -14,9 +14,9 @@ use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_docker_uninstall_plan,
     build_harden_plan, build_proxy_engine_plan_with_installed, build_proxy_engine_remove_plan,
     build_proxy_site_plan, build_restore_plan, detect_current, preview, ApplyReport, ApplyStatus,
-    BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor, Plan,
-    ProxyEngine, ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile, StateLock,
-    StepReversibility, SupportedOs,
+    BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor,
+    MockExecutor, Plan, ProxyEngine, ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile,
+    StateLock, StepReversibility, SupportedOs,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -193,6 +193,16 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    let mut executor = LocalExecutor::new(false);
+    run_with_executor(cli, &mut executor, &StateFile::default_path(), None)
+}
+
+fn run_with_executor(
+    cli: Cli,
+    executor: &mut dyn tuxup_core::SystemExecutor,
+    state_path: &Path,
+    os_override: Option<SupportedOs>,
+) -> Result<(), String> {
     let command = cli.command.clone().unwrap_or(Commands::Tui);
     match command {
         Commands::List => cmd_list(&cli),
@@ -205,22 +215,32 @@ fn run(cli: Cli) -> Result<(), String> {
             app,
             deployment_option,
             dry_run,
-        } => cmd_apply(&cli, &app, deployment_option.as_deref(), dry_run),
-        Commands::Status => cmd_status(&cli),
-        Commands::Rollback { app, dry_run } => cmd_rollback(&cli, &app, dry_run),
+        } => cmd_apply(
+            &cli,
+            &app,
+            deployment_option.as_deref(),
+            dry_run,
+            executor,
+            state_path,
+            os_override,
+        ),
+        Commands::Status => cmd_status(&cli, state_path),
+        Commands::Rollback { app, dry_run } => {
+            cmd_rollback(&cli, &app, dry_run, executor, state_path, os_override)
+        }
         Commands::Harden {
             ssh_port,
             authorized_keys,
             dry_run,
         } => {
-            let os = if dry_run {
+            let os = os_override.unwrap_or(if dry_run {
                 detect_current().unwrap_or(SupportedOs::DebianBookworm)
             } else {
                 detect_current().map_err(|e| e.to_string())?
-            };
+            });
             let cfg = HardenConfig::new(ssh_port, authorized_keys);
             let plan = build_harden_plan(&cfg, os).map_err(|e| e.to_string())?;
-            execute_plan(&cli, &plan, dry_run)
+            execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
         }
         Commands::Docker { action } => match action {
             DockerAction::Install { dry_run } => {
@@ -231,14 +251,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let plan = build_docker_install_plan(&DockerConfig::default(), os)
                     .map_err(|e| e.to_string())?;
-                execute_plan(&cli, &plan, dry_run)
+                execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
             }
             DockerAction::Uninstall {
                 purge_data,
                 dry_run,
             } => {
                 let plan = build_docker_uninstall_plan(purge_data);
-                execute_plan(&cli, &plan, dry_run)
+                execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
             }
         },
         Commands::Proxy { action } => match action {
@@ -268,7 +288,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if ssl_mode == SslMode::Acme && email.is_empty() {
                     return Err("--email is required for ACME SSL".into());
                 }
-                let installed_engine = StateFile::load(&StateFile::default_path())
+                let installed_engine = StateFile::load(state_path)
                     .map_err(|e| e.to_string())?
                     .proxy_engine;
                 let mut engine_plan = build_proxy_engine_plan_with_installed(
@@ -295,7 +315,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     let site_plan = build_proxy_site_plan(&site).map_err(|e| e.to_string())?;
                     engine_plan.steps.extend(site_plan.steps);
                 }
-                execute_plan(&cli, &engine_plan, dry_run)
+                execute_plan(
+                    &cli,
+                    &engine_plan,
+                    dry_run,
+                    executor,
+                    state_path,
+                    os_override,
+                )
             }
             ProxyAction::Remove {
                 domain,
@@ -306,14 +333,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     Some("nginx") => ProxyEngine::Nginx,
                     Some("ols") => ProxyEngine::Ols,
                     Some("caddy") => ProxyEngine::Caddy,
-                    _ => StateFile::load(&StateFile::default_path())
+                    _ => StateFile::load(state_path)
                         .map_err(|e| e.to_string())?
                         .proxy_engine
                         .unwrap_or(ProxyEngine::Caddy),
                 };
                 let plan =
                     build_proxy_engine_remove_plan(engine, &domain).map_err(|e| e.to_string())?;
-                execute_plan(&cli, &plan, dry_run)
+                execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
             }
         },
         Commands::Backup { output, dry_run } => {
@@ -324,7 +351,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 output_archive: output,
             };
             let plan = build_backup_plan(&cfg).map_err(|e| e.to_string())?;
-            execute_plan(&cli, &plan, dry_run)
+            execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
         }
         Commands::Restore {
             archive,
@@ -333,18 +360,29 @@ fn run(cli: Cli) -> Result<(), String> {
             dry_run,
         } => {
             let plan = build_restore_plan(&archive, &sha256, &target).map_err(|e| e.to_string())?;
-            execute_plan(&cli, &plan, dry_run)
+            execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
         }
         Commands::Mcp => cmd_mcp(&cli),
         Commands::Tui => cmd_tui(&cli),
     }
 }
 
-fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
+fn execute_plan(
+    cli: &Cli,
+    plan: &Plan,
+    dry_run: bool,
+    executor: &mut dyn tuxup_core::SystemExecutor,
+    state_path: &Path,
+    os_override: Option<SupportedOs>,
+) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
-    let mut executor = LocalExecutor::new(dry_run);
-    let preview_report = preview(plan, &mut executor).map_err(|err| err.to_string())?;
+    let preview_report = if dry_run {
+        preview(plan, &mut MockExecutor::dry_run())
+    } else {
+        preview(plan, executor)
+    }
+    .map_err(|err| err.to_string())?;
     if dry_run {
         if cli.json {
             print_json(&preview_report)?;
@@ -357,14 +395,18 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
         return Err("confirmation required: pass --yes or --dry-run".to_string());
     }
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
-    let gate = ExecutionGate::detect(&supported).map_err(|err| err.to_string())?;
-    let report = apply(plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+    let gate = if let Some(os) = os_override {
+        ExecutionGate::allow(os)
+    } else {
+        ExecutionGate::detect(&supported).map_err(|err| err.to_string())?
+    };
+    let report = apply(plan, executor, &gate).map_err(|err| err.to_string())?;
     if report.status == ApplyStatus::Applied && plan.app_id.starts_with("proxy-engine-") {
-        let path = StateFile::default_path();
-        let _lock = StateLock::acquire(&path).map_err(|e| e.to_string())?;
-        let mut state = StateFile::load(&path).map_err(|e| e.to_string())?;
+        let path = state_path;
+        let _lock = StateLock::acquire(path).map_err(|e| e.to_string())?;
+        let mut state = StateFile::load(path).map_err(|e| e.to_string())?;
         state.proxy_engine = proxy_engine_from_plan_app_id(&plan.app_id);
-        state.save(&path).map_err(|e| e.to_string())?;
+        state.save(path).map_err(|e| e.to_string())?;
     }
     if cli.json {
         print_json(&report)?;
@@ -524,6 +566,9 @@ fn cmd_apply(
     app_id: &str,
     deployment_option: Option<&str>,
     dry_run: bool,
+    executor: &mut dyn tuxup_core::SystemExecutor,
+    state_path: &Path,
+    os_override: Option<SupportedOs>,
 ) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
@@ -531,10 +576,10 @@ fn cmd_apply(
     let app = catalog
         .app(app_id)
         .ok_or_else(|| format!("unknown app `{app_id}`"))?;
-    let gate = gate_for(&catalog, app_id)?;
+    let gate = gate_for(&catalog, app_id, dry_run, os_override)?;
     gate.check().map_err(|err| err.to_string())?;
 
-    let state_path = StateFile::default_path();
+    let state_path = state_path.to_path_buf();
     let _state_lock = if dry_run {
         None
     } else {
@@ -564,10 +609,8 @@ fn cmd_apply(
     )
     .map_err(|err| err.to_string())?;
 
-    let mut executor = LocalExecutor::new(dry_run);
-
     if !dry_run {
-        let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+        let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
         if cli.json {
             print_json(&change_preview)?;
         } else {
@@ -579,7 +622,12 @@ fn cmd_apply(
         }
     }
 
-    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+    let report = if dry_run {
+        apply(&plan, &mut MockExecutor::dry_run(), &gate)
+    } else {
+        apply(&plan, executor, &gate)
+    }
+    .map_err(|err| err.to_string())?;
 
     if !dry_run && report.status == ApplyStatus::Applied {
         if let Some(state) = state.as_mut() {
@@ -614,11 +662,10 @@ fn cmd_apply(
     Ok(())
 }
 
-fn cmd_status(cli: &Cli) -> Result<(), String> {
+fn cmd_status(cli: &Cli, state_path: &Path) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
-    let state_path = StateFile::default_path();
-    let state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
+    let state = StateFile::load(state_path).map_err(|err| err.to_string())?;
     let detected = detect_current();
 
     if cli.json {
@@ -668,7 +715,14 @@ fn cmd_status(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
+fn cmd_rollback(
+    cli: &Cli,
+    app_id: &str,
+    dry_run: bool,
+    executor: &mut dyn tuxup_core::SystemExecutor,
+    state_path: &Path,
+    os_override: Option<SupportedOs>,
+) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
@@ -677,7 +731,7 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
         .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
     let plan = uninstall_plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
 
-    let state_path = StateFile::default_path();
+    let state_path = state_path.to_path_buf();
     let _state_lock = if dry_run {
         None
     } else {
@@ -686,13 +740,11 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     let mut state = StateFile::load(&state_path).map_err(|err| err.to_string())?;
     ensure_managed(&state, app_id)?;
 
-    let gate = gate_for(&catalog, app_id)?;
+    let gate = gate_for(&catalog, app_id, dry_run, os_override)?;
     gate.check().map_err(|err| err.to_string())?;
 
-    let mut executor = LocalExecutor::new(dry_run);
-
     if !dry_run {
-        let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
+        let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
         print_rollback_preview(&change_preview, app, &i18n, cli.json)?;
         if !cli.yes && !confirm(&i18n)? {
             println!("{}", i18n.t("cli.cancelled"));
@@ -700,7 +752,12 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
         }
     }
 
-    let report = apply(&plan, &mut executor, &gate).map_err(|err| err.to_string())?;
+    let report = if dry_run {
+        apply(&plan, &mut MockExecutor::dry_run(), &gate)
+    } else {
+        apply(&plan, executor, &gate)
+    }
+    .map_err(|err| err.to_string())?;
 
     if !dry_run && report.status == ApplyStatus::Applied {
         state.remove_app(app_id);
@@ -725,11 +782,25 @@ fn cmd_rollback(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn gate_for(catalog: &Catalog, app_id: &str) -> Result<ExecutionGate, String> {
+fn gate_for(
+    catalog: &Catalog,
+    app_id: &str,
+    dry_run: bool,
+    os_override: Option<SupportedOs>,
+) -> Result<ExecutionGate, String> {
     let app = catalog
         .app(app_id)
         .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
-    ExecutionGate::detect(&app.supported_os).map_err(|err| err.to_string())
+    if dry_run || os_override.is_some() {
+        let os =
+            os_override.unwrap_or_else(|| detect_current().unwrap_or(SupportedOs::DebianBookworm));
+        Ok(ExecutionGate::new(
+            ExecutionGate::allow(os).os_info,
+            app.supported_os.clone(),
+        ))
+    } else {
+        ExecutionGate::detect(&app.supported_os).map_err(|err| err.to_string())
+    }
 }
 
 fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
@@ -1048,6 +1119,145 @@ mod tests {
     }
 
     #[test]
+    fn noninteractive_cli_runs_subcommands_with_mock_executor_and_isolated_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let catalog_path = root.join("../tuxup-catalog/catalog/builtin.toml");
+        let temp = std::env::temp_dir().join(format!("tuxup-cli-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let state_path = temp.join("state.json");
+        let mut state = StateFile::new();
+        state
+            .record_app(
+                "navidrome",
+                "plan-navidrome",
+                vec!["install-navidrome".into()],
+            )
+            .unwrap();
+        state.save(&state_path).unwrap();
+        let cert = temp.join("origin.crt");
+        let key = temp.join("origin.key");
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let common = [
+            "--json".to_string(),
+            "--lang".to_string(),
+            "zh".to_string(),
+            "--catalog".to_string(),
+            catalog_path.to_string_lossy().into_owned(),
+        ];
+        let commands: Vec<Vec<String>> = vec![
+            vec!["list".into()],
+            vec!["info".into(), "wordpress".into()],
+            vec![
+                "plan".into(),
+                "wordpress".into(),
+                "--deployment-option".into(),
+                "openlitespeed-lscache".into(),
+            ],
+            vec![
+                "apply".into(),
+                "navidrome".into(),
+                "--yes".into(),
+                "--dry-run".into(),
+            ],
+            vec!["status".into()],
+            vec!["rollback".into(), "navidrome".into(), "--dry-run".into()],
+            vec!["harden".into(), "--dry-run".into()],
+            vec!["docker".into(), "install".into(), "--dry-run".into()],
+            vec![
+                "proxy".into(),
+                "add".into(),
+                "--domain".into(),
+                "svc.example.invalid".into(),
+                "--email".into(),
+                "unit-test@invalid.example".into(),
+                "--upstream".into(),
+                "localhost:8080".into(),
+                "--proxy".into(),
+                "nginx".into(),
+                "--ssl".into(),
+                "acme".into(),
+                "--dry-run".into(),
+            ],
+            vec![
+                "proxy".into(),
+                "add".into(),
+                "--domain".into(),
+                "svc.example.invalid".into(),
+                "--upstream".into(),
+                "localhost:8080".into(),
+                "--ssl".into(),
+                "cloudflare-origin".into(),
+                "--cert-path".into(),
+                cert.to_string_lossy().into_owned(),
+                "--key-path".into(),
+                key.to_string_lossy().into_owned(),
+                "--dry-run".into(),
+            ],
+            vec!["backup".into(), "--dry-run".into()],
+            vec![
+                "restore".into(),
+                "--archive".into(),
+                "snapshot.tar.gz".into(),
+                "--sha256".into(),
+                "a".repeat(64),
+                "--dry-run".into(),
+            ],
+        ];
+        for command in commands {
+            let args: Vec<String> = common.iter().cloned().chain(command).collect();
+            let cli =
+                Cli::try_parse_from(std::iter::once("tuxup".to_string()).chain(args)).unwrap();
+            let mut executor = MockExecutor::new();
+            run_with_executor(
+                cli,
+                &mut executor,
+                &state_path,
+                Some(SupportedOs::DebianBookworm),
+            )
+            .unwrap();
+        }
+        let app_catalog = load_catalog(&parse(&["list"])).unwrap();
+        let app_plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+            app_catalog.app("navidrome").unwrap(),
+            &[],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let verify_checks = app_plan
+            .steps
+            .iter()
+            .filter(|step| step.read_only && step.retry.is_some())
+            .map(|step| step.id.clone());
+        let mut executor = MockExecutor::with_satisfied(verify_checks);
+        let cli = Cli::try_parse_from(["tuxup", "--yes", "--json", "apply", "navidrome"]).unwrap();
+        run_with_executor(
+            cli,
+            &mut executor,
+            &state_path,
+            Some(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn noninteractive_command_surface_accepts_all_expected_subcommands_and_flags() {
         let cases: &[&[&str]] = &[
             &["--json", "--lang", "zh", "list"],
@@ -1073,7 +1283,7 @@ mod tests {
                 "--proxy",
                 "nginx",
                 "--ssl",
-                "acme",
+                "cloudflare-origin",
                 "--dry-run",
             ],
             &["backup", "--dry-run"],
@@ -1182,7 +1392,7 @@ mod tests {
     #[test]
     fn gate_for_unknown_app_fails() {
         let catalog = tuxup_catalog::builtin();
-        assert!(gate_for(&catalog, "does-not-exist").is_err());
+        assert!(gate_for(&catalog, "does-not-exist", false, None).is_err());
     }
 
     #[test]

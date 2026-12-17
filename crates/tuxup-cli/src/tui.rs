@@ -12,9 +12,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use tuxup_catalog::{build_plan, App, Catalog};
+use tuxup_catalog::{build_compose_plan_with_deployment_option, uninstall_plan_for, App, Catalog};
 use tuxup_core::{
-    apply, preview, rollback, ExecutionGate, LocalExecutor, MockExecutor, SystemExecutor,
+    apply, build_backup_plan, build_docker_install_plan, build_harden_plan,
+    build_proxy_engine_plan_with_installed, build_restore_plan, preview, rollback, BackupConfig,
+    ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor, MockExecutor,
+    ProxyEngine, ProxyEngineConfig, SslMode, SystemExecutor,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 
@@ -42,6 +45,10 @@ struct TuiApp<'a> {
     app_index: usize,
     workflow: Workflow,
     result: Option<String>,
+    cached_preview: Option<ChangePreview>,
+    deployment_option: Option<String>,
+    uninstall_selected: bool,
+    os_override: Option<tuxup_core::SupportedOs>,
     executor: Box<dyn SystemExecutor>,
 }
 
@@ -61,8 +68,19 @@ impl<'a> TuiApp<'a> {
             app_index: 0,
             workflow: Workflow::Browse,
             result: None,
+            cached_preview: None,
+            deployment_option: None,
+            uninstall_selected: false,
+            os_override: None,
             executor: Box::new(LocalExecutor::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_executor(mut self, executor: impl SystemExecutor + 'static) -> Self {
+        self.executor = Box::new(executor);
+        self.os_override = Some(tuxup_core::SupportedOs::DebianBookworm);
+        self
     }
 
     fn current_category(&self) -> Option<&'a tuxup_catalog::Category> {
@@ -90,17 +108,42 @@ impl<'a> TuiApp<'a> {
             KeyCode::Char('l') => {
                 self.i18n.toggle();
             }
-            KeyCode::Enter => {
-                self.workflow = if self.workflow == Workflow::Browse {
-                    Workflow::Confirm
-                } else {
-                    Workflow::Browse
-                };
+            KeyCode::Enter if self.workflow == Workflow::Browse => {
                 self.result = None;
+                self.cached_preview = None;
+                match self.selected_plan().and_then(|plan| {
+                    let mut executor = MockExecutor::dry_run();
+                    preview(&plan, &mut executor).map_err(|error| error.to_string())
+                }) {
+                    Ok(change_preview) => {
+                        self.cached_preview = Some(change_preview);
+                        self.workflow = Workflow::Confirm;
+                    }
+                    Err(error) => self.result = Some(format!("Preview failed: {error}")),
+                }
+            }
+            KeyCode::Enter => {
+                self.workflow = Workflow::Browse;
+                self.cached_preview = None;
+            }
+            KeyCode::Char('o') if self.current_app().is_some() => {
+                self.deployment_option = Some(
+                    if self.deployment_option.as_deref() == Some("openlitespeed-lscache") {
+                        "lightweight-caddy-nginx"
+                    } else {
+                        "openlitespeed-lscache"
+                    }
+                    .to_string(),
+                );
+                self.cached_preview = None;
+            }
+            KeyCode::Char('u') if self.current_app().is_some() => {
+                self.uninstall_selected = !self.uninstall_selected;
+                self.cached_preview = None;
             }
             KeyCode::Char('n') | KeyCode::Esc if self.workflow == Workflow::Confirm => {
                 self.workflow = Workflow::Result;
-                self.result = Some("Cancelled; no changes made.".to_string());
+                self.result = Some(self.i18n.t("tui.cancelled").to_string());
             }
             KeyCode::Char('y') if self.workflow == Workflow::Confirm => self.execute(false, false),
             KeyCode::Char('d') if self.workflow == Workflow::Confirm => self.execute(true, false),
@@ -110,6 +153,7 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.category_index = (self.category_index + len - 1) % len;
                     self.app_index = 0;
+                    self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
             }
@@ -118,20 +162,39 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.category_index = (self.category_index + 1) % len;
                     self.app_index = 0;
+                    self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 let len = self.current_apps().len();
+                if len == 0 && self.category_index >= self.catalog.categories.len() {
+                    let options = match self.category_index - self.catalog.categories.len() {
+                        2 => 3,
+                        3 | 4 => 2,
+                        _ => 1,
+                    };
+                    self.app_index = (self.app_index + 1) % options;
+                }
                 if len > 0 {
                     self.app_index = (self.app_index + 1) % len;
+                    self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let len = self.current_apps().len();
+                if len == 0 && self.category_index >= self.catalog.categories.len() {
+                    let options = match self.category_index - self.catalog.categories.len() {
+                        2 => 3,
+                        3 | 4 => 2,
+                        _ => 1,
+                    };
+                    self.app_index = (self.app_index + options - 1) % options;
+                }
                 if len > 0 {
                     self.app_index = (self.app_index + len - 1) % len;
+                    self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
             }
@@ -140,22 +203,118 @@ impl<'a> TuiApp<'a> {
         false
     }
 
-    fn execute(&mut self, dry_run: bool, do_rollback: bool) {
-        let Some(app) = self.current_app() else {
-            self.result = Some("No application is selected for this action.".to_string());
-            self.workflow = Workflow::Result;
-            return;
-        };
-        let plan = build_plan(app);
-        let os = match tuxup_core::detect_current().or_else(|_| {
-            if dry_run {
-                Ok(tuxup_core::SupportedOs::DebianBookworm)
-            } else {
-                Err(tuxup_core::CoreError::UnsupportedOs(
-                    "unable to detect host OS".to_string(),
-                ))
+    fn selected_plan(&self) -> Result<tuxup_core::Plan, String> {
+        if let Some(app) = self.current_app() {
+            if self.uninstall_selected {
+                return uninstall_plan_for(self.catalog, &app.id)
+                    .map_err(|error| error.to_string());
             }
-        }) {
+            return build_compose_plan_with_deployment_option(
+                app,
+                &[],
+                &[],
+                None,
+                self.deployment_option.as_deref(),
+            )
+            .map_err(|error| error.to_string());
+        }
+        let view = self
+            .category_index
+            .saturating_sub(self.catalog.categories.len());
+        let os = tuxup_core::SupportedOs::DebianBookworm;
+        match view {
+            0 => build_harden_plan(&HardenConfig::new(22, "/root/.ssh/authorized_keys"), os)
+                .map_err(|error| error.to_string()),
+            1 => build_docker_install_plan(&DockerConfig::default(), os)
+                .map_err(|error| error.to_string()),
+            2 => {
+                let engine =
+                    [ProxyEngine::Caddy, ProxyEngine::Nginx, ProxyEngine::Ols][self.app_index % 3];
+                let ssl = SslMode::Acme;
+                build_proxy_engine_plan_with_installed(
+                    &ProxyEngineConfig {
+                        engine,
+                        ssl,
+                        domain: Some("site.example.invalid".to_string()),
+                        email: Some("operator@example.invalid".to_string()),
+                        upstream: Some("localhost:8080".to_string()),
+                        ..ProxyEngineConfig::default()
+                    },
+                    None,
+                )
+                .map_err(|error| error.to_string())
+            }
+            3 => {
+                let ssl = if self.app_index % 2 == 0 {
+                    SslMode::Acme
+                } else {
+                    SslMode::CloudflareOrigin
+                };
+                build_proxy_engine_plan_with_installed(
+                    &ProxyEngineConfig {
+                        engine: ProxyEngine::Caddy,
+                        ssl,
+                        certificate_path: (ssl == SslMode::CloudflareOrigin)
+                            .then(|| "/etc/tuxup/origin.crt".into()),
+                        private_key_path: (ssl == SslMode::CloudflareOrigin)
+                            .then(|| "/etc/tuxup/origin.key".into()),
+                        domain: Some("site.example.invalid".to_string()),
+                        email: Some("operator@example.invalid".to_string()),
+                        upstream: Some("localhost:8080".to_string()),
+                        ..ProxyEngineConfig::default()
+                    },
+                    None,
+                )
+                .map_err(|error| error.to_string())
+            }
+            4 => {
+                if self.app_index % 2 == 0 {
+                    build_backup_plan(&BackupConfig {
+                        state_dir: "/var/lib/tuxup".into(),
+                        proxy_dir: "/etc/caddy".into(),
+                        apps_dir: "/opt/tuxup".into(),
+                        output_archive: "/var/backups/tuxup-snapshot.tar.gz".into(),
+                    })
+                    .map_err(|error| error.to_string())
+                } else {
+                    build_restore_plan(
+                        "/var/backups/tuxup-snapshot.tar.gz".as_ref(),
+                        &"0".repeat(64),
+                        "/".as_ref(),
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            }
+            _ => Err("unknown infrastructure view".to_string()),
+        }
+    }
+
+    fn execute(&mut self, dry_run: bool, do_rollback: bool) {
+        let plan = match self.selected_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.result = Some(format!("Plan failed: {error}"));
+                self.workflow = Workflow::Result;
+                return;
+            }
+        };
+        let supported_os = self
+            .current_app()
+            .map(|app| app.supported_os.clone())
+            .unwrap_or_else(|| vec!["debian-12".to_string(), "ubuntu-24.04".to_string()]);
+        let os = match self
+            .os_override
+            .map(Ok)
+            .unwrap_or_else(tuxup_core::detect_current)
+            .or_else(|_| {
+                if dry_run {
+                    Ok(tuxup_core::SupportedOs::DebianBookworm)
+                } else {
+                    Err(tuxup_core::CoreError::UnsupportedOs(
+                        "unable to detect host OS".to_string(),
+                    ))
+                }
+            }) {
             Ok(os) => os,
             Err(error) => {
                 self.result = Some(format!("Execution failed: {error}"));
@@ -163,21 +322,38 @@ impl<'a> TuiApp<'a> {
                 return;
             }
         };
-        let gate = ExecutionGate::allow(os);
-        let gate = ExecutionGate::new(gate.os_info, app.supported_os.clone());
+        let gate = ExecutionGate::new(ExecutionGate::allow(os).os_info, supported_os);
         let report = if dry_run {
             let mut executor = MockExecutor::dry_run();
             if do_rollback {
-                rollback(&plan, &mut executor, &gate)
-                    .map(|value| format!("Dry-run rollback: {value:?}"))
+                rollback(&plan, &mut executor, &gate).map(|value| {
+                    format!(
+                        "Dry-run rollback: {}",
+                        serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                    )
+                })
             } else {
-                apply(&plan, &mut executor, &gate).map(|value| format!("Dry-run apply: {value:?}"))
+                apply(&plan, &mut executor, &gate).map(|value| {
+                    format!(
+                        "Dry-run apply: {}",
+                        serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                    )
+                })
             }
         } else if do_rollback {
-            rollback(&plan, self.executor.as_mut(), &gate)
-                .map(|value| format!("Rollback: {value:?}"))
+            rollback(&plan, self.executor.as_mut(), &gate).map(|value| {
+                format!(
+                    "Rollback: {}",
+                    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                )
+            })
         } else {
-            apply(&plan, self.executor.as_mut(), &gate).map(|value| format!("Apply: {value:?}"))
+            apply(&plan, self.executor.as_mut(), &gate).map(|value| {
+                format!(
+                    "Apply: {}",
+                    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                )
+            })
         };
         self.result = Some(report.unwrap_or_else(|error| format!("Execution failed: {error}")));
         self.workflow = Workflow::Result;
@@ -231,7 +407,16 @@ impl<'a> TuiApp<'a> {
         let items: Vec<ListItem> = (0..self.catalog.categories.len() + CORE_VIEWS.len())
             .map(|index| {
                 let label = self.catalog.categories.get(index).map_or_else(
-                    || CORE_VIEWS[index - self.catalog.categories.len()],
+                    || {
+                        let view = index - self.catalog.categories.len();
+                        self.i18n.t(match view {
+                            0 => "tui.core.hardening",
+                            1 => "tui.core.docker",
+                            2 => "tui.core.proxy",
+                            3 => "tui.core.ssl",
+                            _ => "tui.core.backup",
+                        })
+                    },
                     |category| self.i18n.category_name(&category.id),
                 );
                 let style = if index == self.category_index {
@@ -297,17 +482,61 @@ impl<'a> TuiApp<'a> {
             let view = self
                 .category_index
                 .saturating_sub(self.catalog.categories.len());
-            let content = match CORE_VIEWS.get(view).copied() {
-                Some("Hardening") => "Hardening · SSH · firewall · fail2ban · unattended upgrades",
-                Some("Docker") => "Docker Engine · Compose plugin · shared proxy network",
-                Some("Web / Proxy") => "Web / Proxy · Caddy · Nginx · OpenLiteSpeed",
-                Some("SSL") => "SSL · ACME · Cloudflare 15-Year Origin SSL",
-                Some("Backup / Restore") => "Backup / Restore · verified snapshots",
+            let content = match view {
+                0 => self.i18n.t("tui.core.hardening.detail"),
+                1 => self.i18n.t("tui.core.docker.detail"),
+                2 => self.i18n.t("tui.core.proxy.detail"),
+                3 => self.i18n.t("tui.core.ssl.detail"),
+                4 => self.i18n.t("tui.core.backup.detail"),
                 _ => self.i18n.t("tui.preview_placeholder"),
             };
-            let paragraph = Paragraph::new(content)
-                .block(block)
-                .wrap(Wrap { trim: true });
+            let mut lines = vec![Line::from(content)];
+            if view == 2 {
+                let engine = ["proxy.caddy", "proxy.nginx", "proxy.ols"][self.app_index % 3];
+                lines.push(Line::from(format!(
+                    "{}: {}",
+                    self.i18n.t("tui.core.selection"),
+                    self.i18n.t(engine)
+                )));
+            } else if view == 3 {
+                let ssl = if self.app_index % 2 == 0 {
+                    "ssl.acme"
+                } else {
+                    "ssl.cloudflare-origin"
+                };
+                lines.push(Line::from(format!(
+                    "{}: {}",
+                    self.i18n.t("tui.core.selection"),
+                    self.i18n.t(ssl)
+                )));
+            } else if view == 4 {
+                let action = if self.app_index % 2 == 0 {
+                    "tui.core.backup.action"
+                } else {
+                    "tui.core.restore.action"
+                };
+                lines.push(Line::from(format!(
+                    "{}: {}",
+                    self.i18n.t("tui.core.selection"),
+                    self.i18n.t(action)
+                )));
+            }
+            if let Some(preview) = &self.cached_preview {
+                lines.push(Line::from(format!(
+                    "Plan: {} · sudo: {}",
+                    preview.plan_id, preview.requires_sudo
+                )));
+                for step in &preview.steps {
+                    lines.push(Line::from(format!("• {} — {}", step.id, step.action)));
+                }
+            }
+            if self.workflow == Workflow::Confirm {
+                lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
+            }
+            if let Some(result) = &self.result {
+                lines.push(Line::from(result.clone()));
+            }
+            let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
             frame.render_widget(paragraph, area);
             return;
         };
@@ -345,32 +574,20 @@ impl<'a> TuiApp<'a> {
         }
 
         if self.workflow != Workflow::Browse {
-            let plan = build_plan(app);
-            let mut executor = MockExecutor::dry_run();
-            match preview(&plan, &mut executor) {
-                Ok(preview) => {
-                    lines.push(Line::from(""));
-                    for step in preview.steps {
-                        let badge = if step.satisfied {
-                            self.i18n.t("cli.satisfied")
-                        } else {
-                            self.i18n.t("cli.pending")
-                        };
-                        let sudo = if step.sudo {
-                            format!("[{}] ", self.i18n.t("cli.sudo"))
-                        } else {
-                            String::new()
-                        };
-                        lines.push(Line::from(format!(
-                            "• {} — {badge} {sudo}{}",
-                            step.id, step.action
-                        )));
-                    }
-                }
-                Err(err) => {
-                    lines.push(Line::from(Span::styled(
-                        err.to_string(),
-                        Style::default().fg(Color::Red),
+            if let Some(preview) = &self.cached_preview {
+                lines.push(Line::from(format!(
+                    "Plan: {} · sudo: {}",
+                    preview.plan_id, preview.requires_sudo
+                )));
+                for step in &preview.steps {
+                    let badge = if step.satisfied {
+                        self.i18n.t("cli.satisfied")
+                    } else {
+                        self.i18n.t("cli.pending")
+                    };
+                    lines.push(Line::from(format!(
+                        "• {} — {badge} {}",
+                        step.id, step.action
                     )));
                 }
             }
@@ -384,9 +601,7 @@ impl<'a> TuiApp<'a> {
 
         if self.workflow == Workflow::Confirm {
             lines.push(Line::from(""));
-            lines.push(Line::from(
-                "Confirm action: y=Apply, d=Dry-Run, r=Rollback, n=Cancel",
-            ));
+            lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
         }
         if let Some(result) = &self.result {
             lines.push(Line::from(""));
@@ -460,15 +675,26 @@ mod tests {
             .join("")
     }
 
+    fn compact(text: &str) -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    }
+
     #[test]
     fn language_switch_keeps_all_catalog_apps_visible() {
         let catalog = tuxup_catalog::builtin();
         let mut app = TuiApp::new(&catalog, Lang::En);
         let count = visible_apps(&catalog, Lang::En).len();
+        app.category_index = catalog.categories.len();
         app.handle_key(KeyCode::Char('l'));
         assert_eq!(app.i18n.lang(), Lang::Zh);
         assert_eq!(visible_apps(&catalog, Lang::Zh).len(), count);
         assert!(render(&app).contains("zh"));
+        assert!(compact(&render(&app)).contains("系统加固"));
+        app.handle_key(KeyCode::Char('l'));
+        assert_eq!(app.i18n.lang(), Lang::En);
+        assert_eq!(visible_apps(&catalog, Lang::En).len(), count);
     }
 
     #[test]
@@ -502,7 +728,7 @@ mod tests {
         let mut app = TuiApp::new(&catalog, Lang::En);
         app.handle_key(KeyCode::Enter);
         assert_eq!(app.workflow, Workflow::Confirm);
-        assert!(render(&app).contains("Confirm action"));
+        assert!(render(&app).contains("Confirm:"));
         app.handle_key(KeyCode::Char('n'));
         assert_eq!(app.workflow, Workflow::Result);
         assert!(app.result.as_deref().unwrap().contains("Cancelled"));
@@ -514,35 +740,81 @@ mod tests {
     }
 
     #[test]
-    fn detail_renders_ram_deployment_and_optional_guide() {
+    fn infrastructure_preview_confirm_dry_run_apply_and_rollback() {
         let catalog = tuxup_catalog::builtin();
-        let mut app = TuiApp::new(&catalog, Lang::En);
-        let index = catalog
-            .apps
-            .iter()
-            .position(|item| item.guide_url.is_some())
-            .unwrap();
-        let selected = &catalog.apps[index];
-        app.category_index = catalog
+        for view in 0..CORE_VIEWS.len() {
+            let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+            app.category_index = catalog.categories.len() + view;
+            if view == 4 {
+                app.app_index = 0;
+            }
+            app.handle_key(KeyCode::Enter);
+            assert_eq!(
+                app.workflow,
+                Workflow::Confirm,
+                "view {view}: {:?}",
+                app.result
+            );
+            assert!(app.cached_preview.is_some(), "view {view}");
+            app.handle_key(KeyCode::Char('d'));
+            assert!(
+                app.result.as_deref().unwrap().contains("Dry-run apply"),
+                "view {view}: {:?}",
+                app.result
+            );
+        }
+        for key in [KeyCode::Char('y'), KeyCode::Char('r')] {
+            let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+            app.category_index = catalog.categories.len() + 1;
+            app.handle_key(KeyCode::Enter);
+            app.handle_key(key);
+            let result = app.result.as_deref().unwrap();
+            assert!(result.contains(if key == KeyCode::Char('y') {
+                "Apply:"
+            } else {
+                "Rollback:"
+            }));
+            assert!(result.contains("plan_id"));
+        }
+    }
+
+    fn select_app<'a>(app: &mut TuiApp<'a>, id: &str) -> &'a App {
+        let selected = app.catalog.app(id).unwrap();
+        app.category_index = app
+            .catalog
             .categories
             .iter()
             .position(|category| category.id == selected.category)
             .unwrap();
-        app.app_index = catalog
+        app.app_index = app
+            .catalog
             .apps
             .iter()
-            .filter(|item| item.category == selected.category)
-            .position(|item| item.id == selected.id)
+            .filter(|candidate| candidate.category == selected.category)
+            .position(|candidate| candidate.id == id)
             .unwrap();
-        let screen = render(&app);
-        assert!(screen.contains(&selected.name));
-        if let Some(note) = &selected.ram_note {
-            assert!(screen.contains(note));
-        }
-        let guide = selected.guide_url.as_deref().unwrap();
-        assert!(screen.contains(&guide[..guide.len().min(18)]));
-        if !selected.deployment_options.is_empty() {
-            assert!(screen.contains(&selected.deployment_options[0]));
-        }
+        selected
+    }
+
+    #[test]
+    fn detail_panel_renders_ram_note_deployment_guide_and_absence() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        let halo = select_app(&mut app, "halo");
+        let note = halo.ram_note.as_deref().expect("Halo RAM note");
+        assert!(compact(&render(&app))
+            .contains(&compact(&note[..note.find(';').unwrap_or(note.len())])));
+        let wordpress = select_app(&mut app, "wordpress");
+        assert!(render(&app).contains(&wordpress.deployment_options[0]));
+        let cloudflared = select_app(&mut app, "cloudflared");
+        let guide = cloudflared.guide_url.as_deref().expect("guide URL");
+        assert!(render(&app).contains(&guide[..guide.len().min(16)]));
+        let without_guide = catalog
+            .apps
+            .iter()
+            .find(|candidate| candidate.guide_url.is_none())
+            .unwrap();
+        select_app(&mut app, &without_guide.id);
+        assert!(!render(&app).contains("Guide:"));
     }
 }

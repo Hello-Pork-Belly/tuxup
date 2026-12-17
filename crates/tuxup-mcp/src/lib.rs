@@ -98,9 +98,16 @@ pub fn handle_line(line: &str, ctx: &ServerContext) -> Option<Value> {
 pub fn serve_stdio(ctx: &ServerContext) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut out = stdout.lock();
+    serve_stdio_io(ctx, stdin.lock(), stdout.lock())
+}
 
-    for line in stdin.lock().lines() {
+/// Serve line-delimited requests over any buffered input and output streams.
+pub fn serve_stdio_io<R: BufRead, W: Write>(
+    ctx: &ServerContext,
+    input: R,
+    mut out: W,
+) -> io::Result<()> {
+    for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -808,6 +815,78 @@ mod tests {
         }
         let serialized = serde_json::to_string(&responses).unwrap();
         assert!(!serialized.contains("PRIVATE_KEY_MATERIAL"));
+    }
+
+    #[test]
+    fn stdio_stream_framing_handles_blank_lines_notifications_and_calls() {
+        let context = ctx();
+        let dir = std::env::temp_dir().join(format!("mcp-stdio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("origin.crt");
+        let key = dir.join("origin.key");
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let calls = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tuxup_list_apps","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tuxup_plan","arguments":{"app":"navidrome"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tuxup_proxy_plan","arguments":{"domain":"svc.example.invalid","upstream":"localhost:8080","email":"operator@example.invalid","proxy":"nginx","ssl":"acme"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tuxup_proxy_plan","arguments":{"domain":"svc.example.invalid","upstream":"localhost:8080","proxy":"caddy","ssl":"cloudflare-origin","cert_path":cert,"key_path":key}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tuxup_proxy_plan","arguments":{"domain":"svc.example.invalid","upstream":"localhost:8080","proxy":"caddy","ssl":"cloudflare-origin","cert_path":dir.join("absent.crt"),"key_path":key}}}),
+        ];
+        let mut framed = String::from("\n  \n");
+        for request in &calls {
+            framed.push_str(&serde_json::to_string(request).unwrap());
+            framed.push('\n');
+        }
+        let mut output = Vec::new();
+        serve_stdio_io(
+            &context,
+            io::BufReader::new(io::Cursor::new(framed)),
+            &mut output,
+        )
+        .unwrap();
+        let output_text = String::from_utf8(output).unwrap();
+        let responses: Vec<Value> = output_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 7);
+        assert_eq!(responses[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 8);
+        let catalog: Value = serde_json::from_str(
+            responses[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(catalog["categories"].as_array().unwrap().len(), 5);
+        assert!(catalog["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|app| app["guide_url"].is_string()));
+        assert_eq!(responses[3]["result"]["isError"], false);
+        assert_eq!(responses[4]["result"]["isError"], false);
+        assert_eq!(responses[5]["result"]["isError"], false);
+        assert_eq!(responses[6]["result"]["isError"], true);
+        assert!(!output_text.contains("PRIVATE_KEY_MATERIAL"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
