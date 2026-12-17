@@ -52,6 +52,8 @@ struct TuiApp<'a> {
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
     state_path: PathBuf,
+    #[cfg(test)]
+    test_state_dir: Option<PathBuf>,
     executor: Box<dyn SystemExecutor>,
 }
 
@@ -76,12 +78,23 @@ impl<'a> TuiApp<'a> {
             uninstall_selected: false,
             os_override: None,
             state_path: StateFile::default_path(),
+            #[cfg(test)]
+            test_state_dir: None,
             executor: Box::new(LocalExecutor::new(false)),
         }
     }
 
     #[cfg(test)]
     fn with_test_executor(mut self, executor: impl SystemExecutor + 'static) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_TEST_STATE: AtomicUsize = AtomicUsize::new(0);
+        let test_dir = std::env::temp_dir().join(format!(
+            "tuxup-tui-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_STATE.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.state_path = test_dir.join("state.json");
+        self.test_state_dir = Some(test_dir);
         self.executor = Box::new(executor);
         self.os_override = Some(tuxup_core::SupportedOs::DebianBookworm);
         self
@@ -165,6 +178,7 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.category_index = (self.category_index + len - 1) % len;
                     self.app_index = 0;
+                    self.uninstall_selected = false;
                     self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
@@ -174,6 +188,7 @@ impl<'a> TuiApp<'a> {
                 if len > 0 {
                     self.category_index = (self.category_index + 1) % len;
                     self.app_index = 0;
+                    self.uninstall_selected = false;
                     self.cached_preview = None;
                     self.workflow = Workflow::Browse;
                 }
@@ -192,6 +207,7 @@ impl<'a> TuiApp<'a> {
                     self.app_index = (self.app_index + 1) % len;
                     self.cached_preview = None;
                 }
+                self.uninstall_selected = false;
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
@@ -209,6 +225,7 @@ impl<'a> TuiApp<'a> {
                     self.app_index = (self.app_index + len - 1) % len;
                     self.cached_preview = None;
                 }
+                self.uninstall_selected = false;
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
@@ -337,6 +354,7 @@ impl<'a> TuiApp<'a> {
             }
         };
         let gate = ExecutionGate::new(ExecutionGate::allow(os).os_info, supported_os);
+        let uninstall_selected = self.uninstall_selected && self.current_app().is_some();
         let live_lock = if dry_run {
             None
         } else {
@@ -361,7 +379,7 @@ impl<'a> TuiApp<'a> {
                 }
             }
         };
-        if self.uninstall_selected {
+        if uninstall_selected {
             if let Some(state) = state.as_ref() {
                 if let Err(error) = ensure_managed(state, &plan.app_id) {
                     self.result = Some(format!("Execution failed: {error}"));
@@ -398,7 +416,7 @@ impl<'a> TuiApp<'a> {
             apply(&plan, self.executor.as_mut(), &gate).map(|report| {
                 if report.status == ApplyStatus::Applied {
                     if let Some(state) = state.as_mut() {
-                        if self.uninstall_selected {
+                        if uninstall_selected {
                             state.remove_app(&plan.app_id);
                         } else {
                             let executed: std::collections::BTreeSet<&str> =
@@ -710,6 +728,15 @@ impl<'a> TuiApp<'a> {
     }
 }
 
+#[cfg(test)]
+impl Drop for TuiApp<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = &self.test_state_dir {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
     match state.apps.get(app_id) {
         Some(record) if !record.steps.is_empty() => Ok(()),
@@ -931,6 +958,25 @@ mod tests {
         app.handle_key(KeyCode::Char('j'));
         assert_eq!(app.workflow, Workflow::Browse);
         assert!(app.cached_preview.is_none());
+    }
+
+    #[test]
+    fn switching_from_app_uninstall_to_infrastructure_resets_uninstall_mode() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+        select_app(&mut app, "wordpress");
+        app.handle_key(KeyCode::Char('u'));
+        assert!(app.uninstall_selected);
+        assert!(render(&app).contains("wordpress"));
+        while app.category_index < catalog.categories.len() {
+            app.handle_key(KeyCode::Right);
+        }
+        assert!(!app.uninstall_selected);
+        assert!(render(&app).contains("Hardening"));
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Char('y'));
+        assert!(app.result.as_deref().unwrap().starts_with("Apply:"));
+        assert!(!app.result.as_deref().unwrap().contains("not managed"));
     }
 
     #[test]
