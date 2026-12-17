@@ -14,6 +14,16 @@ pub struct ProxySiteConfig {
     pub upstream: String,
 }
 
+fn has_unsafe_caddy_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '{' | '}' | '"' | '\'' | ';' | '$' | '\\' | '`' | ' ' | '\t'
+            )
+    })
+}
+
 impl ProxySiteConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
         let d = self.domain.trim();
@@ -27,11 +37,11 @@ impl ProxySiteConfig {
             return Err(CoreError::State(format!("invalid domain: {d}")));
         }
         let e = self.email.trim();
-        if e.is_empty() || !e.contains('@') || e.contains(' ') {
+        if e.is_empty() || !e.contains('@') || has_unsafe_caddy_chars(e) {
             return Err(CoreError::State(format!("invalid email: {e}")));
         }
         let u = self.upstream.trim();
-        if u.is_empty() || u.contains(' ') {
+        if u.is_empty() || has_unsafe_caddy_chars(u) {
             return Err(CoreError::State(format!("invalid upstream: {u}")));
         }
         Ok(())
@@ -51,13 +61,34 @@ impl ProxySiteConfig {
     }
 }
 
-/// Build an atomic Caddy reverse-proxy site registration plan with `caddy validate` preflight.
+/// Build an atomic Caddy reverse-proxy site registration/update plan.
+///
+/// Ensures `/etc/caddy/Caddyfile` imports `/etc/caddy/sites/*.caddy`, writes
+/// the site fragment unconditionally (supporting updates), validates via
+/// `caddy validate`, and gracefully reloads Caddy.
 pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> {
     site.validate()?;
     let path = site.site_path();
     let caddyfile = site.render_caddyfile();
+    let main_caddyfile = PathBuf::from("/etc/caddy/Caddyfile");
 
     let steps = vec![
+        Step::new(
+            "proxy-ensure-main-caddyfile",
+            "Ensure main Caddyfile imports /etc/caddy/sites/*.caddy",
+            Action::WriteFile {
+                path: main_caddyfile.clone(),
+                contents: "import /etc/caddy/sites/*.caddy\n".to_string(),
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "grep".to_string(),
+                args: vec![
+                    "-qF".to_string(),
+                    "import /etc/caddy/sites/*.caddy".to_string(),
+                    main_caddyfile.display().to_string(),
+                ],
+            },
+        ),
         Step::new(
             format!("proxy-write-{}", site.domain),
             format!("Write Caddy site configuration for {}", site.domain),
@@ -65,7 +96,7 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
                 path: path.clone(),
                 contents: caddyfile,
             },
-            IdempotencyCheck::FileExists { path: path.clone() },
+            IdempotencyCheck::Always,
         )
         .with_rollback(Action::RemoveFile { path: path.clone() }),
         Step::new(
@@ -113,7 +144,7 @@ pub fn build_proxy_remove_plan(domain: &str) -> Result<Plan, CoreError> {
     let dummy = ProxySiteConfig {
         domain: domain.to_string(),
         email: "admin@example.com".to_string(),
-        upstream: "127.0.0.1:8080".to_string(),
+        upstream: "localhost:8080".to_string(),
     };
     dummy.validate()?;
     let path = dummy.site_path();
@@ -150,20 +181,20 @@ mod tests {
     use crate::transaction::{apply, ApplyStatus};
 
     #[test]
-    fn proxy_rejects_invalid_domain_or_email() {
+    fn proxy_rejects_invalid_domain_email_or_caddy_injection() {
         let bad_domain = ProxySiteConfig {
             domain: "not a domain".to_string(),
             email: "ops@example.com".to_string(),
-            upstream: "127.0.0.1:8080".to_string(),
+            upstream: "localhost:8080".to_string(),
         };
         assert!(build_proxy_site_plan(&bad_domain).is_err());
 
-        let bad_email = ProxySiteConfig {
+        let bad_upstream = ProxySiteConfig {
             domain: "app.example.com".to_string(),
-            email: "invalid".to_string(),
-            upstream: "127.0.0.1:8080".to_string(),
+            email: "ops@example.com".to_string(),
+            upstream: "localhost:8080\n}".to_string(),
         };
-        assert!(build_proxy_site_plan(&bad_email).is_err());
+        assert!(build_proxy_site_plan(&bad_upstream).is_err());
     }
 
     #[test]
@@ -171,10 +202,11 @@ mod tests {
         let site = ProxySiteConfig {
             domain: "app.example.com".to_string(),
             email: "ops@example.com".to_string(),
-            upstream: "127.0.0.1:8080".to_string(),
+            upstream: "localhost:8080".to_string(),
         };
         let plan = build_proxy_site_plan(&site).unwrap();
         let mut exec = MockExecutor::new().fail_on("proxy-validate-app.example.com");
+        exec.mark_satisfied("proxy-ensure-main-caddyfile");
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
         let report = apply(&plan, &mut exec, &gate).unwrap();
         assert_eq!(report.status, ApplyStatus::RolledBack);

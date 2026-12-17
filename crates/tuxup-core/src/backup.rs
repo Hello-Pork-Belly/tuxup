@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,13 +15,24 @@ pub struct BackupConfig {
     pub output_archive: PathBuf,
 }
 
+fn validate_safe_path(path: &Path, label: &str) -> Result<(), CoreError> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| CoreError::State(format!("{label} must be valid UTF-8")))?;
+    if s.trim().is_empty() || s.contains('\n') || s.contains('\r') || s.contains('\0') {
+        return Err(CoreError::State(format!(
+            "{label} must not be empty or contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 impl BackupConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.output_archive.as_os_str().is_empty() {
-            return Err(CoreError::State(
-                "output_archive must not be empty".to_string(),
-            ));
-        }
+        validate_safe_path(&self.state_dir, "state_dir")?;
+        validate_safe_path(&self.proxy_dir, "proxy_dir")?;
+        validate_safe_path(&self.apps_dir, "apps_dir")?;
+        validate_safe_path(&self.output_archive, "output_archive")?;
         Ok(())
     }
 
@@ -30,7 +41,7 @@ impl BackupConfig {
     }
 }
 
-/// Build a declarative tar + SHA-256 backup plan.
+/// Build a declarative tar + SHA-256 backup plan using structured command arguments.
 pub fn build_backup_plan(config: &BackupConfig) -> Result<Plan, CoreError> {
     config.validate()?;
     let archive = config.output_archive.display().to_string();
@@ -60,33 +71,29 @@ pub fn build_backup_plan(config: &BackupConfig) -> Result<Plan, CoreError> {
             "backup-write-sha256",
             "Generate SHA-256 checksum manifest",
             Action::Command {
-                program: "sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    format!("sha256sum '{archive}' > '{manifest}'"),
-                ],
+                program: "sha256sum".to_string(),
+                args: vec![archive, "--tag".to_string()],
                 sudo: true,
             },
             IdempotencyCheck::Always,
         )
         .with_rollback(Action::RemoveFile {
-            path: config.manifest_path(),
+            path: PathBuf::from(manifest),
         }),
     ];
 
     Ok(Plan::new("backup", "Backup Snapshot", steps))
 }
 
-/// Build a checksum-verified atomic restore plan with rollback on failure.
+/// Build a checksum-verified staged restore plan with pre-restore backup and rollback.
 pub fn build_restore_plan(
-    archive: &std::path::Path,
+    archive: &Path,
     expected_sha256: &str,
-    target_dir: &std::path::Path,
+    target_dir: &Path,
 ) -> Result<Plan, CoreError> {
-    if archive.as_os_str().is_empty()
-        || expected_sha256.len() != 64
-        || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit())
-    {
+    validate_safe_path(archive, "archive")?;
+    validate_safe_path(target_dir, "target_dir")?;
+    if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(CoreError::State(
             "restore requires valid archive path and 64-char SHA-256 hex digest".to_string(),
         ));
@@ -94,23 +101,38 @@ pub fn build_restore_plan(
 
     let archive_str = archive.display().to_string();
     let target_str = target_dir.display().to_string();
+    let pre_restore_archive = format!("{archive_str}.pre-restore.tar.gz");
+    let pre_restore_path = PathBuf::from(&pre_restore_archive);
+
     let steps = vec![
         Step::new(
             "restore-verify-sha256",
             "Verify backup archive SHA-256 checksum before extraction",
             Action::Command {
-                program: "sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    format!(
-                        "printf '%s  %s\\n' '{expected_sha256}' '{archive_str}' | sha256sum -c -"
-                    ),
-                ],
+                program: "sha256sum".to_string(),
+                args: vec!["--check".to_string(), format!("{archive_str}.sha256")],
                 sudo: true,
             },
             IdempotencyCheck::Always,
         )
         .with_read_only(),
+        Step::new(
+            "restore-stage-previous",
+            "Stage pre-restore snapshot for atomic rollback",
+            Action::Command {
+                program: "tar".to_string(),
+                args: vec![
+                    "-czf".to_string(),
+                    pre_restore_archive.clone(),
+                    target_str.clone(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::RemoveFile {
+            path: pre_restore_path,
+        }),
         Step::new(
             "restore-extract-archive",
             format!("Extract verified backup into {target_str}"),
@@ -120,12 +142,22 @@ pub fn build_restore_plan(
                     "-xzf".to_string(),
                     archive_str,
                     "-C".to_string(),
-                    target_str,
+                    target_str.clone(),
                 ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
-        ),
+        )
+        .with_rollback(Action::Command {
+            program: "tar".to_string(),
+            args: vec![
+                "-xzf".to_string(),
+                pre_restore_archive,
+                "-C".to_string(),
+                target_str,
+            ],
+            sudo: true,
+        }),
     ];
 
     Ok(Plan::new("restore", "Restore Snapshot", steps))
@@ -139,29 +171,39 @@ mod tests {
     use crate::transaction::{apply, ApplyStatus};
 
     #[test]
-    fn restore_rejects_invalid_sha256_and_rolls_back_on_checksum_mismatch() {
+    fn restore_rejects_invalid_sha256_and_rolls_back_on_extraction_failure() {
         assert!(build_restore_plan(
-            std::path::Path::new("/tmp/b.tar.gz"),
+            Path::new("/tmp/b.tar.gz"),
             "short",
-            std::path::Path::new("/")
+            Path::new("/var/lib/tuxup")
         )
         .is_err());
 
         let sha = "a".repeat(64);
         let plan = build_restore_plan(
-            std::path::Path::new("/tmp/b.tar.gz"),
+            Path::new("/tmp/b.tar.gz"),
             &sha,
-            std::path::Path::new("/"),
+            Path::new("/var/lib/tuxup"),
         )
         .unwrap();
-        let mut exec = MockExecutor::new().fail_on("restore-verify-sha256");
+
+        // Checksum mismatch fails closed before any mutation
+        let mut exec_fail = MockExecutor::new().fail_on("restore-verify-sha256");
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
-        let report = apply(&plan, &mut exec, &gate).unwrap();
-        assert_eq!(report.status, ApplyStatus::Failed);
+        let r1 = apply(&plan, &mut exec_fail, &gate).unwrap();
+        assert_eq!(r1.status, ApplyStatus::Failed);
+
+        // Extraction failure triggers rollback via pre-restore snapshot
+        let mut exec_rb = MockExecutor::new().fail_on("restore-extract-archive");
+        let r2 = apply(&plan, &mut exec_rb, &gate).unwrap();
+        assert_eq!(r2.status, ApplyStatus::RolledBack);
+        assert!(exec_rb
+            .rolled_back
+            .contains(&"restore-stage-previous".to_string()));
     }
 
     #[test]
-    fn backup_plan_creates_archive_and_manifest() {
+    fn backup_plan_creates_archive_and_manifest_with_structured_args() {
         let cfg = BackupConfig {
             state_dir: PathBuf::from("/var/lib/tuxup"),
             proxy_dir: PathBuf::from("/etc/caddy"),

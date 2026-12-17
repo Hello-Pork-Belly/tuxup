@@ -185,14 +185,22 @@ fn run(cli: Cli) -> Result<(), String> {
             authorized_keys,
             dry_run,
         } => {
-            let os = detect_current().unwrap_or(SupportedOs::DebianBookworm);
+            let os = if dry_run {
+                detect_current().unwrap_or(SupportedOs::DebianBookworm)
+            } else {
+                detect_current().map_err(|e| e.to_string())?
+            };
             let cfg = HardenConfig::new(ssh_port, authorized_keys);
             let plan = build_harden_plan(&cfg, os).map_err(|e| e.to_string())?;
             execute_plan(&cli, &plan, dry_run)
         }
         Commands::Docker { action } => match action {
             DockerAction::Install { dry_run } => {
-                let os = detect_current().unwrap_or(SupportedOs::DebianBookworm);
+                let os = if dry_run {
+                    detect_current().unwrap_or(SupportedOs::DebianBookworm)
+                } else {
+                    detect_current().map_err(|e| e.to_string())?
+                };
                 let plan = build_docker_install_plan(&DockerConfig::default(), os)
                     .map_err(|e| e.to_string())?;
                 execute_plan(&cli, &plan, dry_run)
@@ -266,8 +274,7 @@ fn execute_plan(cli: &Cli, plan: &Plan, dry_run: bool) -> Result<(), String> {
         return Err("confirmation required: pass --yes or --dry-run".to_string());
     }
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
-    let gate = ExecutionGate::detect(&supported)
-        .unwrap_or_else(|_| ExecutionGate::allow(SupportedOs::DebianBookworm));
+    let gate = ExecutionGate::detect(&supported).map_err(|err| err.to_string())?;
     let report = apply(plan, &mut executor, &gate).map_err(|err| err.to_string())?;
     if cli.json {
         print_json(&report)?;
@@ -372,7 +379,9 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
-    let plan = plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
     let gate = gate_for(&catalog, app_id)?;
     gate.check().map_err(|err| err.to_string())?;
 
@@ -387,6 +396,18 @@ fn cmd_apply(cli: &Cli, app_id: &str, dry_run: bool) -> Result<(), String> {
     } else {
         Some(StateFile::load(&state_path).map_err(|err| err.to_string())?)
     };
+    let installed_apps: Vec<&tuxup_catalog::App> = state
+        .as_ref()
+        .map(|s| {
+            s.apps
+                .keys()
+                .filter(|id| id.as_str() != app_id)
+                .filter_map(|id| catalog.app(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan = tuxup_catalog::build_compose_plan_with_installed(app, &installed_apps, &[], None)
+        .map_err(|err| err.to_string())?;
 
     let mut executor = LocalExecutor::new(dry_run);
 

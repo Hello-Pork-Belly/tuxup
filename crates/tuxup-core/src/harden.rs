@@ -32,9 +32,12 @@ impl HardenConfig {
                 "ssh_port must be in 1..=65535".to_string(),
             ));
         }
-        if self.authorized_keys_path.as_os_str().is_empty() {
+        let s = self.authorized_keys_path.to_str().ok_or_else(|| {
+            CoreError::State("authorized_keys_path must be valid UTF-8".to_string())
+        })?;
+        if s.trim().is_empty() || s.contains('\n') || s.contains('\r') || s.contains('\0') {
             return Err(CoreError::State(
-                "authorized_keys_path must not be empty".to_string(),
+                "authorized_keys_path must not be empty or contain control characters".to_string(),
             ));
         }
         Ok(())
@@ -42,6 +45,10 @@ impl HardenConfig {
 }
 
 /// Build the anti-lockout, idempotent VPS hardening transaction plan.
+///
+/// Order: verify valid public keys -> write sshd drop-in -> `sshd -t` ->
+/// reload `ssh` + verify active -> configure UFW (always ensuring SSH port rule) ->
+/// fail2ban & unattended-upgrades.
 pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan, CoreError> {
     config.validate()?;
     let _os_id = os.id();
@@ -56,10 +63,14 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
     let mut steps = vec![
         Step::new(
             "harden-check-authorized-keys",
-            "Verify non-empty authorized_keys before modifying sshd",
+            "Verify valid SSH public key exists in authorized_keys before modifying sshd",
             Action::Command {
-                program: "test".to_string(),
-                args: vec!["-s".to_string(), auth_path],
+                program: "grep".to_string(),
+                args: vec![
+                    "-qE".to_string(),
+                    "^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp256) ".to_string(),
+                    auth_path,
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -72,9 +83,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 path: ssh_conf_path.clone(),
                 contents: ssh_conf,
             },
-            IdempotencyCheck::FileExists {
-                path: ssh_conf_path.clone(),
-            },
+            IdempotencyCheck::Always,
         )
         .with_rollback(Action::RemoveFile {
             path: ssh_conf_path,
@@ -85,6 +94,32 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             Action::Command {
                 program: "sshd".to_string(),
                 args: vec!["-t".to_string()],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_read_only(),
+        Step::new(
+            "harden-reload-sshd",
+            "Reload sshd and verify service stays active before enabling firewall",
+            Action::Command {
+                program: "systemctl".to_string(),
+                args: vec!["reload".to_string(), "ssh".to_string()],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_verify_retry(VerifyRetry::new(500, 2)),
+        Step::new(
+            "harden-verify-sshd-active",
+            "Confirm ssh service is active after reload",
+            Action::Command {
+                program: "systemctl".to_string(),
+                args: vec![
+                    "is-active".to_string(),
+                    "--quiet".to_string(),
+                    "ssh".to_string(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -107,14 +142,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 ],
                 sudo: true,
             },
-            IdempotencyCheck::CommandOutputEquals {
-                program: "sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    "ufw status | head -n1".to_string(),
-                ],
-                expected: "Status: active".to_string(),
-            },
+            IdempotencyCheck::Always,
         )
         .with_rollback(Action::Command {
             program: "ufw".to_string(),
@@ -159,38 +187,22 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
     }
 
     if config.enable_unattended_upgrades {
-        steps.push(
-            Step::new(
-                "harden-unattended-upgrades",
-                "Install and enable unattended-upgrades",
-                Action::Command {
-                    program: "sh".to_string(),
-                    args: vec![
-                        "-c".to_string(),
-                        "apt-get install -y unattended-upgrades && dpkg-reconfigure -f noninteractive unattended-upgrades".to_string(),
-                    ],
-                    sudo: true,
-                },
-                IdempotencyCheck::FileExists {
-                    path: PathBuf::from("/etc/apt/apt.conf.d/20auto-upgrades"),
-                },
-            ),
-        );
-    }
-
-    steps.push(
-        Step::new(
-            "harden-reload-sshd",
-            "Reload sshd after preflight passes",
+        steps.push(Step::new(
+            "harden-unattended-upgrades",
+            "Install and enable unattended-upgrades",
             Action::Command {
-                program: "systemctl".to_string(),
-                args: vec!["reload".to_string(), "ssh".to_string()],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "apt-get install -y unattended-upgrades && dpkg-reconfigure -f noninteractive unattended-upgrades".to_string(),
+                ],
                 sudo: true,
             },
-            IdempotencyCheck::Always,
-        )
-        .with_verify_retry(VerifyRetry::new(500, 2)),
-    );
+            IdempotencyCheck::FileExists {
+                path: PathBuf::from("/etc/apt/apt.conf.d/20auto-upgrades"),
+            },
+        ));
+    }
 
     Ok(Plan::new("harden", "VPS Hardening", steps))
 }
@@ -209,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn harden_plan_aborts_when_authorized_keys_missing() {
+    fn harden_plan_aborts_when_authorized_keys_missing_or_sshd_invalid() {
         let cfg = HardenConfig::new(2222, "/root/.ssh/authorized_keys");
         let plan = build_harden_plan(&cfg, SupportedOs::UbuntuNoble).unwrap();
         let mut exec = MockExecutor::new().fail_on("harden-check-authorized-keys");

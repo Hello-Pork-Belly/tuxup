@@ -50,9 +50,9 @@ pub fn build_docker_install_plan(
     os: SupportedOs,
 ) -> Result<Plan, CoreError> {
     config.validate()?;
-    let distro = match os {
-        SupportedOs::DebianBookworm => "debian",
-        SupportedOs::UbuntuNoble => "ubuntu",
+    let (distro, codename) = match os {
+        SupportedOs::DebianBookworm => ("debian", "bookworm"),
+        SupportedOs::UbuntuNoble => ("ubuntu", "noble"),
     };
 
     let daemon_json_path = PathBuf::from("/etc/docker/daemon.json");
@@ -61,18 +61,19 @@ pub fn build_docker_install_plan(
         config.log_max_size, config.log_max_file
     );
 
+    let repo_setup_cmd = format!(
+        "apt-get update && apt-get install -y ca-certificates curl gnupg && install -m 0755 -d /etc/apt/keyrings && curl -fsSL https://download.docker.com/linux/{distro}/gpg -o /etc/apt/keyrings/docker.asc && chmod a+r /etc/apt/keyrings/docker.asc && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{distro} {codename} stable\" > /etc/apt/sources.list.d/docker.list && apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+    );
+
     let steps = vec![
         Step::new(
             "docker-install-engine",
-            format!("Install Docker Engine and Compose plugin from official {distro} apt repository"),
+            format!(
+                "Install Docker Engine and Compose plugin from official {distro} apt repository"
+            ),
             Action::Command {
                 program: "sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    format!(
-                        "apt-get update && apt-get install -y ca-certificates curl gnupg && apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin ({distro})"
-                    ),
-                ],
+                args: vec!["-c".to_string(), repo_setup_cmd],
                 sudo: true,
             },
             IdempotencyCheck::CommandSucceeds {
@@ -128,7 +129,10 @@ pub fn build_docker_install_plan(
         .with_verify_retry(VerifyRetry::new(500, 3)),
         Step::new(
             "docker-create-proxy-network",
-            format!("Ensure shared Docker network `{}` exists", config.proxy_network),
+            format!(
+                "Ensure shared Docker network `{}` exists",
+                config.proxy_network
+            ),
             Action::Command {
                 program: "docker".to_string(),
                 args: vec![
@@ -228,6 +232,28 @@ mod tests {
     use crate::executor::MockExecutor;
     use crate::os::ExecutionGate;
     use crate::transaction::{apply, preview, ApplyStatus};
+
+    #[test]
+    fn docker_install_shell_syntax_is_valid_for_debian_and_ubuntu() {
+        for os in [SupportedOs::DebianBookworm, SupportedOs::UbuntuNoble] {
+            let plan = build_docker_install_plan(&DockerConfig::default(), os).unwrap();
+            let Action::Command { args, .. } = &plan.steps[0].action else {
+                panic!("expected command action");
+            };
+            let out = std::process::Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&args[1])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "sh -n failed for {}: {}",
+                os.id(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     #[test]
     fn docker_install_is_idempotent_when_checks_succeed() {

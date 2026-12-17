@@ -223,12 +223,30 @@ pub fn validate_app_deployment(
 }
 
 /// Build a declarative Docker Compose deployment plan for an app, optionally registering a Caddy site.
+/// Build a declarative Docker Compose deployment plan with optional env overrides and Caddy proxy registration.
 pub fn build_compose_plan(
     app: &App,
     env_overrides: &[(String, String)],
     proxy_site: Option<&tuxup_core::ProxySiteConfig>,
 ) -> Result<Plan, CatalogError> {
-    validate_app_deployment(app, &[], env_overrides)?;
+    build_compose_plan_with_installed(app, &[], env_overrides, proxy_site)
+}
+
+/// Build a declarative Docker Compose deployment plan, validating against currently installed apps.
+pub fn build_compose_plan_with_installed(
+    app: &App,
+    installed: &[&App],
+    env_overrides: &[(String, String)],
+    proxy_site: Option<&tuxup_core::ProxySiteConfig>,
+) -> Result<Plan, CatalogError> {
+    validate_app_deployment(app, installed, env_overrides)?;
+    for (k, v) in env_overrides {
+        if v.contains(['\n', '\r', '\0']) {
+            return Err(CatalogError::Validation(vec![format!(
+                "invalid control character in env value for `{k}`"
+            )]));
+        }
+    }
     let compose_dir = std::path::PathBuf::from(format!("/opt/tuxup/apps/{}", app.id));
     let compose_file = compose_dir.join("docker-compose.yml");
     let mut compose = format!(
@@ -250,25 +268,99 @@ pub fn build_compose_plan(
     if !env_overrides.is_empty() {
         compose.push_str("    environment:\n");
         for (k, v) in env_overrides {
-            compose.push_str(&format!("      {k}: \"{v}\"\n"));
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            compose.push_str(&format!("      {k}: \"{escaped}\"\n"));
         }
     }
 
-    let mut steps = vec![Step::new(
-        format!("compose-write-{}", app.id),
-        format!("Write declarative Compose file for {}", app.name),
-        Action::WriteFile {
+    let compose_file_str = compose_file.display().to_string();
+    let running = IdempotencyCheck::CommandOutputEquals {
+        program: "docker".to_string(),
+        args: vec![
+            "inspect".to_string(),
+            "-f".to_string(),
+            "{{.State.Running}}|{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"tuxup.app\"}}".to_string(),
+            app.id.clone(),
+        ],
+        expected: format!("true|tuxup|{}", app.id),
+    };
+    let mut steps = vec![
+        Step::new(
+            format!("guard-{}", app.id),
+            format!("Verify {} is not an unmanaged container", app.name),
+            Action::CheckContainerOwnership {
+                container: app.id.clone(),
+                app_id: app.id.clone(),
+                sudo: app.sudo,
+                require_exists: false,
+            },
+            IdempotencyCheck::Always,
+        ),
+        Step::new(
+            format!("compose-write-{}", app.id),
+            format!("Write declarative Compose file for {}", app.name),
+            Action::WriteFile {
+                path: compose_file.clone(),
+                contents: compose,
+            },
+            IdempotencyCheck::FileExists {
+                path: compose_file.clone(),
+            },
+        )
+        .with_rollback(Action::RemoveFile {
             path: compose_file.clone(),
-            contents: compose,
-        },
-        IdempotencyCheck::FileExists {
-            path: compose_file.clone(),
-        },
-    )
-    .with_rollback(Action::RemoveFile { path: compose_file })];
+        }),
+        Step::new(
+            format!("compose-up-{}", app.id),
+            format!("Start {} via Docker Compose", app.name),
+            Action::Command {
+                program: "docker".to_string(),
+                args: vec![
+                    "compose".to_string(),
+                    "-f".to_string(),
+                    compose_file_str.clone(),
+                    "up".to_string(),
+                    "-d".to_string(),
+                ],
+                sudo: app.sudo,
+            },
+            running,
+        )
+        .with_rollback(Action::Command {
+            program: "docker".to_string(),
+            args: vec![
+                "compose".to_string(),
+                "-f".to_string(),
+                compose_file_str,
+                "down".to_string(),
+            ],
+            sudo: app.sudo,
+        })
+        .with_sudo(app.sudo),
+    ];
 
-    let mut base_plan = build_plan(app);
-    steps.append(&mut base_plan.steps);
+    if let Some(healthcheck) = &app.healthcheck {
+        let probe = IdempotencyCheck::CommandSucceeds {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), healthcheck.command.clone()],
+        };
+        steps.push(
+            Step::new(
+                format!("healthcheck-{}", app.id),
+                format!("Verify {} healthcheck", app.name),
+                Action::Command {
+                    program: "sh".to_string(),
+                    args: vec!["-c".to_string(), healthcheck.command.clone()],
+                    sudo: app.sudo,
+                },
+                probe,
+            )
+            .with_read_only()
+            .with_verify_retry(VerifyRetry::from_interval_seconds(
+                healthcheck.interval_seconds,
+            )),
+        );
+    }
 
     if let Some(site) = proxy_site {
         let mut proxy_plan = tuxup_core::build_proxy_site_plan(site)
@@ -331,7 +423,7 @@ mod m2_tests {
         let site = ProxySiteConfig {
             domain: "notes.example.com".to_string(),
             email: "admin@example.com".to_string(),
-            upstream: "127.0.0.1:8080".to_string(),
+            upstream: "localhost:8080".to_string(),
         };
         let plan = build_compose_plan(
             wp,

@@ -166,7 +166,8 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "ssh_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                    "authorized_keys": { "type": "string" }
+                    "authorized_keys": { "type": "string" },
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
                 },
                 "required": ["ssh_port", "authorized_keys"],
                 "additionalProperties": false
@@ -177,7 +178,9 @@ fn tool_definitions() -> Vec<Value> {
             "description": "Build a dry-run change preview for Docker Engine installation.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
+                },
                 "additionalProperties": false
             }
         }),
@@ -274,17 +277,17 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                 .ok_or_else(|| {
                     ToolError::InvalidParams("missing string `authorized_keys`".to_string())
                 })?;
-            let plan =
-                build_harden_plan(&HardenConfig::new(port, keys), SupportedOs::DebianBookworm)
-                    .map_err(|e| ToolError::Tool(e.to_string()))?;
+            let os = parse_optional_os(arguments.get("os"))?;
+            let plan = build_harden_plan(&HardenConfig::new(port, keys), os)
+                .map_err(|e| ToolError::Tool(e.to_string()))?;
             let mut executor = MockExecutor::dry_run();
             let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
             Ok(tool_result(&prev))
         }
         "tuxup_docker_plan" => {
-            let plan =
-                build_docker_install_plan(&DockerConfig::default(), SupportedOs::DebianBookworm)
-                    .map_err(|e| ToolError::Tool(e.to_string()))?;
+            let os = parse_optional_os(arguments.get("os"))?;
+            let plan = build_docker_install_plan(&DockerConfig::default(), os)
+                .map_err(|e| ToolError::Tool(e.to_string()))?;
             let mut executor = MockExecutor::dry_run();
             let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
             Ok(tool_result(&prev))
@@ -351,6 +354,19 @@ fn status_payload(ctx: &ServerContext) -> Value {
     let state_result = StateFile::load(&ctx.state_path);
     let detected_result = tuxup_core::detect_current();
     build_status_payload(&ctx.state_path, state_result, detected_result)
+}
+
+fn parse_optional_os(value: Option<&Value>) -> Result<SupportedOs, ToolError> {
+    match value {
+        None | Some(Value::Null) => Ok(SupportedOs::DebianBookworm),
+        Some(v) => match v.as_str() {
+            Some("debian-12") => Ok(SupportedOs::DebianBookworm),
+            Some("ubuntu-24.04") => Ok(SupportedOs::UbuntuNoble),
+            _ => Err(ToolError::InvalidParams(
+                "invalid `os`: expected `debian-12` or `ubuntu-24.04`".to_string(),
+            )),
+        },
+    }
 }
 
 fn build_status_payload(
@@ -508,7 +524,7 @@ mod tests {
             "tools/call",
             json!({
                 "name": "tuxup_proxy_plan",
-                "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "127.0.0.1:8080" }
+                "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "localhost:8080" }
             }),
         );
         assert_eq!(r3["result"]["isError"], false);
