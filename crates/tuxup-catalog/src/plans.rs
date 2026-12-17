@@ -303,13 +303,12 @@ pub fn build_compose_plan_with_installed(
                 path: compose_file.clone(),
                 contents: compose,
             },
-            IdempotencyCheck::FileExists {
-                path: compose_file.clone(),
-            },
+            IdempotencyCheck::Always,
         )
         .with_rollback(Action::RemoveFile {
             path: compose_file.clone(),
-        }),
+        })
+        .with_sudo(app.sudo),
         Step::new(
             format!("compose-up-{}", app.id),
             format!("Start {} via Docker Compose", app.name),

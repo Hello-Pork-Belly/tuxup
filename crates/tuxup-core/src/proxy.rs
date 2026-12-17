@@ -69,26 +69,62 @@ impl ProxySiteConfig {
 pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> {
     site.validate()?;
     let path = site.site_path();
+    let path_str = path.display().to_string();
+    let backup_path_str = format!("{path_str}.bak");
     let caddyfile = site.render_caddyfile();
     let main_caddyfile = PathBuf::from("/etc/caddy/Caddyfile");
+    let main_caddyfile_str = main_caddyfile.display().to_string();
 
     let steps = vec![
         Step::new(
             "proxy-ensure-main-caddyfile",
-            "Ensure main Caddyfile imports /etc/caddy/sites/*.caddy",
-            Action::WriteFile {
-                path: main_caddyfile.clone(),
-                contents: "import /etc/caddy/sites/*.caddy\n".to_string(),
+            "Ensure main Caddyfile imports /etc/caddy/sites/*.caddy without overwriting existing config",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; f=\"$1\"; mkdir -p \"$(dirname \"$f\")\"; touch \"$f\"; grep -qF 'import /etc/caddy/sites/*.caddy' \"$f\" || printf '\\nimport /etc/caddy/sites/*.caddy\\n' >> \"$f\"".to_string(),
+                    "_".to_string(),
+                    main_caddyfile_str.clone(),
+                ],
+                sudo: true,
             },
             IdempotencyCheck::CommandSucceeds {
                 program: "grep".to_string(),
                 args: vec![
                     "-qF".to_string(),
                     "import /etc/caddy/sites/*.caddy".to_string(),
-                    main_caddyfile.display().to_string(),
+                    main_caddyfile_str,
                 ],
             },
         ),
+        Step::new(
+            format!("proxy-backup-{}", site.domain),
+            format!("Snapshot existing Caddy site configuration for {}", site.domain),
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$src\" ]; then cp -p \"$src\" \"$bak\"; else rm -f \"$bak\"; fi".to_string(),
+                    "_".to_string(),
+                    path_str.clone(),
+                    backup_path_str.clone(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi".to_string(),
+                "_".to_string(),
+                path_str,
+                backup_path_str.clone(),
+            ],
+            sudo: true,
+        }),
         Step::new(
             format!("proxy-write-{}", site.domain),
             format!("Write Caddy site configuration for {}", site.domain),
@@ -98,7 +134,8 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             },
             IdempotencyCheck::Always,
         )
-        .with_rollback(Action::RemoveFile { path: path.clone() }),
+        .with_rollback(Action::RemoveFile { path })
+        .with_sudo(true),
         Step::new(
             format!("proxy-validate-{}", site.domain),
             "Validate Caddyfile before reloading",
@@ -130,6 +167,15 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             sudo: true,
         })
         .with_verify_retry(VerifyRetry::new(500, 2)),
+        Step::new(
+            format!("proxy-cleanup-backup-{}", site.domain),
+            format!("Remove temporary Caddy backup for {}", site.domain),
+            Action::RemoveFile {
+                path: PathBuf::from(backup_path_str),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
     ];
 
     Ok(Plan::new(

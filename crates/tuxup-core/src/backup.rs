@@ -71,21 +71,28 @@ pub fn build_backup_plan(config: &BackupConfig) -> Result<Plan, CoreError> {
             "backup-write-sha256",
             "Generate SHA-256 checksum manifest",
             Action::Command {
-                program: "sha256sum".to_string(),
-                args: vec![archive, "--tag".to_string()],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "sha256sum \"$1\" > \"$2\"".to_string(),
+                    "_".to_string(),
+                    archive,
+                    manifest.clone(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
         )
         .with_rollback(Action::RemoveFile {
             path: PathBuf::from(manifest),
-        }),
+        })
+        .with_sudo(true),
     ];
 
     Ok(Plan::new("backup", "Backup Snapshot", steps))
 }
 
-/// Build a checksum-verified staged restore plan with pre-restore backup and rollback.
+/// Build a checksum-verified staged restore plan with bounded pre-restore backup and rollback.
 pub fn build_restore_plan(
     archive: &Path,
     expected_sha256: &str,
@@ -107,10 +114,16 @@ pub fn build_restore_plan(
     let steps = vec![
         Step::new(
             "restore-verify-sha256",
-            "Verify backup archive SHA-256 checksum before extraction",
+            "Verify backup archive against expected SHA-256 digest before extraction",
             Action::Command {
-                program: "sha256sum".to_string(),
-                args: vec!["--check".to_string(), format!("{archive_str}.sha256")],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "printf '%s  %s\\n' \"$1\" \"$2\" | sha256sum -c -".to_string(),
+                    "_".to_string(),
+                    expected_sha256.to_ascii_lowercase(),
+                    archive_str.clone(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -118,20 +131,30 @@ pub fn build_restore_plan(
         .with_read_only(),
         Step::new(
             "restore-stage-previous",
-            "Stage pre-restore snapshot for atomic rollback",
+            "Stage managed snapshot directories for atomic rollback",
             Action::Command {
-                program: "tar".to_string(),
+                program: "sh".to_string(),
                 args: vec![
-                    "-czf".to_string(),
-                    pre_restore_archive.clone(),
+                    "-c".to_string(),
+                    "set -eu; tgt=\"$1\"; stg=\"$2\"; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$stg\"; fi".to_string(),
+                    "_".to_string(),
                     target_str.clone(),
+                    pre_restore_archive.clone(),
                 ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
         )
-        .with_rollback(Action::RemoveFile {
-            path: pre_restore_path,
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; tgt=\"$1\"; stg=\"$2\"; if [ -s \"$stg\" ]; then tar -xzf \"$stg\" -C \"$tgt\"; fi; rm -f \"$stg\"".to_string(),
+                "_".to_string(),
+                target_str.clone(),
+                pre_restore_archive,
+            ],
+            sudo: true,
         }),
         Step::new(
             "restore-extract-archive",
@@ -142,22 +165,21 @@ pub fn build_restore_plan(
                     "-xzf".to_string(),
                     archive_str,
                     "-C".to_string(),
-                    target_str.clone(),
+                    target_str,
                 ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
+        ),
+        Step::new(
+            "restore-cleanup-staging",
+            "Remove temporary pre-restore staging archive",
+            Action::RemoveFile {
+                path: pre_restore_path,
+            },
+            IdempotencyCheck::Always,
         )
-        .with_rollback(Action::Command {
-            program: "tar".to_string(),
-            args: vec![
-                "-xzf".to_string(),
-                pre_restore_archive,
-                "-C".to_string(),
-                target_str,
-            ],
-            sudo: true,
-        }),
+        .with_sudo(true),
     ];
 
     Ok(Plan::new("restore", "Restore Snapshot", steps))

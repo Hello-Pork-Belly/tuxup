@@ -55,6 +55,8 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
 
     let auth_path = config.authorized_keys_path.display().to_string();
     let ssh_conf_path = PathBuf::from("/etc/ssh/sshd_config.d/99-tuxup-hardening.conf");
+    let ssh_conf_str = ssh_conf_path.display().to_string();
+    let ssh_conf_bak = format!("{ssh_conf_str}.bak");
     let ssh_conf = format!(
         "Port {}\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nPubkeyAuthentication yes\n",
         config.ssh_port
@@ -68,7 +70,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 program: "grep".to_string(),
                 args: vec![
                     "-qE".to_string(),
-                    "^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp256) ".to_string(),
+                    "^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\\.com) [A-Za-z0-9+/=]{16,}( .*)?$".to_string(),
                     auth_path,
                 ],
                 sudo: true,
@@ -76,6 +78,33 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             IdempotencyCheck::Always,
         )
         .with_read_only(),
+        Step::new(
+            "harden-backup-ssh-dropin",
+            "Snapshot existing sshd hardening drop-in before modifying",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$src\" ]; then cp -p \"$src\" \"$bak\"; else rm -f \"$bak\"; fi".to_string(),
+                    "_".to_string(),
+                    ssh_conf_str.clone(),
+                    ssh_conf_bak.clone(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; systemctl reload ssh || true".to_string(),
+                "_".to_string(),
+                ssh_conf_str,
+                ssh_conf_bak.clone(),
+            ],
+            sudo: true,
+        }),
         Step::new(
             "harden-write-sshd-config",
             "Write hardened sshd drop-in configuration",
@@ -87,7 +116,8 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         )
         .with_rollback(Action::RemoveFile {
             path: ssh_conf_path,
-        }),
+        })
+        .with_sudo(true),
         Step::new(
             "harden-sshd-preflight",
             "Validate sshd configuration with sshd -t before reload",
@@ -101,7 +131,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         .with_read_only(),
         Step::new(
             "harden-reload-sshd",
-            "Reload sshd and verify service stays active before enabling firewall",
+            "Reload sshd before enabling firewall",
             Action::Command {
                 program: "systemctl".to_string(),
                 args: vec!["reload".to_string(), "ssh".to_string()],
@@ -112,13 +142,14 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         .with_verify_retry(VerifyRetry::new(500, 2)),
         Step::new(
             "harden-verify-sshd-active",
-            "Confirm ssh service is active after reload",
+            format!("Confirm sshd is active and listening on port {}", config.ssh_port),
             Action::Command {
-                program: "systemctl".to_string(),
+                program: "sh".to_string(),
                 args: vec![
-                    "is-active".to_string(),
-                    "--quiet".to_string(),
-                    "ssh".to_string(),
+                    "-c".to_string(),
+                    "systemctl is-active --quiet ssh && ss -Htanl \"sport = :$1\" | grep -q LISTEN".to_string(),
+                    "_".to_string(),
+                    config.ssh_port.to_string(),
                 ],
                 sudo: true,
             },
@@ -136,7 +167,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 args: vec![
                     "-c".to_string(),
                     format!(
-                        "ufw default deny incoming && ufw allow {}/tcp && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable",
+                        "ufw default deny incoming && ufw allow {}/tcp && ufw allow 80/tcp && ufw allow 443/tcp",
                         config.ssh_port
                     ),
                 ],
@@ -146,9 +177,43 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         )
         .with_rollback(Action::Command {
             program: "ufw".to_string(),
-            args: vec!["disable".to_string()],
+            args: vec![
+                "delete".to_string(),
+                "allow".to_string(),
+                format!("{}/tcp", config.ssh_port),
+            ],
             sudo: true,
         }),
+        Step::new(
+            "harden-ufw-enable",
+            "Enable UFW firewall if currently inactive",
+            Action::Command {
+                program: "ufw".to_string(),
+                args: vec!["--force".to_string(), "enable".to_string()],
+                sudo: true,
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "ufw status | grep -q '^Status: active'".to_string(),
+                ],
+            },
+        )
+        .with_rollback(Action::Command {
+            program: "ufw".to_string(),
+            args: vec!["--force".to_string(), "disable".to_string()],
+            sudo: true,
+        }),
+        Step::new(
+            "harden-cleanup-ssh-dropin-backup",
+            "Remove temporary sshd drop-in backup",
+            Action::RemoveFile {
+                path: PathBuf::from(ssh_conf_bak),
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true),
     ];
 
     if config.enable_fail2ban {

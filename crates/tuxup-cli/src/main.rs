@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use tuxup_catalog::{
-    plan_for, uninstall_plan_for, App, Catalog, CatalogError, CatalogSource, SUPPORTED_OS_IDS,
+    uninstall_plan_for, App, Catalog, CatalogError, CatalogSource, SUPPORTED_OS_IDS,
 };
 use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_docker_uninstall_plan,
@@ -362,7 +362,11 @@ fn cmd_plan(cli: &Cli, app_id: &str) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
-    let plan = plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
+    let app = catalog
+        .app(app_id)
+        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
+    let plan = tuxup_catalog::build_compose_plan_with_installed(app, &[], &[], None)
+        .map_err(|err| err.to_string())?;
 
     let mut executor = LocalExecutor::new(true);
     let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
@@ -811,7 +815,7 @@ mod tests {
         use tuxup_core::{ExecutionGate, MockExecutor, OsInfo};
 
         let catalog = tuxup_catalog::builtin();
-        let plan = plan_for(&catalog, "caddy").unwrap();
+        let plan = tuxup_catalog::plan_for(&catalog, "caddy").unwrap();
         let app = catalog.app("caddy").unwrap();
         let gate = ExecutionGate::new(
             OsInfo {
