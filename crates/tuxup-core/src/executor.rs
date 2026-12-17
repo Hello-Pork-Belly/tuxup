@@ -346,14 +346,17 @@ fn docker_run_name(args: &[String]) -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
+fn validate_container_id(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate_started_container_id(container: &str, output: &str) -> Result<String, ExecutorError> {
     let id = output.strip_suffix('\n').unwrap_or(output);
     let id = id.strip_suffix('\r').unwrap_or(id);
-    let valid = id.len() == 64
-        && id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if valid {
+    if validate_container_id(id) {
         Ok(id.to_string())
     } else {
         Err(ExecutorError::UnverifiedContainerIdentity {
@@ -426,10 +429,18 @@ fn parse_container_identity(
 ) -> Result<ContainerIdentity, ExecutorError> {
     let trimmed = output.trim();
     let mut parts = trimmed.split('|');
-    let id = parts.next().unwrap_or_default().trim();
+    let id = parts.next().unwrap_or_default();
+    if !validate_container_id(id) {
+        return Err(ExecutorError::OwnershipCheckFailed {
+            container: container.to_string(),
+            message: format!(
+                "docker inspect returned invalid container id `{id}`; expected exactly 64 lowercase hex characters"
+            ),
+        });
+    }
     let managed_by = parts.next();
     let app_label = parts.next();
-    if id.is_empty() || managed_by.is_none() || app_label.is_none() || parts.next().is_some() {
+    if managed_by.is_none() || app_label.is_none() || parts.next().is_some() {
         return Err(ExecutorError::OwnershipCheckFailed {
             container: container.to_string(),
             message: format!("unexpected docker inspect output `{trimmed}`"),
@@ -802,6 +813,31 @@ mod tests {
             parse_container_identity("caddy", "caddy", "not-an-identity"),
             Err(ExecutorError::OwnershipCheckFailed { .. })
         ));
+    }
+
+    #[test]
+    fn inspect_container_identity_rejects_malformed_container_ids() {
+        let uppercase = STARTED_ID.to_ascii_uppercase();
+        let mut non_hex = STARTED_ID.to_string();
+        non_hex.replace_range(63..64, "g");
+        for bad in [
+            uppercase,
+            non_hex,
+            STARTED_ID[..63].to_string(),
+            "caddy".to_string(),
+            format!("sha256:{}", &STARTED_ID[..57]),
+        ] {
+            let output = format!("{bad}|tuxup|caddy");
+            let err = parse_container_identity("caddy", "caddy", &output).unwrap_err();
+            assert!(
+                matches!(err, ExecutorError::OwnershipCheckFailed { .. }),
+                "malformed inspect id `{bad}` should fail ownership validation: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("invalid container id"),
+                "application error should name the invalid container id: {err}"
+            );
+        }
     }
 
     #[test]

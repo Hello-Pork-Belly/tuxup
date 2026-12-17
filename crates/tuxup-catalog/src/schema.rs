@@ -306,9 +306,6 @@ fn validate_uninstall_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("must have a non-empty path".to_string());
     }
-    if path == "/" {
-        return Err("must not remove the filesystem root".to_string());
-    }
     if contains_forbidden_shell_metacharacters(path) {
         return Err("contains forbidden shell metacharacters".to_string());
     }
@@ -321,11 +318,18 @@ fn validate_uninstall_path(path: &str) -> Result<(), String> {
     {
         return Err("path contains unsupported characters".to_string());
     }
-    if path
-        .split('/')
-        .any(|segment| segment == ".." || segment == ".")
-    {
-        return Err("must not contain relative traversal segments".to_string());
+    if path.split('/').any(|segment| segment == "..") {
+        return Err("must not contain relative traversal segments (`..`)".to_string());
+    }
+
+    let mut normalized_segments = Vec::new();
+    for segment in path.split('/') {
+        if !segment.is_empty() && segment != "." {
+            normalized_segments.push(segment);
+        }
+    }
+    if normalized_segments.is_empty() {
+        return Err("must not remove the filesystem root".to_string());
     }
     Ok(())
 }
@@ -337,11 +341,21 @@ fn validate_uninstall_unit(unit: &str) -> Result<(), String> {
     if contains_forbidden_shell_metacharacters(unit) {
         return Err("contains forbidden shell metacharacters".to_string());
     }
+    if unit.starts_with('-') {
+        return Err("must not start with `-` (CLI option injection)".to_string());
+    }
+    let first = unit.chars().next().unwrap_or_default();
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return Err("must start with an ASCII letter, digit, or `_`".to_string());
+    }
     if !unit
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | ':'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
     {
         return Err("systemd unit contains unsupported characters".to_string());
+    }
+    if unit.contains("..") {
+        return Err("must not contain `..`".to_string());
     }
     Ok(())
 }
@@ -916,6 +930,89 @@ mod tests {
                 base_catalog(vec![app]).validate().is_ok(),
                 "valid uninstall command `{good}` should be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn normalizes_uninstall_paths_and_rejects_root_and_option_like_units() {
+        #[derive(Debug, Deserialize)]
+        struct Holder {
+            step: UninstallStep,
+        }
+
+        for bad_path in ["///", "/.", "/var/.."] {
+            for (command, kind) in [("rm -rf", "rm_rf"), ("rm -f", "rm_f")] {
+                let string_form = format!("step = {:?}", format!("{command} {bad_path}"));
+                let holder: Holder = toml::from_str(&string_form).unwrap();
+                assert!(
+                    holder.step.validate_for_app("demo").is_err(),
+                    "string path `{bad_path}` should be rejected"
+                );
+
+                let structured_form = format!("step = {{ kind = {kind:?}, path = {bad_path:?} }}");
+                let holder: Holder = toml::from_str(&structured_form).unwrap();
+                assert!(
+                    holder.step.validate_for_app("demo").is_err(),
+                    "structured `{kind}` path `{bad_path}` should be rejected"
+                );
+            }
+        }
+
+        for bad_unit in ["-foo", "--now", "demo..service", ".demo"] {
+            for (command, kind) in [
+                ("systemctl stop", "systemctl_stop"),
+                ("systemctl disable", "systemctl_disable"),
+                ("systemctl disable --now", "systemctl_disable_now"),
+            ] {
+                let string_form = format!("step = {:?}", format!("{command} {bad_unit}"));
+                let holder: Holder = toml::from_str(&string_form).unwrap();
+                assert!(
+                    holder.step.validate_for_app("demo").is_err(),
+                    "string unit `{bad_unit}` should be rejected"
+                );
+
+                let structured_form = format!("step = {{ kind = {kind:?}, unit = {bad_unit:?} }}");
+                let holder: Holder = toml::from_str(&structured_form).unwrap();
+                assert!(
+                    holder.step.validate_for_app("demo").is_err(),
+                    "structured `{kind}` unit `{bad_unit}` should be rejected"
+                );
+            }
+        }
+
+        for path in ["/tmp//./demo", "/tmp//demo"] {
+            for step in [
+                UninstallStep::RmRf {
+                    path: path.to_string(),
+                },
+                UninstallStep::RmF {
+                    path: path.to_string(),
+                },
+            ] {
+                assert!(
+                    step.validate_for_app("demo").is_ok(),
+                    "normalized path `{path}` should be accepted"
+                );
+            }
+        }
+
+        for unit in ["demo.service", "_demo@instance-1.service"] {
+            for step in [
+                UninstallStep::SystemctlStop {
+                    unit: unit.to_string(),
+                },
+                UninstallStep::SystemctlDisable {
+                    unit: unit.to_string(),
+                },
+                UninstallStep::SystemctlDisableNow {
+                    unit: unit.to_string(),
+                },
+            ] {
+                assert!(
+                    step.validate_for_app("demo").is_ok(),
+                    "unit `{unit}` should be accepted"
+                );
+            }
         }
     }
 
