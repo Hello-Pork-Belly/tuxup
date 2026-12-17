@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.0-m3] - 2026-12-18
+
+### Added
+- Completed the interactive terminal interface and application detail workflow.
+- Added non-interactive CLI and MCP integration coverage, plus a verified Linux musl release installer and tagged release workflow.
+
 ## [v0.2.5-m2] - 2026-12-18
 
 ### Added

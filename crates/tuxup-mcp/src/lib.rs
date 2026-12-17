@@ -755,6 +755,62 @@ mod tests {
     }
 
     #[test]
+    fn json_rpc_line_sequence_keeps_schemas_stable_and_exposes_safe_catalog_metadata() {
+        let context = ctx();
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tuxup_list_apps","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tuxup_plan","arguments":{"app":"wordpress","deployment_option":"openlitespeed-lscache"}}}),
+        ];
+        let responses: Vec<Value> = requests
+            .iter()
+            .map(|request| {
+                let line = serde_json::to_string(request).unwrap();
+                let result =
+                    handle_line(&line, &context).expect("request returns JSON-RPC response");
+                assert_eq!(result["jsonrpc"], "2.0");
+                result
+            })
+            .collect();
+        assert_eq!(responses[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 8);
+        let catalog_text = responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let catalog: Value = serde_json::from_str(catalog_text).unwrap();
+        assert_eq!(catalog["categories"].as_array().unwrap().len(), 5);
+        let apps = catalog["apps"].as_array().unwrap();
+        assert!(apps.iter().any(|app| app["guide_url"].is_string()));
+        for category in catalog["categories"].as_array().unwrap() {
+            let id = category["id"].as_str().unwrap();
+            assert!(apps.iter().any(|app| app["category"] == id));
+        }
+        let plan_text = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let plan: Value = serde_json::from_str(plan_text).unwrap();
+        assert_eq!(plan["app_id"], "wordpress");
+        assert!(!plan["steps"].as_array().unwrap().is_empty());
+        for proxy in ["caddy", "nginx", "ols"] {
+            let response = handle_request(
+                &json!({
+                    "jsonrpc":"2.0", "id": 20, "method":"tools/call",
+                    "params":{"name":"tuxup_proxy_plan","arguments":{
+                        "domain":"stream.example.com", "email":"operator@invalid.example",
+                        "upstream":"localhost:8080", "proxy":proxy, "ssl":"acme"
+                    }}
+                }),
+                &context,
+            )
+            .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{proxy}: {response}");
+        }
+        let serialized = serde_json::to_string(&responses).unwrap();
+        assert!(!serialized.contains("PRIVATE_KEY_MATERIAL"));
+    }
+
+    #[test]
     fn status_reports_corrupt_state_file_as_tool_error() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

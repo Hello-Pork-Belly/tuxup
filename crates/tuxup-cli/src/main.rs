@@ -1048,6 +1048,50 @@ mod tests {
     }
 
     #[test]
+    fn noninteractive_command_surface_accepts_all_expected_subcommands_and_flags() {
+        let cases: &[&[&str]] = &[
+            &["--json", "--lang", "zh", "list"],
+            &["--catalog", "catalog.toml", "info", "wordpress"],
+            &[
+                "plan",
+                "wordpress",
+                "--deployment-option",
+                "openlitespeed-lscache",
+            ],
+            &["--yes", "apply", "wordpress", "--dry-run"],
+            &["status"],
+            &["rollback", "wordpress", "--dry-run"],
+            &["harden", "--dry-run"],
+            &["docker", "install", "--dry-run"],
+            &[
+                "proxy",
+                "add",
+                "--domain",
+                "site.example",
+                "--upstream",
+                "localhost:8080",
+                "--proxy",
+                "nginx",
+                "--ssl",
+                "acme",
+                "--dry-run",
+            ],
+            &["backup", "--dry-run"],
+            &[
+                "restore",
+                "--archive",
+                "snapshot.tar.gz",
+                "--sha256",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--dry-run",
+            ],
+        ];
+        for args in cases {
+            assert!(parse(args).command.is_some(), "failed args: {args:?}");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_language() {
         let cli = parse(&["--lang", "fr", "list"]);
         assert!(parse_lang(&cli).is_err());
