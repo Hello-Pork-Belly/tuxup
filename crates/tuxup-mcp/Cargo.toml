@@ -1,0 +1,14 @@
+[package]
+name = "tuxup-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only stdio MCP JSON-RPC server for tuxup"
+
+[dependencies]
+tuxup-core.workspace = true
+tuxup-catalog.workspace = true
+serde.workspace = true
+serde_json.workspace = true

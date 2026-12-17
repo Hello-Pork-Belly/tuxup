@@ -1,0 +1,13 @@
+[package]
+name = "tuxup-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure UI localization for tuxup (English and Chinese)"
+
+[dependencies]
+tuxup-catalog.workspace = true
+serde.workspace = true
+thiserror.workspace = true

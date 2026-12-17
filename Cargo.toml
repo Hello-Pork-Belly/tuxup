@@ -1,9 +1,30 @@
 [workspace]
 resolver = "2"
-members = ["crates/tuxup-cli"]
+members = [
+    "crates/tuxup-core",
+    "crates/tuxup-catalog",
+    "crates/tuxup-i18n",
+    "crates/tuxup-mcp",
+    "crates/tuxup-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.74"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Hello-Pork-Belly/tuxup"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.29"
+crossterm = "0.28"
+
+tuxup-core = { path = "crates/tuxup-core" }
+tuxup-catalog = { path = "crates/tuxup-catalog" }
+tuxup-i18n = { path = "crates/tuxup-i18n" }
+tuxup-mcp = { path = "crates/tuxup-mcp" }
