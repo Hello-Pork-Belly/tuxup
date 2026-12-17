@@ -1,0 +1,11 @@
+[package]
+name = "tuxup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI entrypoint for tuxup"
+
+[[bin]]
+name = "tuxup"
+path = "src/main.rs"
