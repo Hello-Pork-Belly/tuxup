@@ -99,7 +99,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; systemctl reload ssh || true".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet ssh; then systemctl reload ssh; fi".to_string(),
                 "_".to_string(),
                 ssh_conf_str,
                 ssh_conf_bak.clone(),
@@ -159,12 +159,12 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         .with_read_only(),
         Step::new(
             "harden-backup-ufw",
-            "Snapshot /etc/ufw before applying firewall baseline",
+            "Snapshot /etc/ufw and /etc/default/ufw before applying firewall baseline",
             Action::Command {
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "set -eu; bak=\"$1\"; if [ -d /etc/ufw ]; then tar -czf \"$bak\" -C / etc/ufw; else rm -f \"$bak\"; fi".to_string(),
+                    "set -eu; bak=\"$1\"; items=\"\"; for p in etc/ufw etc/default/ufw; do [ -e \"/$p\" ] && items=\"$items $p\"; done; if [ -n \"$items\" ]; then tar -czf \"$bak\" -C / $items; else rm -f \"$bak\"; fi".to_string(),
                     "_".to_string(),
                     ufw_bak.clone(),
                 ],
@@ -176,7 +176,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; bak=\"$1\"; if [ -f \"$bak\" ]; then tar -xzf \"$bak\" -C / && rm -f \"$bak\" && ufw reload || true; fi".to_string(),
+                "set -eu; bak=\"$1\"; if [ -f \"$bak\" ]; then tar -xzf \"$bak\" -C / && rm -f \"$bak\"; if ufw status | grep -q '^Status: active'; then ufw reload; fi; else echo 'missing ufw recovery snapshot' >&2; exit 1; fi".to_string(),
                 "_".to_string(),
                 ufw_bak.clone(),
             ],
@@ -285,24 +285,26 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
     steps.push(
         Step::new(
             "harden-cleanup-ssh-dropin-backup",
-            "Remove temporary sshd drop-in backup",
+            "Remove temporary sshd drop-in backup after verification",
             Action::RemoveFile {
                 path: PathBuf::from(ssh_conf_bak),
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(true),
+        .with_sudo(true)
+        .with_post_verify_cleanup(),
     );
     steps.push(
         Step::new(
             "harden-cleanup-ufw-backup",
-            "Remove temporary UFW backup",
+            "Remove temporary UFW backup after verification",
             Action::RemoveFile {
                 path: PathBuf::from(ufw_bak),
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(true),
+        .with_sudo(true)
+        .with_post_verify_cleanup(),
     );
 
     Ok(Plan::new("harden", "VPS Hardening", steps))

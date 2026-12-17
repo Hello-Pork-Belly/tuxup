@@ -344,12 +344,13 @@ pub fn build_compose_plan_with_installed(
             IdempotencyCheck::Always,
         )
         .with_rollback(Action::Command {
-            program: "docker".to_string(),
+            program: "sh".to_string(),
             args: vec![
-                "compose".to_string(),
-                "-f".to_string(),
+                "-c".to_string(),
+                "set -eu; f=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then cp -p \"$bak\" \"$f\" && docker compose -f \"$f\" up -d; else docker compose -f \"$f\" down; fi".to_string(),
+                "_".to_string(),
                 compose_file_str,
-                "down".to_string(),
+                compose_bak_str.clone(),
             ],
             sudo: app.sudo,
         })
@@ -388,13 +389,17 @@ pub fn build_compose_plan_with_installed(
     steps.push(
         Step::new(
             format!("compose-cleanup-backup-{}", app.id),
-            format!("Remove temporary Compose backup for {}", app.name),
+            format!(
+                "Remove temporary Compose backup for {} after verification",
+                app.name
+            ),
             Action::RemoveFile {
                 path: std::path::PathBuf::from(compose_bak_str),
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(app.sudo),
+        .with_sudo(app.sudo)
+        .with_post_verify_cleanup(),
     );
 
     Ok(Plan::new(app.id.clone(), app.name.clone(), steps))

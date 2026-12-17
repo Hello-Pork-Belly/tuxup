@@ -188,6 +188,8 @@ pub struct Step {
     pub rollback: Option<Action>,
     #[serde(default)]
     pub retry: Option<VerifyRetry>,
+    #[serde(default)]
+    pub post_verify_cleanup: bool,
 }
 
 impl Step {
@@ -208,7 +210,13 @@ impl Step {
             idempotency,
             rollback: None,
             retry: None,
+            post_verify_cleanup: false,
         }
+    }
+
+    pub fn with_post_verify_cleanup(mut self) -> Self {
+        self.post_verify_cleanup = true;
+        self
     }
 
     pub fn with_rollback(mut self, rollback: Action) -> Self {

@@ -108,8 +108,14 @@ pub fn build_restore_plan(
 
     let archive_str = archive.display().to_string();
     let target_str = target_dir.display().to_string();
-    let pre_restore_archive = format!("{archive_str}.pre-restore.tar.gz");
-    let pre_restore_path = PathBuf::from(&pre_restore_archive);
+    let stage_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let pre_restore_path =
+        std::env::temp_dir().join(format!("tuxup-pre-restore-{stage_name}.tar.gz"));
+    let pre_restore_archive = pre_restore_path.display().to_string();
+    let empty_marker = format!("{pre_restore_archive}.empty");
 
     let steps = vec![
         Step::new(
@@ -131,15 +137,16 @@ pub fn build_restore_plan(
         .with_read_only(),
         Step::new(
             "restore-stage-previous",
-            "Stage managed snapshot directories for atomic rollback",
+            "Stage managed snapshot directories outside target trees for atomic rollback",
             Action::Command {
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "set -eu; tgt=\"$1\"; stg=\"$2\"; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$stg\"; fi".to_string(),
+                    "set -eu; tgt=\"$1\"; stg=\"$2\"; emp=\"$3\"; rm -f \"$stg\" \"$emp\"; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$emp\"; fi".to_string(),
                     "_".to_string(),
                     target_str.clone(),
                     pre_restore_archive.clone(),
+                    empty_marker.clone(),
                 ],
                 sudo: true,
             },
@@ -149,10 +156,11 @@ pub fn build_restore_plan(
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; tgt=\"$1\"; stg=\"$2\"; rm -rf \"$tgt/var/lib/tuxup\" \"$tgt/etc/caddy\" \"$tgt/opt/tuxup\"; if [ -s \"$stg\" ]; then tar -xzf \"$stg\" -C \"$tgt\"; fi; rm -f \"$stg\"".to_string(),
+                "set -eu; tgt=\"$1\"; stg=\"$2\"; emp=\"$3\"; if [ -f \"$stg\" ]; then rm -rf \"$tgt/var/lib/tuxup\" \"$tgt/etc/caddy\" \"$tgt/opt/tuxup\"; tar -xzf \"$stg\" -C \"$tgt\"; rm -f \"$stg\"; elif [ -f \"$emp\" ]; then rm -rf \"$tgt/var/lib/tuxup\" \"$tgt/etc/caddy\" \"$tgt/opt/tuxup\"; rm -f \"$emp\"; else echo 'missing restore recovery snapshot' >&2; exit 1; fi".to_string(),
                 "_".to_string(),
                 target_str.clone(),
-                pre_restore_archive,
+                pre_restore_archive.clone(),
+                empty_marker.clone(),
             ],
             sudo: true,
         }),
@@ -173,13 +181,15 @@ pub fn build_restore_plan(
         ),
         Step::new(
             "restore-cleanup-staging",
-            "Remove temporary pre-restore staging archive",
-            Action::RemoveFile {
-                path: pre_restore_path,
+            "Remove temporary pre-restore staging archive after verification",
+            Action::Command {
+                program: "rm".to_string(),
+                args: vec!["-f".to_string(), pre_restore_archive, empty_marker],
+                sudo: true,
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(true),
+        .with_post_verify_cleanup(),
     ];
 
     Ok(Plan::new("restore", "Restore Snapshot", steps))

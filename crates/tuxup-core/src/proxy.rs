@@ -202,22 +202,24 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
         .with_verify_retry(VerifyRetry::new(500, 2)),
         Step::new(
             format!("proxy-cleanup-backup-{}", site.domain),
-            format!("Remove temporary Caddy backup for {}", site.domain),
+            format!("Remove temporary Caddy backup for {} after verification", site.domain),
             Action::RemoveFile {
                 path: PathBuf::from(backup_path_str),
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(true),
+        .with_sudo(true)
+        .with_post_verify_cleanup(),
         Step::new(
             "proxy-cleanup-main-caddyfile-backup",
-            "Remove temporary main Caddyfile backup",
+            "Remove temporary main Caddyfile backup after verification",
             Action::RemoveFile {
                 path: PathBuf::from(main_caddyfile_bak),
             },
             IdempotencyCheck::Always,
         )
-        .with_sudo(true),
+        .with_sudo(true)
+        .with_post_verify_cleanup(),
     ];
 
     Ok(Plan::new(
