@@ -111,15 +111,30 @@ pub fn build_restore_plan(
     let target_str = target_dir.display().to_string();
     static RESTORE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pre_restore_dir =
-        std::env::temp_dir().join(format!("tuxup-pre-restore-{}-{seq}", std::process::id()));
+    let ts_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base_temp = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let canon_target = target_dir
+        .canonicalize()
+        .unwrap_or_else(|_| target_dir.to_path_buf());
+    let pre_restore_dir = base_temp.join(format!(
+        "tuxup-pre-restore-{}-{ts_nanos}-{seq}",
+        std::process::id()
+    ));
     for managed in ["var/lib/tuxup", "etc/caddy", "opt/tuxup"] {
-        let managed_path = target_dir.join(managed);
-        if pre_restore_dir.starts_with(&managed_path) {
+        let managed_path = canon_target.join(managed);
+        let resolved_managed = managed_path.canonicalize().unwrap_or(managed_path);
+        if pre_restore_dir.starts_with(&resolved_managed)
+            || base_temp.starts_with(&resolved_managed)
+        {
             return Err(CoreError::State(format!(
                 "recovery directory {} must reside outside managed target {}",
                 pre_restore_dir.display(),
-                managed_path.display()
+                resolved_managed.display()
             )));
         }
     }
@@ -150,12 +165,12 @@ pub fn build_restore_plan(
         .with_read_only(),
         Step::new(
             "restore-stage-previous",
-            "Stage managed snapshot directories in isolated recovery directory",
+            "Stage managed snapshot directories in exclusive isolated recovery directory",
             Action::Command {
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "set -eu; tgt=\"$1\"; rdir=\"$2\"; stg=\"$3\"; emp=\"$4\"; mkdir -p \"$rdir\"; chmod 0700 \"$rdir\"; rm -f \"$stg\" \"$emp\"; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$emp\"; fi".to_string(),
+                    "set -eu; tgt=\"$1\"; rdir=\"$2\"; stg=\"$3\"; emp=\"$4\"; umask 077; mkdir \"$rdir\"; chmod 0700 \"$rdir\"; rreal=\"$(cd -P \"$rdir\" && pwd -P)\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do if [ -e \"$tgt/$d\" ]; then dreal=\"$(cd -P \"$tgt/$d\" 2>/dev/null && pwd -P || true)\"; case \"$rreal\" in \"$dreal\"|\"$dreal\"/*) if [ -n \"$dreal\" ]; then echo 'recovery dir inside managed target' >&2; exit 1; fi;; esac; fi; done; dirs=\"\"; for d in var/lib/tuxup etc/caddy opt/tuxup; do [ -e \"$tgt/$d\" ] && dirs=\"$dirs $d\"; done; if [ -n \"$dirs\" ]; then tar -czf \"$stg\" -C \"$tgt\" $dirs; else : > \"$emp\"; fi".to_string(),
                     "_".to_string(),
                     target_str.clone(),
                     pre_restore_dir_str.clone(),

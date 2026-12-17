@@ -176,7 +176,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; bak=\"$1\"; if [ ! -f \"$bak\" ]; then echo 'missing ufw recovery snapshot' >&2; exit 1; fi; tar -xzf \"$bak\" -C /; if ufw status | grep -q '^Status: active'; then ufw reload; fi; rm -f \"$bak\"".to_string(),
+                "set -eu; bak=\"$1\"; if [ ! -f \"$bak\" ]; then echo 'missing ufw recovery snapshot' >&2; exit 1; fi; tar -xzf \"$bak\" -C /; ufw_out=\"$(ufw status)\"; if printf '%s\\n' \"$ufw_out\" | grep -q '^Status: active'; then ufw reload; fi; rm -f \"$bak\"".to_string(),
                 "_".to_string(),
                 ufw_bak.clone(),
             ],

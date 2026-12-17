@@ -1298,5 +1298,12 @@ exit 1
         let r_ok = apply(&plan, &mut ok_exec, &supported_gate()).unwrap();
         assert_eq!(r_ok.status, ApplyStatus::Applied);
         assert!(r_ok.executed.contains(&"cleanup-backup".to_string()));
+
+        let mut cleanup_fail_exec = MockExecutor::new().fail_on("cleanup-backup");
+        cleanup_fail_exec.mark_satisfied("verify-probe");
+        let r_cleanup_fail = apply(&plan, &mut cleanup_fail_exec, &supported_gate()).unwrap();
+        assert_eq!(r_cleanup_fail.status, ApplyStatus::Applied);
+        assert_eq!(r_cleanup_fail.rollback_errors.len(), 1);
+        assert_eq!(r_cleanup_fail.rollback_errors[0].step_id, "cleanup-backup");
     }
 }
