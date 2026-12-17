@@ -25,6 +25,8 @@ pub fn build_plan(app: &App) -> Plan {
         app.id.clone(),
         "--restart".to_string(),
         "unless-stopped".to_string(),
+        "--memory".to_string(),
+        format!("{}m", app.ram_mib),
         "--label".to_string(),
         "managed-by=tuxup".to_string(),
         "--label".to_string(),
@@ -414,7 +416,7 @@ mod m2_tests {
     };
 
     #[test]
-    fn all_four_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
+    fn all_five_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
         let catalog = load_builtin().unwrap();
         assert!(catalog.apps.len() >= 13);
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
@@ -458,6 +460,7 @@ mod m2_tests {
             domain: "notes.example.com".to_string(),
             email: "admin@example.com".to_string(),
             upstream: "localhost:8080".to_string(),
+            guide_url: None,
         };
         let plan = build_compose_plan(
             wp,

@@ -12,6 +12,8 @@ pub struct ProxySiteConfig {
     pub domain: String,
     pub email: String,
     pub upstream: String,
+    #[serde(default)]
+    pub guide_url: Option<String>,
 }
 
 fn has_unsafe_caddy_chars(s: &str) -> bool {
@@ -39,6 +41,11 @@ impl ProxySiteConfig {
         let e = self.email.trim();
         if e.is_empty() || !e.contains('@') || has_unsafe_caddy_chars(e) {
             return Err(CoreError::State(format!("invalid email: {e}")));
+        }
+        if let Some(url) = &self.guide_url {
+            if !url.starts_with("https://") || url.chars().any(char::is_control) {
+                return Err(CoreError::State("guide_url must use https://".to_string()));
+            }
         }
         let u = self.upstream.trim();
         if u.is_empty() || has_unsafe_caddy_chars(u) {
@@ -235,6 +242,7 @@ pub fn build_proxy_remove_plan(domain: &str) -> Result<Plan, CoreError> {
         domain: domain.to_string(),
         email: "admin@example.com".to_string(),
         upstream: "localhost:8080".to_string(),
+        guide_url: None,
     };
     dummy.validate()?;
     let path = dummy.site_path();
@@ -277,6 +285,7 @@ mod tests {
             domain: "not a domain".to_string(),
             email: "ops@example.com".to_string(),
             upstream: "localhost:8080".to_string(),
+            guide_url: None,
         };
         assert!(build_proxy_site_plan(&bad_domain).is_err());
 
@@ -284,6 +293,7 @@ mod tests {
             domain: "app.example.com".to_string(),
             email: "ops@example.com".to_string(),
             upstream: "localhost:8080\n}".to_string(),
+            guide_url: None,
         };
         assert!(build_proxy_site_plan(&bad_upstream).is_err());
     }
@@ -294,6 +304,7 @@ mod tests {
             domain: "app.example.com".to_string(),
             email: "ops@example.com".to_string(),
             upstream: "localhost:8080".to_string(),
+            guide_url: None,
         };
         let plan = build_proxy_site_plan(&site).unwrap();
         let mut exec = MockExecutor::new().fail_on("proxy-validate-app.example.com");

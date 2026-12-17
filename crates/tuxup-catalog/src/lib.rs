@@ -37,18 +37,26 @@ mod tests {
     use super::*;
     use tuxup_core::{Action, IdempotencyCheck, StepReversibility};
 
-    const REQUIRED_APPS: [(&str, &str); 13] = [
+    const REQUIRED_APPS: [(&str, &str); 21] = [
         ("tailscale", "networking-access"),
         ("wg-easy", "networking-access"),
         ("cloudflared", "networking-access"),
-        ("wordpress", "web-sites"),
-        ("caddy", "web-sites"),
-        ("vaultwarden", "web-sites"),
-        ("uptime-kuma", "ops-automation"),
-        ("beszel", "ops-automation"),
-        ("dozzle", "ops-automation"),
-        ("n8n", "ops-automation"),
-        ("homepage", "ops-automation"),
+        ("wordpress", "web-publishing"),
+        ("vaultwarden", "web-publishing"),
+        ("uptime-kuma", "ops-security"),
+        ("beszel", "ops-security"),
+        ("dozzle", "ops-security"),
+        ("n8n", "automation"),
+        ("homepage", "ops-security"),
+        ("headscale", "networking-access"),
+        ("frp", "networking-access"),
+        ("halo", "web-publishing"),
+        ("ghost", "web-publishing"),
+        ("static-site", "web-publishing"),
+        ("plex", "media-cloud"),
+        ("emby", "media-cloud"),
+        ("audiobookshelf", "media-cloud"),
+        ("dockge", "ops-security"),
         ("navidrome", "media-cloud"),
         ("filebrowser", "media-cloud"),
     ];
@@ -61,16 +69,17 @@ mod tests {
     }
 
     #[test]
-    fn builtin_has_four_categories() {
+    fn builtin_has_five_categories() {
         let catalog = builtin();
         let ids: Vec<&str> = catalog.categories.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
             vec![
                 "networking-access",
-                "web-sites",
-                "ops-automation",
-                "media-cloud"
+                "web-publishing",
+                "ops-security",
+                "media-cloud",
+                "automation"
             ]
         );
         for category in &catalog.categories {
@@ -90,12 +99,20 @@ mod tests {
                 .app(id)
                 .unwrap_or_else(|| panic!("missing required app {id}"));
             assert_eq!(app.category, category, "wrong category for {id}");
-            assert!(!app.optional, "{id} must be a core entry");
+            if id == "halo" {
+                assert!(
+                    app.optional,
+                    "{id} must prompt before exceeding baseline RAM"
+                );
+            } else {
+                assert!(!app.optional, "{id} must be a core entry");
+            }
             assert!(
                 !app.uninstall.is_empty(),
                 "{id} must declare uninstall actions"
             );
-            assert!(app.ram_mib > 0 && app.ram_mib <= MIN_HOST_RAM_MIB);
+            assert!(app.ram_mib > 0);
+            assert!(app.optional || app.ram_mib <= MIN_HOST_RAM_MIB);
         }
     }
 
@@ -130,6 +147,28 @@ mod tests {
                 plans::plan_for(&catalog, &app.id).unwrap().id,
                 format!("plan-{}", app.id)
             );
+        }
+    }
+
+    #[test]
+    fn direct_play_media_apps_recommend_direct_play_and_bound_memory() {
+        let catalog = builtin();
+        for id in ["jellyfin", "plex", "emby"] {
+            let app = catalog.app(id).unwrap();
+            assert!(app
+                .ram_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Direct Play"));
+            let install = build_plan(app)
+                .steps
+                .into_iter()
+                .find(|step| step.id == format!("install-{id}"))
+                .unwrap();
+            assert!(install
+                .action
+                .to_string()
+                .contains(&format!("--memory {}m", app.ram_mib)));
         }
     }
 
@@ -170,6 +209,7 @@ mod tests {
                     let joined = args.join(" ");
                     assert!(joined.contains("--label managed-by=tuxup"));
                     assert!(joined.contains(&format!("tuxup.app={}", app.id)));
+                    assert!(joined.contains(&format!("--memory {}m", app.ram_mib)));
                 }
                 other => panic!("unexpected install action: {other:?}"),
             }
@@ -363,7 +403,7 @@ mod tests {
 
     #[test]
     fn uninstall_plan_rejects_nonconforming_docker_rm_commands() {
-        let mut app = builtin().app("caddy").unwrap().clone();
+        let mut app = builtin().app("wordpress").unwrap().clone();
         app.uninstall = vec![UninstallStep::DockerRmForce {
             target: "other".to_string(),
         }];
@@ -375,7 +415,7 @@ mod tests {
 
     #[test]
     fn empty_uninstall_actions_are_rejected() {
-        let mut app = builtin().app("caddy").unwrap().clone();
+        let mut app = builtin().app("wordpress").unwrap().clone();
         app.uninstall.clear();
         assert!(matches!(
             build_uninstall_plan(&app),

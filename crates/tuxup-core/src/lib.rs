@@ -11,6 +11,7 @@ pub mod harden;
 pub mod os;
 pub mod plan;
 pub mod proxy;
+pub mod proxy_engine;
 pub mod state;
 pub mod transaction;
 
@@ -25,6 +26,10 @@ pub use harden::{build_harden_plan, HardenConfig};
 pub use os::{detect_current, ExecutionGate, OsInfo, SupportedOs};
 pub use plan::{ChangePreview, Plan, StepPreview};
 pub use proxy::{build_proxy_remove_plan, build_proxy_site_plan, ProxySiteConfig};
+pub use proxy_engine::{
+    build_proxy_engine_plan, ensure_engine_compatible, validate_cloudflare_pem, ProxyEngine,
+    ProxyEngineConfig, SslMode,
+};
 pub use state::{InstalledApp, StateFile, StateLock};
 pub use transaction::{
     apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, RollbackStatus,

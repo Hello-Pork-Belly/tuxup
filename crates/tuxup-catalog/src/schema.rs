@@ -532,10 +532,14 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub guide_url: Option<String>,
     pub category: String,
     pub ram_mib: u32,
     #[serde(default)]
     pub ram_note: Option<String>,
+    #[serde(default)]
+    pub deployment_options: Vec<String>,
     pub supported_os: Vec<String>,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
@@ -633,6 +637,22 @@ impl Catalog {
             if app.description.trim().is_empty() {
                 errors.push(format!("app `{}` must have a description", app.id));
             }
+            if let Some(url) = &app.guide_url {
+                let host = url
+                    .strip_prefix("https://")
+                    .and_then(|rest| rest.split(['/', '?', '#']).next())
+                    .unwrap_or_default();
+                if host.is_empty()
+                    || host.contains(' ')
+                    || !url.starts_with("https://")
+                    || url.chars().any(char::is_control)
+                {
+                    errors.push(format!(
+                        "app `{}` guide_url must be a valid https:// URL",
+                        app.id
+                    ));
+                }
+            }
             if app.image.trim().is_empty() {
                 errors.push(format!("app `{}` must declare an image", app.id));
             }
@@ -642,13 +662,20 @@ impl Catalog {
                     app.id, app.category
                 ));
             }
+            if app
+                .deployment_options
+                .iter()
+                .any(|option| option.trim().is_empty())
+            {
+                errors.push(format!("app `{}` has an empty deployment option", app.id));
+            }
             if app.ram_mib < MIN_APP_RAM_MIB {
                 errors.push(format!(
                     "app `{}` ram_mib {} is below the {} MiB minimum",
                     app.id, app.ram_mib, MIN_APP_RAM_MIB
                 ));
             }
-            if app.ram_mib > MIN_HOST_RAM_MIB {
+            if !app.optional && app.ram_mib > MIN_HOST_RAM_MIB {
                 errors.push(format!(
                     "app `{}` ram_mib {} exceeds the {} MiB (2 GiB) baseline",
                     app.id, app.ram_mib, MIN_HOST_RAM_MIB
@@ -811,9 +838,11 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             description: "test app".to_string(),
+            guide_url: None,
             category: category.to_string(),
             ram_mib: 128,
             ram_note: None,
+            deployment_options: Vec::new(),
             supported_os: vec!["debian-12".to_string()],
             ports: vec![PortMapping::new(8080, 8080)],
             volumes: vec!["/tmp/a:/data".to_string()],
@@ -841,6 +870,18 @@ mod tests {
             }],
             apps,
         }
+    }
+
+    #[test]
+    fn guide_url_requires_https_and_a_host() {
+        for invalid in ["http://example.com", "https://", "https://bad host/path"] {
+            let mut app = base_app("demo", "web");
+            app.guide_url = Some(invalid.to_string());
+            assert!(base_catalog(vec![app]).validate().is_err());
+        }
+        let mut app = base_app("demo", "web");
+        app.guide_url = Some("https://example.com/guide".to_string());
+        assert!(base_catalog(vec![app]).validate().is_ok());
     }
 
     #[test]
