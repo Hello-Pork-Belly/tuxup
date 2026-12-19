@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.3.1-m3] - 2026-12-19
+
+### Added
+- Added a checksums GitHub Actions job that publishes a `tuxup-checksums` artifact containing `SHA256SUMS` on manual dispatches and `v*` tags; stable-release gating prevents pre-release and milestone tags from publishing a public release.
+
 ## [v0.3.0-m3] - 2026-12-18
 
 ### Added
