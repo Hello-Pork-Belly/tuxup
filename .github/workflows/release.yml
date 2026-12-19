@@ -43,8 +43,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: tuxup-x86_64
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuxup-aarch64
+          path: dist
       - name: Generate and verify SHA256SUMS
         run: |
           cd dist
@@ -55,7 +59,7 @@ jobs:
           name: tuxup-checksums
           path: dist/SHA256SUMS
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') && !contains(github.ref, '+') # Hyphenated tags are treated as pre-releases by convention.
     needs: checksums
     runs-on: ubuntu-latest
     permissions:
@@ -63,8 +67,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: tuxup-x86_64
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuxup-aarch64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: tuxup-checksums
+          path: dist
       - name: Verify SHA256SUMS
         run: cd dist && sha256sum -c SHA256SUMS
       - uses: softprops/action-gh-release@v2
