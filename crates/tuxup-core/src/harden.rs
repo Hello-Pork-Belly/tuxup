@@ -47,8 +47,8 @@ impl HardenConfig {
 /// Build the anti-lockout, idempotent VPS hardening transaction plan.
 ///
 /// Order: verify valid public keys -> write sshd drop-in -> `sshd -t` ->
-/// reload `ssh` + verify active -> configure UFW (always ensuring SSH port rule) ->
-/// fail2ban & unattended-upgrades.
+/// reload `ssh` or restart socket-activated `ssh.socket` + verify active ->
+/// configure UFW (always ensuring SSH port rule) -> fail2ban & unattended-upgrades.
 pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan, CoreError> {
     config.validate()?;
     let _os_id = os.id();
@@ -99,7 +99,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet ssh; then systemctl reload ssh; fi".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; fi".to_string(),
                 "_".to_string(),
                 ssh_conf_str,
                 ssh_conf_bak.clone(),
@@ -123,8 +123,11 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             "harden-sshd-preflight",
             "Validate sshd configuration with sshd -t before reload",
             Action::Command {
-                program: "sshd".to_string(),
-                args: vec!["-t".to_string()],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "install -d -m 0755 -o root -g root /run/sshd && $(command -v sshd || echo /usr/sbin/sshd) -t".to_string(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -132,10 +135,13 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
         .with_read_only(),
         Step::new(
             "harden-reload-sshd",
-            "Reload sshd before enabling firewall",
+            "Reload ssh or restart its socket before enabling firewall",
             Action::Command {
-                program: "systemctl".to_string(),
-                args: vec!["reload".to_string(), "ssh".to_string()],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; else exit 1; fi".to_string(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -148,7 +154,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "systemctl is-active --quiet ssh && ss -Htanl \"sport = :$1\" | grep -q LISTEN".to_string(),
+                    "(systemctl is-active --quiet ssh || systemctl is-active --quiet ssh.socket) && ss -Htln \"sport = :$1\" | grep -q .".to_string(),
                     "_".to_string(),
                     config.ssh_port.to_string(),
                 ],
@@ -157,6 +163,25 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             IdempotencyCheck::Always,
         )
         .with_read_only(),
+        Step::new(
+            "harden-install-ufw",
+            "Install UFW when it is not already available",
+            Action::Command {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y ufw".to_string(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "command -v ufw >/dev/null 2>&1".to_string(),
+                ],
+            },
+        ),
         Step::new(
             "harden-backup-ufw",
             "Snapshot /etc/ufw and /etc/default/ufw before applying firewall baseline",
@@ -176,7 +201,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; bak=\"$1\"; if [ ! -f \"$bak\" ]; then echo 'missing ufw recovery snapshot' >&2; exit 1; fi; tar -xzf \"$bak\" -C /; ufw_out=\"$(ufw status)\"; if printf '%s\\n' \"$ufw_out\" | grep -q '^Status: active'; then ufw reload; fi; rm -f \"$bak\"".to_string(),
+                "set -eu; bak=\"$1\"; if [ ! -f \"$bak\" ]; then exit 0; fi; tar -xzf \"$bak\" -C /; ufw_out=\"$(ufw status)\"; if printf '%s\\n' \"$ufw_out\" | grep -q '^Status: active'; then ufw reload; fi; rm -f \"$bak\"".to_string(),
                 "_".to_string(),
                 ufw_bak.clone(),
             ],
@@ -238,7 +263,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                     program: "sh".to_string(),
                     args: vec![
                         "-c".to_string(),
-                        "apt-get install -y fail2ban && systemctl enable --now fail2ban"
+                        "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban && systemctl enable --now fail2ban"
                             .to_string(),
                     ],
                     sudo: true,
@@ -272,7 +297,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "apt-get install -y unattended-upgrades && dpkg-reconfigure -f noninteractive unattended-upgrades".to_string(),
+                    "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades && DEBIAN_FRONTEND=noninteractive dpkg-reconfigure -f noninteractive unattended-upgrades".to_string(),
                 ],
                 sudo: true,
             },
@@ -316,6 +341,121 @@ mod tests {
     use crate::executor::MockExecutor;
     use crate::os::ExecutionGate;
     use crate::transaction::{apply, preview, rollback, ApplyStatus};
+
+    fn action_text(action: &Action) -> (&str, &str) {
+        match action {
+            Action::Command { program, args, .. } => {
+                let text = args
+                    .iter()
+                    .position(|arg| arg == "-c")
+                    .and_then(|index| args.get(index + 1))
+                    .map(String::as_str)
+                    .or_else(|| args.first().map(String::as_str))
+                    .unwrap_or("");
+                (program, text)
+            }
+            other => panic!("expected command action, got {other:?}"),
+        }
+    }
+
+    fn command_text(step: &Step) -> (&str, &str) {
+        action_text(&step.action)
+    }
+
+    #[test]
+    fn sshd_preflight_and_verification_are_socket_compatible() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/root/.ssh/authorized_keys"),
+            SupportedOs::DebianBookworm,
+        )
+        .unwrap();
+        let preflight = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-sshd-preflight")
+            .unwrap();
+        let (_, preflight_text) = command_text(preflight);
+        assert!(preflight_text.contains("install -d -m 0755 -o root -g root /run/sshd"));
+        assert!(preflight_text.contains("$(command -v sshd || echo /usr/sbin/sshd) -t"));
+
+        let verify = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-verify-sshd-active")
+            .unwrap();
+        let (_, verify_text) = command_text(verify);
+        assert!(verify_text.contains("ss -Htln"));
+        assert!(verify_text.contains("grep -q ."));
+        assert!(verify_text.contains("ssh.socket"));
+        assert!(!verify_text.contains("-Htanl"));
+        assert!(!verify_text.contains("grep -q LISTEN"));
+    }
+
+    #[test]
+    fn sshd_reload_supports_service_and_socket_for_forward_and_rollback() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/root/.ssh/authorized_keys"),
+            SupportedOs::UbuntuNoble,
+        )
+        .unwrap();
+        let reload = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-reload-sshd")
+            .unwrap();
+        let (_, forward) = command_text(reload);
+        assert!(forward.contains("systemctl reload ssh"));
+        assert!(forward.contains("systemctl restart ssh.socket"));
+        let rollback_step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-backup-ssh-dropin")
+            .unwrap();
+        let (_, rollback) = action_text(rollback_step.rollback.as_ref().unwrap());
+        assert!(rollback.contains("systemctl reload ssh"));
+        assert!(rollback.contains("systemctl restart ssh.socket"));
+    }
+
+    #[test]
+    fn ufw_install_precedes_backup_and_apt_steps_are_noninteractive() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/root/.ssh/authorized_keys"),
+            SupportedOs::DebianBookworm,
+        )
+        .unwrap();
+        let install_index = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "harden-install-ufw")
+            .unwrap();
+        let backup_index = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "harden-backup-ufw")
+            .unwrap();
+        assert!(install_index < backup_index);
+
+        let install = &plan.steps[install_index];
+        let (_, install_text) = command_text(install);
+        assert!(install_text.contains("DEBIAN_FRONTEND=noninteractive apt-get update -qq"));
+        assert!(install_text.contains("DEBIAN_FRONTEND=noninteractive apt-get install -y ufw"));
+        assert!(matches!(
+            &install.idempotency,
+            IdempotencyCheck::CommandSucceeds { program, args }
+                if program == "sh" && args.iter().any(|arg| arg == "command -v ufw >/dev/null 2>&1")
+        ));
+
+        let backup = &plan.steps[backup_index];
+        let rollback = backup.rollback.as_ref().unwrap();
+        let (_, rollback_text) = action_text(rollback);
+        assert!(rollback_text.contains("if [ ! -f \"$bak\" ]; then exit 0; fi"));
+        for id in ["harden-fail2ban", "harden-unattended-upgrades"] {
+            let step = plan.steps.iter().find(|step| step.id == id).unwrap();
+            let (_, text) = command_text(step);
+            assert!(text.contains("DEBIAN_FRONTEND=noninteractive"), "{id}");
+            assert!(text.contains("apt-get update -qq"), "{id}");
+        }
+    }
 
     #[test]
     fn harden_rejects_zero_port() {

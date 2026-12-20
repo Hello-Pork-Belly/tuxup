@@ -90,8 +90,8 @@ enum Commands {
         #[arg(long, default_value_t = 22)]
         ssh_port: u16,
         /// Path to authorized_keys file checked before modifying sshd
-        #[arg(long, default_value = "/root/.ssh/authorized_keys")]
-        authorized_keys: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        authorized_keys: Option<PathBuf>,
         /// Show what would happen without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -240,6 +240,14 @@ fn run_with_executor(
                     detect_current().map_err(|e| e.to_string())
                 }
             })?;
+            let sudo_user = std::env::var("SUDO_USER").ok();
+            let authorized_keys = resolve_authorized_keys_path(
+                authorized_keys,
+                sudo_user.clone(),
+                sudo_user_home(sudo_user.as_deref()),
+                std::env::var_os("HOME").map(PathBuf::from),
+                |path| path.is_file(),
+            );
             let cfg = HardenConfig::new(ssh_port, authorized_keys);
             let plan = build_harden_plan(&cfg, os).map_err(|e| e.to_string())?;
             execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
@@ -423,6 +431,46 @@ fn execute_plan(
             .unwrap_or_else(|| "execution failed and was rolled back".to_string()));
     }
     Ok(())
+}
+
+fn resolve_authorized_keys_path(
+    explicit: Option<PathBuf>,
+    sudo_user: Option<String>,
+    sudo_home: Option<PathBuf>,
+    env_home: Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+
+    let mut candidates = Vec::new();
+    if sudo_user
+        .as_deref()
+        .is_some_and(|user| !user.is_empty() && user != "root")
+    {
+        if let Some(home) = sudo_home {
+            candidates.push(home.join(".ssh/authorized_keys"));
+        }
+    }
+    if let Some(home) = env_home {
+        candidates.push(home.join(".ssh/authorized_keys"));
+    }
+    candidates.push(PathBuf::from("/root/.ssh/authorized_keys"));
+
+    candidates
+        .into_iter()
+        .find(|path| exists(path))
+        .unwrap_or_else(|| PathBuf::from("/root/.ssh/authorized_keys"))
+}
+
+fn sudo_user_home(sudo_user: Option<&str>) -> Option<PathBuf> {
+    let user = sudo_user.filter(|user| !user.is_empty() && *user != "root")?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == user).then(|| fields.nth(4).map(PathBuf::from))?
+    })
 }
 
 fn proxy_engine_from_plan_app_id(app_id: &str) -> Option<ProxyEngine> {
@@ -984,6 +1032,55 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("tuxup").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn authorized_keys_explicit_path_wins_without_filesystem_checks() {
+        let explicit = PathBuf::from("/custom/keys");
+        let result = resolve_authorized_keys_path(
+            Some(explicit.clone()),
+            Some("operator".into()),
+            Some(PathBuf::from("/home/operator")),
+            Some(PathBuf::from("/home/other")),
+            |_| false,
+        );
+        assert_eq!(result, explicit);
+    }
+
+    #[test]
+    fn authorized_keys_prefers_existing_sudo_user_path() {
+        let sudo_keys = PathBuf::from("/home/operator/.ssh/authorized_keys");
+        let result = resolve_authorized_keys_path(
+            None,
+            Some("operator".into()),
+            Some(PathBuf::from("/home/operator")),
+            Some(PathBuf::from("/root")),
+            |path| path == sudo_keys,
+        );
+        assert_eq!(result, sudo_keys);
+    }
+
+    #[test]
+    fn authorized_keys_uses_home_then_root_fallback() {
+        let home_keys = PathBuf::from("/home/local/.ssh/authorized_keys");
+        let home_result = resolve_authorized_keys_path(
+            None,
+            None,
+            None,
+            Some(PathBuf::from("/home/local")),
+            |path| path == home_keys,
+        );
+        assert_eq!(home_result, home_keys);
+
+        let root_keys = PathBuf::from("/root/.ssh/authorized_keys");
+        let fallback = resolve_authorized_keys_path(
+            None,
+            Some("operator".into()),
+            Some(PathBuf::from("/home/operator")),
+            Some(PathBuf::from("/home/local")),
+            |_| false,
+        );
+        assert_eq!(fallback, root_keys);
     }
 
     #[test]
