@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.3.2-m3] - 2026-12-21
+
+### Fixed
+- Improved SSH hardening compatibility with socket-activated systems and ensured preflight prepares the runtime directory and resolves the daemon path.
+- Added non-interactive UFW bootstrap and refreshed package metadata before security package installation.
+- Improved default authorized-keys path resolution while preserving explicit path selection.
+
 ## [v0.3.1-m3] - 2026-12-19
 
 ### Added
