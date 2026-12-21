@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::{Action, IdempotencyCheck, Step, VerifyRetry};
+use crate::action::{Action, IdempotencyCheck, Step};
 use crate::error::CoreError;
 use crate::os::SupportedOs;
 use crate::plan::Plan;
@@ -99,7 +99,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; fi".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet sshd; then systemctl reload sshd; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; else exit 1; fi".to_string(),
                 "_".to_string(),
                 ssh_conf_str,
                 ssh_conf_bak.clone(),
@@ -140,13 +140,12 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; else exit 1; fi".to_string(),
+                    "if systemctl is-active --quiet ssh; then systemctl reload ssh; elif systemctl is-active --quiet sshd; then systemctl reload sshd; elif systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; else exit 1; fi".to_string(),
                 ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
-        )
-        .with_verify_retry(VerifyRetry::new(500, 2)),
+        ),
         Step::new(
             "harden-verify-sshd-active",
             format!("Confirm sshd is active and listening on port {}", config.ssh_port),
@@ -154,7 +153,7 @@ pub fn build_harden_plan(config: &HardenConfig, os: SupportedOs) -> Result<Plan,
                 program: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
-                    "(systemctl is-active --quiet ssh || systemctl is-active --quiet ssh.socket) && ss -Htln \"sport = :$1\" | grep -q .".to_string(),
+                    "set +e; port=$1; i=1; while [ \"$i\" -le 5 ]; do if systemctl is-active --quiet ssh; then unit_ok=1; elif systemctl is-active --quiet sshd; then unit_ok=1; elif systemctl is-active --quiet ssh.socket; then unit_ok=1; else unit_ok=0; fi; if ss -Htln \"sport = :$port\" 2>/dev/null | grep -q .; then listen_ok=1; else listen_ok=0; fi; if [ \"$unit_ok\" -eq 1 ] && [ \"$listen_ok\" -eq 1 ]; then exit 0; fi; if [ \"$i\" -lt 5 ]; then sleep 1; fi; i=$((i + 1)); done; ssh_state=$(systemctl is-active ssh 2>/dev/null); ssh_state=${ssh_state:-inactive}; sshd_state=$(systemctl is-active sshd 2>/dev/null); sshd_state=${sshd_state:-inactive}; socket_state=$(systemctl is-active ssh.socket 2>/dev/null); socket_state=${socket_state:-inactive}; case \"$ssh_state\" in active|inactive|failed|activating|deactivating|unknown) ;; *) ssh_state=unknown;; esac; case \"$sshd_state\" in active|inactive|failed|activating|deactivating|unknown) ;; *) sshd_state=unknown;; esac; case \"$socket_state\" in active|inactive|failed|activating|deactivating|unknown) ;; *) socket_state=unknown;; esac; if ss -Htln \"sport = :$port\" 2>/dev/null | grep -q .; then listen_ok=1; else listen_ok=0; fi; printf 'ssh=%s sshd=%s ssh.socket=%s listening=%s port=%s\\n' \"$ssh_state\" \"$sshd_state\" \"$socket_state\" \"$listen_ok\" \"$port\" >&2; exit 1".to_string(),
                     "_".to_string(),
                     config.ssh_port.to_string(),
                 ],
@@ -341,6 +340,82 @@ mod tests {
     use crate::executor::MockExecutor;
     use crate::os::ExecutionGate;
     use crate::transaction::{apply, preview, rollback, ApplyStatus};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static MOCK_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct MockBins(PathBuf);
+
+    impl MockBins {
+        fn new() -> Self {
+            let id = MOCK_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("tuxup-harden-shell-{}-{id}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            write_mock(
+                &dir.join("systemctl"),
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$MOCK_LOG"
+if [ "$1" = is-active ]; then unit=$3; [ "$2" = --quiet ] || unit=$2; case " $MOCK_ACTIVE " in *" $unit "*) [ "$2" = --quiet ] || echo active; exit 0;; esac; [ "$2" = --quiet ] || echo inactive; exit 3; fi
+exit 0
+"#,
+            );
+            write_mock(
+                &dir.join("ss"),
+                r#"#!/bin/sh
+n=0
+[ ! -f "$MOCK_COUNT" ] || n=$(cat "$MOCK_COUNT")
+n=$((n + 1))
+printf '%s\n' "$n" > "$MOCK_COUNT"
+if [ "$n" -ge "$MOCK_LISTEN_AFTER" ]; then echo LISTEN; fi
+exit 0
+"#,
+            );
+            write_mock(
+                &dir.join("sleep"),
+                r##"#!/bin/sh
+exit 0
+"##,
+            );
+            Self(dir)
+        }
+
+        fn run(&self, script: &str, active: &str, listen_after: u32) -> Output {
+            let log = self.0.join("systemctl.log");
+            let count = self.0.join("ss.count");
+            let _ = fs::remove_file(&log);
+            let _ = fs::remove_file(&count);
+            Command::new("sh")
+                .args(["-c", script, "_", "2222"])
+                .env("PATH", format!("{}:/usr/bin:/bin", self.0.display()))
+                .env("MOCK_ACTIVE", active)
+                .env("MOCK_LOG", log)
+                .env("MOCK_COUNT", count)
+                .env("MOCK_LISTEN_AFTER", listen_after.to_string())
+                .output()
+                .unwrap()
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.0.join("systemctl.log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for MockBins {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_mock(path: &std::path::Path, content: &str) {
+        fs::write(path, content).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
 
     fn action_text(action: &Action) -> (&str, &str) {
         match action {
@@ -455,6 +530,123 @@ mod tests {
             assert!(text.contains("DEBIAN_FRONTEND=noninteractive"), "{id}");
             assert!(text.contains("apt-get update -qq"), "{id}");
         }
+    }
+
+    #[test]
+    fn harden_verify_retry_and_ssh_unit_precedence_structure() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/tmp/authorized_keys"),
+            SupportedOs::DebianBookworm,
+        )
+        .unwrap();
+        let reload = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-reload-sshd")
+            .unwrap();
+        let verify = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-verify-sshd-active")
+            .unwrap();
+        assert!(reload.retry.is_none());
+        assert!(verify.retry.is_none());
+        assert_eq!(verify.idempotency, IdempotencyCheck::Always);
+        assert!(verify.read_only);
+        let (_, reload_text) = command_text(reload);
+        let (_, verify_text) = command_text(verify);
+        for text in [reload_text, verify_text] {
+            assert!(text.find("ssh;").unwrap() < text.find("sshd;").unwrap());
+            assert!(text.find("sshd;").unwrap() < text.find("ssh.socket;").unwrap());
+        }
+        let backup = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-backup-ssh-dropin")
+            .unwrap();
+        let (_, rollback_text) = action_text(backup.rollback.as_ref().unwrap());
+        assert!(rollback_text.find("ssh;").unwrap() < rollback_text.find("sshd;").unwrap());
+        assert!(rollback_text.find("sshd;").unwrap() < rollback_text.find("ssh.socket;").unwrap());
+        assert!(verify_text.contains("-le 5"));
+        assert!(verify_text.contains("sleep 1"));
+        assert!(verify_text.contains("ss -Htln"));
+        assert!(verify_text.contains("listening=%s port=%s"));
+        assert!(verify_text.contains(">&2"));
+        let verify_i = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "harden-verify-sshd-active")
+            .unwrap();
+        let ufw_i = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "harden-install-ufw")
+            .unwrap();
+        assert!(verify_i < ufw_i);
+    }
+
+    #[test]
+    fn harden_verify_shell_unit_cases_and_bounded_retry() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/tmp/authorized_keys"),
+            SupportedOs::DebianBookworm,
+        )
+        .unwrap();
+        let verify = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-verify-sshd-active")
+            .unwrap();
+        let (_, script) = command_text(verify);
+        for unit in ["ssh", "sshd", "ssh.socket"] {
+            assert!(
+                MockBins::new().run(script, unit, 1).status.success(),
+                "{unit}"
+            );
+        }
+        let transient = MockBins::new();
+        assert!(transient.run(script, "ssh", 2).status.success());
+        assert_eq!(
+            fs::read_to_string(transient.0.join("ss.count"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        let inactive = MockBins::new();
+        let output = inactive.run(script, "", 99);
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(diagnostic
+            .contains("ssh=inactive sshd=inactive ssh.socket=inactive listening=0 port=2222"));
+        let no_listener = MockBins::new();
+        let output = no_listener.run(script, "ssh.socket", 99);
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("ssh.socket=active listening=0 port=2222"));
+    }
+
+    #[test]
+    fn harden_reload_shell_selects_active_service_and_fails_closed() {
+        let plan = build_harden_plan(
+            &HardenConfig::new(2222, "/tmp/authorized_keys"),
+            SupportedOs::DebianBookworm,
+        )
+        .unwrap();
+        let reload = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "harden-reload-sshd")
+            .unwrap();
+        let (_, script) = command_text(reload);
+        let ssh = MockBins::new();
+        assert!(ssh.run(script, "ssh ssh.socket", 1).status.success());
+        assert_eq!(ssh.log(), "is-active --quiet ssh\nreload ssh\n");
+        let socket = MockBins::new();
+        assert!(socket.run(script, "ssh.socket", 1).status.success());
+        assert!(socket.log().ends_with("restart ssh.socket\n"));
+        let inactive = MockBins::new();
+        assert!(!inactive.run(script, "", 1).status.success());
     }
 
     #[test]
