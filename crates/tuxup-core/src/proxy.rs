@@ -106,7 +106,7 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             program: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet caddy; then systemctl reload caddy; fi".to_string(),
+                "set -eu; src=\"$1\"; bak=\"$2\"; if [ -f \"$bak\" ]; then mv \"$bak\" \"$src\"; else rm -f \"$src\"; fi; if systemctl is-active --quiet caddy; then timeout 30s systemctl reload caddy; fi".to_string(),
                 "_".to_string(),
                 main_caddyfile_str.clone(),
                 main_caddyfile_bak.clone(),
@@ -197,8 +197,13 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
             format!("proxy-reload-{}", site.domain),
             "Gracefully reload Caddy service",
             Action::Command {
-                program: "systemctl".to_string(),
-                args: vec!["reload".to_string(), "caddy".to_string()],
+                program: "timeout".to_string(),
+                args: vec![
+                    "30s".to_string(),
+                    "systemctl".to_string(),
+                    "reload".to_string(),
+                    "caddy".to_string(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -260,8 +265,13 @@ pub fn build_proxy_remove_plan(domain: &str) -> Result<Plan, CoreError> {
             format!("proxy-reload-after-remove-{domain}"),
             "Reload Caddy after site removal",
             Action::Command {
-                program: "systemctl".to_string(),
-                args: vec!["reload".to_string(), "caddy".to_string()],
+                program: "timeout".to_string(),
+                args: vec![
+                    "30s".to_string(),
+                    "systemctl".to_string(),
+                    "reload".to_string(),
+                    "caddy".to_string(),
+                ],
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -298,6 +308,57 @@ mod tests {
             guide_url: None,
         };
         assert!(build_proxy_site_plan(&bad_upstream).is_err());
+    }
+
+    #[test]
+    fn caddy_site_reload_and_rollback_commands_are_bounded() {
+        let site = ProxySiteConfig {
+            domain: "app.example.com".to_string(),
+            email: "ops@invalid".to_string(),
+            upstream: "localhost:8080".to_string(),
+            guide_url: None,
+        };
+        let plan = build_proxy_site_plan(&site).unwrap();
+        let reload = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "proxy-reload-app.example.com")
+            .unwrap();
+        assert!(matches!(
+            &reload.action,
+            Action::Command { program, args, .. }
+                if program == "timeout"
+                    && args == &["30s", "systemctl", "reload", "caddy"]
+        ));
+
+        let rollback = plan.steps[0].rollback.as_ref().unwrap();
+        assert!(matches!(
+            rollback,
+            Action::Command { program, args, .. }
+                if program == "sh"
+                    && args.get(1).is_some_and(|script| script.contains("timeout 30s systemctl reload caddy"))
+        ));
+
+        let remove = build_proxy_remove_plan("app.example.com").unwrap();
+        assert!(remove.steps.iter().any(|step| matches!(
+            &step.action,
+            Action::Command { program, args, .. }
+                if step.id == "proxy-reload-after-remove-app.example.com"
+                    && program == "timeout"
+                    && args == &["30s", "systemctl", "reload", "caddy"]
+        )));
+
+        let mut exec = MockExecutor::new().fail_on("proxy-reload-app.example.com");
+        let report = apply(
+            &plan,
+            &mut exec,
+            &ExecutionGate::allow(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert!(exec
+            .rolled_back
+            .contains(&"proxy-write-app.example.com".to_string()));
     }
 
     #[test]
