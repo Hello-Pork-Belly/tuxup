@@ -166,9 +166,15 @@ enum ProxyAction {
         proxy: String,
         #[arg(long, default_value = "acme", value_parser = ["acme", "cloudflare-origin"])]
         ssl: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "User-provisioned PEM certificate path readable by the proxy service account"
+        )]
         cert_path: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "User-provisioned PEM key path; Tuxup sets mode 0600, so the proxy service account must own or be able to read it"
+        )]
         key_path: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,

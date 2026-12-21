@@ -27,8 +27,11 @@ pub struct ProxyEngineConfig {
     pub engine: ProxyEngine,
     #[serde(default)]
     pub ssl: SslMode,
+    /// User-provisioned PEM certificate path; the selected proxy service must be able to read it.
     #[serde(default)]
     pub certificate_path: Option<PathBuf>,
+    /// User-provisioned PEM key path. Tuxup sets mode 0600 but does not change its owner;
+    /// the selected proxy service must own the file or otherwise be able to read it.
     #[serde(default)]
     pub private_key_path: Option<PathBuf>,
     #[serde(default)]
@@ -225,15 +228,29 @@ pub fn build_proxy_engine_remove_plan(
                 "--config".into(),
                 "/etc/caddy/Caddyfile".into(),
             ],
-            vec!["reload".into(), "caddy".into()],
+            vec![
+                "30s".into(),
+                "systemctl".into(),
+                "reload".into(),
+                "caddy".into(),
+            ],
         ),
         ProxyEngine::Nginx => (
             vec!["nginx".into(), "-t".into()],
-            vec!["reload".into(), "nginx".into()],
+            vec![
+                "30s".into(),
+                "systemctl".into(),
+                "reload".into(),
+                "nginx".into(),
+            ],
         ),
         ProxyEngine::Ols => (
             vec!["/usr/local/lsws/bin/lswsctrl".into(), "configtest".into()],
-            vec!["reload".into()],
+            vec![
+                "30s".into(),
+                "/usr/local/lsws/bin/lswsctrl".into(),
+                "reload".into(),
+            ],
         ),
     };
     let prog = preflight[0].clone();
@@ -250,16 +267,11 @@ pub fn build_proxy_engine_remove_plan(
         )
         .with_read_only(),
     );
-    let prog = if engine == ProxyEngine::Ols {
-        "/usr/local/lsws/bin/lswsctrl".into()
-    } else {
-        "systemctl".into()
-    };
     steps.push(Step::new(
         "proxy-remove-reload",
         "Reload proxy after site removal",
         Action::Command {
-            program: prog,
+            program: "timeout".into(),
             args: reload,
             sudo: true,
         },
@@ -546,9 +558,12 @@ pub fn build_proxy_engine_plan_with_installed(
         .with_read_only(),
     );
     let reload = match engine {
-        ProxyEngine::Caddy => ("systemctl", vec!["reload", "caddy"]),
-        ProxyEngine::Nginx => ("systemctl", vec!["reload", "nginx"]),
-        ProxyEngine::Ols => ("/usr/local/lsws/bin/lswsctrl", vec!["reload"]),
+        ProxyEngine::Caddy => ("timeout", vec!["30s", "systemctl", "reload", "caddy"]),
+        ProxyEngine::Nginx => ("timeout", vec!["30s", "systemctl", "reload", "nginx"]),
+        ProxyEngine::Ols => (
+            "timeout",
+            vec!["30s", "/usr/local/lsws/bin/lswsctrl", "reload"],
+        ),
     };
     steps.push(
         Step::new(
@@ -669,6 +684,54 @@ mod tests {
                 .any(|step| step.id == "proxy-remove-reload"));
         }
         assert!(build_proxy_engine_remove_plan(ProxyEngine::Nginx, "bad domain").is_err());
+    }
+
+    #[test]
+    fn proxy_engine_reload_commands_are_bounded_for_install_and_removal() {
+        for (engine, expected) in [
+            (
+                ProxyEngine::Caddy,
+                vec!["30s", "systemctl", "reload", "caddy"],
+            ),
+            (
+                ProxyEngine::Nginx,
+                vec!["30s", "systemctl", "reload", "nginx"],
+            ),
+            (
+                ProxyEngine::Ols,
+                vec!["30s", "/usr/local/lsws/bin/lswsctrl", "reload"],
+            ),
+        ] {
+            let plan = build_proxy_engine_plan(&ProxyEngineConfig {
+                engine,
+                ..Default::default()
+            })
+            .unwrap();
+            let reload = plan
+                .steps
+                .iter()
+                .find(|step| step.id == "proxy-engine-reload")
+                .unwrap();
+            assert!(matches!(
+                &reload.action,
+                Action::Command { program, args, .. }
+                    if program == "timeout"
+                        && args.iter().map(String::as_str).collect::<Vec<_>>() == expected
+            ));
+
+            let remove = build_proxy_engine_remove_plan(engine, "example.com").unwrap();
+            let reload = remove
+                .steps
+                .iter()
+                .find(|step| step.id == "proxy-remove-reload")
+                .unwrap();
+            assert!(matches!(
+                &reload.action,
+                Action::Command { program, args, .. }
+                    if program == "timeout"
+                        && args.iter().map(String::as_str).collect::<Vec<_>>() == expected
+            ));
+        }
     }
 
     #[test]
