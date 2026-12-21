@@ -3,6 +3,58 @@ use tuxup_core::{Action, IdempotencyCheck, Plan, Step, VerifyRetry};
 use crate::error::CatalogError;
 use crate::schema::{App, Catalog, UninstallStep};
 
+fn volume_owner_step(app: &App) -> Option<Step> {
+    let owner = app.volume_owner.as_ref()?;
+    let host_paths: Vec<String> = app
+        .volumes
+        .iter()
+        .filter_map(|volume| volume.split_once(':').map(|(host, _)| host.to_string()))
+        .collect();
+    if host_paths.is_empty() {
+        return None;
+    }
+
+    let check_script = r#"set -eu; owner="$1"; shift; uid="${owner%%:*}"; gid="${owner#*:}"; for dir do [ -d "$dir" ] || exit 1; if find "$dir" \( ! -uid "$uid" -o ! -gid "$gid" \) -print -quit | grep -q .; then exit 1; fi; done"#;
+    let mut check_args = vec![
+        "-c".to_string(),
+        check_script.to_string(),
+        "tuxup-volume-owner".to_string(),
+        owner.clone(),
+    ];
+    check_args.extend(host_paths.iter().cloned());
+
+    // Creating and recursively chowning these directories preserves existing data.
+    let action_script =
+        r#"set -eu; owner="$1"; shift; install -d -m 0755 -- "$@"; chown -R "$owner" -- "$@""#;
+    let mut action_args = vec![
+        "-c".to_string(),
+        action_script.to_string(),
+        "tuxup-volume-owner".to_string(),
+        owner.clone(),
+    ];
+    action_args.extend(host_paths);
+
+    Some(
+        Step::new(
+            format!("prepare-{}-data-dirs", app.id),
+            format!(
+                "Prepare {} data directories for the declared volume owner",
+                app.name
+            ),
+            Action::Command {
+                program: "sh".to_string(),
+                args: action_args,
+                sudo: true,
+            },
+            IdempotencyCheck::CommandSucceeds {
+                program: "sh".to_string(),
+                args: check_args,
+            },
+        )
+        .with_sudo(true),
+    )
+}
+
 /// Build the deterministic install plan for a catalog application.
 pub fn build_plan(app: &App) -> Plan {
     let mut steps = Vec::new();
@@ -17,6 +69,9 @@ pub fn build_plan(app: &App) -> Plan {
         },
         IdempotencyCheck::Always,
     ));
+    if let Some(step) = volume_owner_step(app) {
+        steps.push(step);
+    }
 
     let mut args = vec![
         "run".to_string(),
@@ -371,6 +426,11 @@ pub fn build_compose_plan_with_deployment_option(
             path: compose_file.clone(),
         })
         .with_sudo(app.sudo),
+    ];
+    if let Some(step) = volume_owner_step(app) {
+        steps.push(step);
+    }
+    steps.push(
         Step::new(
             format!("compose-up-{}", app.id),
             format!("Start {} via Docker Compose", app.name),
@@ -399,7 +459,7 @@ pub fn build_compose_plan_with_deployment_option(
             sudo: app.sudo,
         })
         .with_sudo(app.sudo),
-    ];
+    );
 
     if let Some(healthcheck) = &app.healthcheck {
         let probe = IdempotencyCheck::CommandSucceeds {
@@ -485,6 +545,67 @@ mod m2_tests {
                 app.id
             );
         }
+    }
+
+    #[test]
+    fn declared_volume_owner_prepares_filebrowser_dirs_before_compose_up() {
+        let catalog = load_builtin().unwrap();
+        let filebrowser = catalog.app("filebrowser").unwrap();
+        let plan =
+            build_compose_plan_with_deployment_option(filebrowser, &[], &[], None, None).unwrap();
+        let prepare_index = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "prepare-filebrowser-data-dirs")
+            .unwrap();
+        let compose_up_index = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "compose-up-filebrowser")
+            .unwrap();
+        let compose_write_index = plan
+            .steps
+            .iter()
+            .position(|step| step.id == "compose-write-filebrowser")
+            .unwrap();
+        assert!(compose_write_index < prepare_index);
+        assert_eq!(prepare_index + 1, compose_up_index);
+
+        let prepare = &plan.steps[prepare_index];
+        assert!(prepare.sudo);
+        match &prepare.action {
+            Action::Command {
+                program,
+                args,
+                sudo,
+            } => {
+                assert_eq!(program, "sh");
+                assert!(*sudo);
+                assert!(args[1].contains("install -d -m 0755"));
+                assert!(args[1].contains("chown -R"));
+                assert!(args.contains(&"1000:1000".to_string()));
+                assert!(args.contains(&"/var/lib/tuxup/filebrowser/db".to_string()));
+                assert!(args.contains(&"/var/lib/tuxup/filebrowser/files".to_string()));
+            }
+            action => panic!("unexpected prepare action: {action:?}"),
+        }
+        match &prepare.idempotency {
+            IdempotencyCheck::CommandSucceeds { program, args } => {
+                assert_eq!(program, "sh");
+                assert!(args[1].contains("find"));
+                assert!(args[1].contains("-uid"));
+                assert!(args[1].contains("-gid"));
+            }
+            check => panic!("unexpected owner idempotency check: {check:?}"),
+        }
+
+        let homepage = catalog.app("homepage").unwrap();
+        let control =
+            build_compose_plan_with_deployment_option(homepage, &[], &[], None, None).unwrap();
+        assert!(!control
+            .steps
+            .iter()
+            .any(|step| step.id == "prepare-homepage-data-dirs"));
     }
 
     #[test]

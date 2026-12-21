@@ -545,6 +545,9 @@ pub struct App {
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub volumes: Vec<String>,
+    /// Optional numeric uid:gid owner for host-side volume directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_owner: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
@@ -712,6 +715,41 @@ impl Catalog {
                 }
             }
 
+            if let Some(owner) = &app.volume_owner {
+                let valid_component = |value: &str| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| byte.is_ascii_digit())
+                        && value.parse::<u32>().is_ok()
+                };
+                let valid_owner = owner
+                    .split_once(':')
+                    .map(|(uid, gid)| valid_component(uid) && valid_component(gid))
+                    .unwrap_or(false);
+                if !valid_owner {
+                    errors.push(format!(
+                        "app `{}` volume_owner must use numeric uid:gid form",
+                        app.id
+                    ));
+                }
+                if app.volumes.is_empty() {
+                    errors.push(format!(
+                        "app `{}` volume_owner requires at least one volume",
+                        app.id
+                    ));
+                }
+                for volume in &app.volumes {
+                    if let Some((host, _)) = volume.split_once(':') {
+                        if !std::path::Path::new(host).is_absolute() {
+                            errors.push(format!(
+                                "app `{}` volume_owner requires absolute host volume paths",
+                                app.id
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+
             if let Some(healthcheck) = &app.healthcheck {
                 if healthcheck.command.trim().is_empty() {
                     errors.push(format!("app `{}` healthcheck command is empty", app.id));
@@ -838,6 +876,7 @@ mod tests {
             supported_os: vec!["debian-12".to_string()],
             ports: vec![PortMapping::new(8080, 8080)],
             volumes: vec!["/tmp/a:/data".to_string()],
+            volume_owner: None,
             dependencies: vec!["docker".to_string()],
             healthcheck: Some(Healthcheck {
                 command: "true".to_string(),
