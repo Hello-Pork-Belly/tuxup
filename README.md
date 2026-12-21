@@ -27,8 +27,10 @@ The installer supports `--version TAG`, `--install-dir DIR`, and `--dry-run`. `T
 For manual verification, download the appropriate release archive and `SHA256SUMS` from the [v1.0.0 release](https://github.com/Hello-Pork-Belly/tuxup/releases/tag/v1.0.0), place them in the same directory, then run:
 
 ```sh
-sha256sum -c SHA256SUMS
+test -f tuxup-x86_64-unknown-linux-musl.tar.gz -o -f tuxup-aarch64-unknown-linux-musl.tar.gz && sha256sum -c --ignore-missing SHA256SUMS
 ```
+
+This skips the checksum entry for the other architecture. It fails if neither release archive is present or if a present archive does not match its checksum.
 
 ## Features
 
