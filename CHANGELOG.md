@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.4.0-m4] - 2026-12-21
+
+### Verified
+- Completed the M4 end-to-end validation matrix across Debian 12 and Ubuntu 24.04 ARM64, covering SSH hardening, Docker, reverse-proxy lifecycle, application deployment, backup/restore, and stdio MCP smoke checks.
+- Includes the SSH hardening verification retry fix released in `v0.3.3-m3`.
+- See the companion M4 validation report in the one-click operations repository; release tagging remains pending review and merge.
+
 ## [v0.3.2-m3] - 2026-12-21
 
 ### Fixed
