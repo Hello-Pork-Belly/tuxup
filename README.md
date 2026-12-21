@@ -1,105 +1,107 @@
 # tuxup
 
-One-command Linux workstation bootstrap and environment orchestrator written in Rust.
+A Rust-based Linux server bootstrap and self-hosting tool with a catalog, safety-first operations, an interactive terminal interface, and a read-only MCP server.
 
-`tuxup` targets a 2 GiB RAM VPS baseline and supports **Debian 12 (bookworm)** and
-**Ubuntu 24.04 LTS (noble)**. Unsupported operating systems fail closed with a clear error.
+## Quick install
 
-## Workspace Layout
-
-- `crates/tuxup-core`: OS gate, deterministic `Plan -> ChangePreview -> Apply -> Verify -> Rollback`
-  transaction engine, replaceable `SystemExecutor` trait with `MockExecutor` for offline tests,
-  and XDG/home state persistence.
-- `crates/tuxup-catalog`: declarative TOML catalog schema, validator (RAM, OS, ports, volumes,
-  dependencies, healthcheck, clean uninstall), built-in embedded catalog and external catalog loading.
-- `crates/tuxup-i18n`: pure UI localization (`en` default, `zh`) that never filters or hides
-  catalog apps based on language.
-- `crates/tuxup-mcp`: read-only stdio JSON-RPC 2.0 MCP server exposing `tuxup_list_apps`,
-  `tuxup_plan` and `tuxup_status`.
-- `crates/tuxup-cli`: primary `tuxup` binary with subcommands and an interactive `ratatui` TUI.
-
-## Built-in Catalog
-
-The built-in catalog defines four categories:
-
-1. **Networking & Access**: `tailscale`, `wg-easy`, `cloudflared`
-2. **Web & Sites**: `wordpress`, `caddy`, `vaultwarden`
-3. **Ops & Automation**: `uptime-kuma`, `beszel`, `dozzle`, `n8n`, `homepage`
-4. **Media & Cloud**: `navidrome`, `filebrowser`, plus the optional `jellyfin` entry
-   (hardware transcoding disabled by default)
-
-Each entry declares supported operating systems, recommended RAM, ports, volumes, dependencies,
-a healthcheck and clean uninstall actions. `Immich` is intentionally not part of the built-in catalog.
-
-## CLI Usage
-
-Global flags may be placed before or after the subcommand:
-
-- `--lang en|zh`: UI language (default `en`)
-- `--catalog <path_or_url>`: load an external TOML catalog (local paths are parsed and validated;
-  `http://` and `https://` URLs are scheme-validated and reserved as a fetch interface)
-- `--json`: emit machine-readable JSON
-- `--yes`: skip interactive confirmation
+Install the latest stable release:
 
 ```sh
-tuxup list                          # list applications by category
-tuxup list --lang zh --json         # localized, machine-readable output
-tuxup plan navidrome                # preview changes without applying them
-tuxup apply caddy --dry-run         # dry-run apply
-tuxup apply caddy --yes             # apply for real
-tuxup status                        # OS gate + installed applications from state
-tuxup rollback caddy --dry-run      # preview clean uninstall actions
-tuxup mcp                           # run the stdio MCP server
-tuxup tui                           # launch the interactive TUI (also the default)
+curl -fsSL https://sh.horizontech.page/install.sh | sh
 ```
 
-In the TUI: `←`/`→` switch category, `↑`/`↓` select an app, `l` toggles language,
-`Enter` toggles the change preview, and `q` quits with terminal state restored.
+To select a release explicitly, pass the installer option after the pipe. The installer accepts a `v`-prefixed tag (or a version without the prefix):
 
-Safety behavior:
+```sh
+curl -fsSL https://sh.horizontech.page/install.sh | sh -s -- --version v1.0.0
+```
 
-- `apply` and `rollback` fail closed unless the host is Debian 12 or Ubuntu 24.04
-  and the selected application declares support for that OS.
-- `plan`, `preview`, and all `--dry-run` paths use static idempotency checks only
-  and never spawn catalog shell commands.
-- Real `apply` and `rollback` print a change preview and require confirmation
-  unless `--yes` is passed. Rollback additionally requires an installed state
-  record for the application and refuses unmanaged resources.
-- Failed applies compensate only the steps executed in that run, in reverse
-  order, and report partial or failed rollback distinctly.
-- Container installs bind the immutable 64-character lowercase hex container ID
-  printed by `docker run -d` directly; uninstall and install compensation
-  re-check ownership labels and that bound ID before removing the exact
-  container ID. Empty, malformed, uppercase, or non-hex start output fails
-  closed with an explicit manual-recovery error and retains no binding.
-- External catalog uninstall entries must use the explicit allowlist: exact
-  canonical `docker rm -f <app-id>`, `docker rm --force <app-id>`,
-  `rm -rf <absolute-path>`, `rm -f <absolute-path>`,
-  `systemctl disable --now <unit>`, `systemctl disable <unit>`, or
-  `systemctl stop <unit>` strings, or structured entries such as
-  `{ kind = "remove_managed_container" }`. Other `docker` invocations, unsafe
-  paths or units, and shell metacharacters are rejected during validation.
-- State is persisted atomically in the XDG state directory via temp file,
-  `sync_all`, and `rename`.
+Preview the resolved release asset and destination without downloading or installing:
+
+```sh
+curl -fsSL https://sh.horizontech.page/install.sh | sh -s -- --version v1.0.0 --dry-run
+```
+
+The installer supports `--version TAG`, `--install-dir DIR`, and `--dry-run`. `TUXUP_VERSION` and `TUXUP_INSTALL_DIR` can also set defaults. It verifies the selected archive against the matching entry in the release's `SHA256SUMS` before installation.
+
+For manual verification, download the appropriate release archive and `SHA256SUMS` from the [v1.0.0 release](https://github.com/Hello-Pork-Belly/tuxup/releases/tag/v1.0.0), place them in the same directory, then run:
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+## Features
+
+The built-in catalog contains 22 applications in five categories:
+
+| Category | Applications |
+| --- | --- |
+| Networking & Access | Tailscale, wg-easy, Cloudflared, Headscale, FRP |
+| Web & Publishing | WordPress, Halo, Ghost, Static Site |
+| Ops & Security | Vaultwarden, Uptime Kuma, Beszel, Dozzle, Homepage, Dockge |
+| Media & Personal Cloud | Navidrome, File Browser, Jellyfin, Plex, Emby, Audiobookshelf |
+| Automation | n8n |
+
+Catalog entries describe supported operating systems, resource needs, ports, persistent volumes, dependencies, health checks, and uninstall behavior. Optional applications and resource requirements are identified in the catalog. Planning and dry-run paths do not execute catalog shell commands; state updates are persisted atomically.
+
+`tuxup` also provides VPS hardening, Docker Engine management, reverse-proxy and HTTPS configuration, application backup and checksum-verified restore, and an interactive TUI. The MCP server exposes read-only tools for listing applications, reporting status, and generating operation previews.
+
+## Supported operating systems
+
+| Distribution | Release | x86_64 | ARM64 |
+| --- | --- | --- | --- |
+| Debian | 12 (Bookworm) | Supported | Supported |
+| Ubuntu | 24.04 LTS (Noble) | Supported | Supported |
+
+The installer supports Linux on x86_64 and ARM64. Operations fail closed on unsupported operating systems or when an application does not declare support for the detected system.
+
+## CLI
+
+Global options include `--lang en|zh` (default: `en`), `--catalog PATH_OR_URL`, `--json`, and `--yes`. With no subcommand, the interactive TUI starts.
+
+```sh
+tuxup status
+tuxup list
+tuxup info navidrome
+tuxup plan navidrome
+tuxup apply navidrome --dry-run
+tuxup harden --dry-run
+tuxup docker install --dry-run
+tuxup proxy add --domain example.org --upstream localhost:8080 --dry-run
+tuxup backup --dry-run
+tuxup restore --archive backup.tar.gz --sha256 HEX_DIGEST --dry-run
+tuxup rollback navidrome --dry-run
+tuxup mcp
+tuxup tui
+```
+
+Available commands are `list`, `info`, `plan`, `apply`, `status`, `rollback`, `harden`, `docker`, `proxy`, `backup`, `restore`, `mcp`, `tui`, and the generated `help` command. Docker has `install` and `uninstall` actions; proxy has `add` and `remove` actions. Use `tuxup --help` or `tuxup COMMAND --help` for complete options. Apply and rollback operations show a change preview and require confirmation unless `--yes` is supplied; use `--dry-run` to preview supported changes.
+
+## TUI
+
+Run `tuxup` or `tuxup tui` to open the terminal interface. Use the arrow keys to navigate categories and applications, `l` to change language, `Enter` to toggle the change preview, and `q` to quit.
+
+## MCP
+
+Run `tuxup mcp` as a stdio JSON-RPC 2.0 Model Context Protocol server. Configure an MCP client to launch the installed binary with the `mcp` argument. The server provides these read-only tools:
+
+- `tuxup_list_apps` — list catalog applications and metadata.
+- `tuxup_plan` — preview an application's change plan.
+- `tuxup_status` — report the supported OS and recorded installed applications.
+- `tuxup_harden_plan`, `tuxup_docker_plan`, `tuxup_proxy_plan`, `tuxup_backup_plan`, and `tuxup_restore_plan` — preview supported operations without applying them.
+
+## Self-hosting
+
+For self-hosting and VPS guidance, visit [horizontech.page](https://horizontech.page).
 
 ## Development
 
 ```sh
-export CARGO_BUILD_JOBS=2
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo audit
 ```
-
-Every crate forbids unsafe code with `#![forbid(unsafe_code)]`. Continuous integration runs
-formatting, clippy, tests and `cargo audit` on pull requests and `v*` tag pushes.
 
 ## License
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+Licensed under either the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license ([LICENSE-MIT](LICENSE-MIT)), at your option.

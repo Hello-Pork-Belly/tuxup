@@ -1,11 +1,14 @@
 # Changelog
 
-## [v0.4.0-m4] - 2026-12-21
+## [v1.0.0] - 2026-12-22
 
-### Verified
-- Completed the M4 end-to-end validation matrix across Debian 12 and Ubuntu 24.04 ARM64, covering SSH hardening, Docker, reverse-proxy lifecycle, application deployment, backup/restore, and stdio MCP smoke checks.
-- Includes the SSH hardening verification retry fix released in `v0.3.3-m3`.
-- The `v0.4.0-m4` source tag is anchored at the validated baseline.
+### Added
+- Published the stable release with a built-in catalog of 22 applications across five categories and support for Debian 12 and Ubuntu 24.04 on x86_64 and ARM64.
+- Added complete CLI, interactive TUI, and read-only stdio MCP workflows for server setup, hardening, proxy management, backup, and restore.
+
+### Fixed
+- Safely quiesce managed containers that mount restore data while snapshots are staged and extracted, with failure-safe restart compensation.
+- Retry SSH daemon verification after reload and retain fail-safe rollback behavior when hardening checks do not pass.
 
 ## [v0.4.1] - 2026-12-22
 
@@ -15,6 +18,13 @@
 
 ### Changed
 - Synchronized the Cargo workspace package version to `0.4.1`.
+
+## [v0.4.0-m4] - 2026-12-21
+
+### Verified
+- Completed the end-to-end validation matrix across Debian 12 and Ubuntu 24.04 ARM64, covering SSH hardening, Docker, reverse-proxy lifecycle, application deployment, backup/restore, and stdio MCP smoke checks.
+- Includes the SSH hardening verification retry fix released in `v0.3.3-m3`.
+- The `v0.4.0-m4` source tag is anchored at the validated baseline.
 
 ## [v0.3.2-m3] - 2026-12-21
 
@@ -42,7 +52,6 @@
 - Added ACME and Cloudflare Origin SSL proxy modes, PEM and private-key permission validation, and HTTPS-only optional guide links.
 - Added CLI application details, MCP proxy configuration inputs, and localized category and guide labels.
 - Added WordPress stack option metadata and Direct Play recommendations for media servers.
-
 
 ## [v0.2.0-m2] - 2026-12-18
 
