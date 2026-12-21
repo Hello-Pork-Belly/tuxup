@@ -192,6 +192,7 @@ ram_mib = 128
 supported_os = ["debian-12", "ubuntu-24.04"]
 ports = ["8081:80"]
 volumes = ["/var/lib/tuxup/filebrowser/db:/database", "/var/lib/tuxup/filebrowser/files:/srv"]
+volume_owner = "1000:1000"
 dependencies = ["docker"]
 image = "filebrowser/filebrowser:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8081/health", interval_seconds = 30 }

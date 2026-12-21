@@ -152,6 +152,40 @@ uninstall = ["docker rm -f demo"]
     }
 
     #[test]
+    fn parses_and_validates_numeric_volume_owner() {
+        let valid = MINIMAL.replace(
+            "image = \"example/demo:latest\"",
+            "volume_owner = \"1000:1000\"\nimage = \"example/demo:latest\"",
+        );
+        let catalog = Catalog::from_toml_str(&valid).unwrap();
+        assert_eq!(
+            catalog.app("demo").unwrap().volume_owner.as_deref(),
+            Some("1000:1000")
+        );
+
+        for owner in [
+            "1000",
+            "uid:1000",
+            "1000:gid",
+            "1000:1000:1000",
+            "-1:1000",
+            ":1000",
+        ] {
+            let raw = MINIMAL.replace(
+                "image = \"example/demo:latest\"",
+                &format!("volume_owner = \"{owner}\"\nimage = \"example/demo:latest\""),
+            );
+            assert!(
+                matches!(
+                    Catalog::from_toml_str(&raw),
+                    Err(CatalogError::Validation(_))
+                ),
+                "invalid volume_owner should be rejected: {owner}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_external_file() {
         let unique = format!(
             "tuxup-catalog-bad-{}-{}.toml",
