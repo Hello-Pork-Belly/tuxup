@@ -567,8 +567,8 @@ impl<'a> TuiApp<'a> {
         let columns = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Percentage(30),
-                Constraint::Percentage(35),
+                Constraint::Percentage(28),
+                Constraint::Percentage(36),
                 Constraint::Min(30),
             ])
             .split(rows[1]);
