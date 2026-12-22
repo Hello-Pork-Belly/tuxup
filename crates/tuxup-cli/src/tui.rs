@@ -23,6 +23,8 @@ use tuxup_core::{
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 
+mod wizard;
+
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
@@ -1012,7 +1014,14 @@ fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
 }
 
 /// Run the interactive TUI and restore the terminal on exit.
-pub fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
+pub fn run(catalog: &Catalog, lang: Lang, advanced: bool) -> Result<(), String> {
+    if advanced {
+        return run_advanced(catalog, lang);
+    }
+    wizard::run(catalog, lang)
+}
+
+fn run_advanced(catalog: &Catalog, lang: Lang) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
         return Err("Interactive TUI requires a terminal. Use `tuxup list`, `tuxup plan <app>`, or `--dry-run` for non-interactive checks.".to_string());
     }

@@ -44,6 +44,10 @@ struct Cli {
     #[arg(long, global = true)]
     yes: bool,
 
+    /// Open the classic three-column interface
+    #[arg(long, global = true)]
+    advanced: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -908,7 +912,7 @@ fn cmd_mcp(cli: &Cli) -> Result<(), String> {
 fn cmd_tui(cli: &Cli) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let catalog = load_catalog(cli)?;
-    tui::run(&catalog, lang)
+    tui::run(&catalog, lang, cli.advanced)
 }
 
 fn confirm(i18n: &I18n) -> Result<bool, String> {
@@ -1096,6 +1100,8 @@ mod tests {
         assert_eq!(cli.catalog.as_deref(), Some("custom.toml"));
         assert!(cli.json);
         assert!(matches!(cli.command, Some(Commands::List)));
+        let advanced = parse(&["--advanced"]);
+        assert!(advanced.advanced);
     }
 
     #[test]
