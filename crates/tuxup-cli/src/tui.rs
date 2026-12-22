@@ -47,6 +47,7 @@ struct TuiApp<'a> {
     app_index: usize,
     focus: Focus,
     search: Option<String>,
+    search_editing: bool,
     help_open: bool,
     workflow: Workflow,
     result: Option<String>,
@@ -54,6 +55,9 @@ struct TuiApp<'a> {
     deployment_option: Option<String>,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
+    host_os: String,
+    memory_mib: Option<(u64, u64)>,
+    docker_ready: bool,
     state_path: PathBuf,
     #[cfg(test)]
     test_state_dir: Option<PathBuf>,
@@ -82,6 +86,7 @@ impl<'a> TuiApp<'a> {
             app_index: 0,
             focus: Focus::Navigation,
             search: None,
+            search_editing: false,
             help_open: false,
             workflow: Workflow::Browse,
             result: None,
@@ -89,6 +94,11 @@ impl<'a> TuiApp<'a> {
             deployment_option: None,
             uninstall_selected: false,
             os_override: None,
+            host_os: tuxup_core::detect_current()
+                .map(|os| os.pretty_name().to_string())
+                .unwrap_or_else(|_| "OS unknown".to_string()),
+            memory_mib: memory_values(),
+            docker_ready: docker_ready(),
             state_path: StateFile::default_path(),
             #[cfg(test)]
             test_state_dir: None,
@@ -123,20 +133,23 @@ impl<'a> TuiApp<'a> {
     }
 
     fn current_apps(&self) -> Vec<&'a App> {
-        let Some(category) = self.current_category() else {
-            return Vec::new();
+        let category_id = if self.search.is_some() {
+            None
+        } else {
+            let Some(category) = self.current_category() else {
+                return Vec::new();
+            };
+            Some(category.id.as_str())
         };
         visible_apps(self.catalog, self.i18n.lang())
             .into_iter()
-            .filter(|app| self.search.is_some() || app.category == category.id)
+            .filter(|app| category_id.map_or(true, |id| app.category == id))
             .filter(|app| {
                 self.search.as_ref().map_or(true, |query| {
-                    app.name.to_lowercase().contains(&query.to_lowercase())
-                        || app.id.to_lowercase().contains(&query.to_lowercase())
-                        || app
-                            .description
-                            .to_lowercase()
-                            .contains(&query.to_lowercase())
+                    let query = query.to_lowercase();
+                    app.name.to_lowercase().contains(&query)
+                        || app.id.to_lowercase().contains(&query)
+                        || app.description.to_lowercase().contains(&query)
                 })
             })
             .collect()
@@ -153,26 +166,42 @@ impl<'a> TuiApp<'a> {
             }
             return false;
         }
-        if let Some(query) = self.search.as_mut() {
-            match code {
-                KeyCode::Esc => self.search = None,
-                KeyCode::Enter => self.search = None,
-                KeyCode::Backspace => {
-                    query.pop();
-                    self.app_index = 0;
+        if self.search_editing {
+            if let Some(query) = self.search.as_mut() {
+                match code {
+                    KeyCode::Esc => {
+                        self.search = None;
+                        self.search_editing = false;
+                        self.app_index = 0;
+                    }
+                    KeyCode::Enter => {
+                        self.search_editing = false;
+                        self.focus = Focus::Apps;
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        self.app_index = 0;
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        query.push(ch);
+                        self.app_index = 0;
+                    }
+                    _ => {}
                 }
-                KeyCode::Char(ch) if !ch.is_control() => {
-                    query.push(ch);
-                    self.app_index = 0;
-                }
-                _ => {}
+                return false;
             }
+        }
+        if self.search.is_some() && code == KeyCode::Esc {
+            self.search = None;
+            self.app_index = 0;
             return false;
         }
         match code {
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('/') => {
                 self.search = Some(String::new());
+                self.search_editing = true;
+                self.focus = Focus::Apps;
                 self.app_index = 0;
             }
             KeyCode::Char('q') => return true,
@@ -525,6 +554,9 @@ impl<'a> TuiApp<'a> {
             })
         };
         drop(live_lock);
+        if !dry_run && matches!(plan.id.as_str(), "docker-install" | "docker-uninstall") {
+            self.docker_ready = docker_ready();
+        }
         self.result = Some(match result {
             Ok((label, report)) => format!("{label}: {report}"),
             Err(error) => format!("Execution failed: {error}"),
@@ -543,7 +575,10 @@ impl<'a> TuiApp<'a> {
             ])
             .split(area);
 
-        let (os, total, available) = host_status();
+        let (total, available) = self
+            .memory_mib
+            .map(|(total, available)| (total.to_string(), available.to_string()))
+            .unwrap_or_else(|| ("?".into(), "?".into()));
         let title = Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(
@@ -551,8 +586,9 @@ impl<'a> TuiApp<'a> {
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "  {os} · RAM {available}/{total} MiB · {}",
-                    self.i18n.t(if docker_ready() {
+                    "  {} · RAM {available}/{total} MiB · {}",
+                    self.host_os,
+                    self.i18n.t(if self.docker_ready {
                         "tui.docker.ready"
                     } else {
                         "tui.docker.missing"
@@ -650,9 +686,17 @@ impl<'a> TuiApp<'a> {
         for (index, category) in self.catalog.categories.iter().enumerate() {
             items.push(self.navigation_item(index, self.i18n.category_name(&category.id)));
         }
+        let border_style = if self.focus == Focus::Navigation {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
         let list = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_style(border_style)
                 .title(self.i18n.t("tui.categories")),
         );
         frame.render_widget(list, area);
@@ -685,7 +729,11 @@ impl<'a> TuiApp<'a> {
                     " {} · {} MiB · {}{optional}",
                     app.name,
                     app.ram_mib,
-                    memory_badge(total_memory_mib(), app.ram_mib, self.i18n.lang())
+                    memory_badge(
+                        self.memory_mib.map(|(total, _)| total),
+                        app.ram_mib,
+                        self.i18n.lang()
+                    )
                 );
                 let style = if index == self.app_index && self.focus == Focus::Apps {
                     Style::default()
@@ -706,7 +754,19 @@ impl<'a> TuiApp<'a> {
             ),
             None => format!(" {} ", self.i18n.t("tui.apps")),
         };
-        let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
+        let border_style = if self.focus == Focus::Apps {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(title),
+        );
         frame.render_widget(list, area);
     }
 
@@ -728,6 +788,9 @@ impl<'a> TuiApp<'a> {
                 _ => self.i18n.t("tui.preview_placeholder"),
             };
             let mut lines = vec![Line::from(content)];
+            if self.workflow == Workflow::Confirm {
+                lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
+            }
             if view == 2 {
                 let engine = ["proxy.caddy", "proxy.nginx", "proxy.ols"][self.app_index % 3];
                 lines.push(Line::from(format!(
@@ -767,9 +830,6 @@ impl<'a> TuiApp<'a> {
                     lines.push(Line::from(format!("• {} — {}", step.id, step.action)));
                 }
             }
-            if self.workflow == Workflow::Confirm {
-                lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
-            }
             if let Some(result) = &self.result {
                 lines.push(Line::from(result.clone()));
             }
@@ -779,11 +839,18 @@ impl<'a> TuiApp<'a> {
         };
 
         let mut lines: Vec<Line> = Vec::new();
-        let memory_badge = memory_badge(total_memory_mib(), app.ram_mib, self.i18n.lang());
+        let memory_badge = memory_badge(
+            self.memory_mib.map(|(total, _)| total),
+            app.ram_mib,
+            self.i18n.lang(),
+        );
         lines.push(Line::from(Span::styled(
             format!("{} ({}) · {memory_badge}", app.name, app.id),
             Style::default().add_modifier(Modifier::BOLD),
         )));
+        if self.workflow == Workflow::Confirm {
+            lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
+        }
         lines.push(Line::from(format!(
             "{}: {} MiB · {}",
             self.i18n.t("tui.ram"),
@@ -874,10 +941,6 @@ impl<'a> TuiApp<'a> {
             )));
         }
 
-        if self.workflow == Workflow::Confirm {
-            lines.push(Line::from(""));
-            lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
-        }
         if let Some(result) = &self.result {
             lines.push(Line::from(""));
             lines.push(Line::from(result.clone()));
@@ -911,10 +974,6 @@ fn memory_values() -> Option<(u64, u64)> {
     Some((value("MemTotal")?, value("MemAvailable")?))
 }
 
-fn total_memory_mib() -> Option<u64> {
-    memory_values().map(|(total, _)| total)
-}
-
 fn memory_badge_for(total: Option<u64>, recommended_mib: u32, lang: Lang) -> &'static str {
     match (total, lang) {
         (Some(total), _) if total < 2048 && recommended_mib >= 1024 => {
@@ -930,16 +989,6 @@ fn memory_badge_for(total: Option<u64>, recommended_mib: u32, lang: Lang) -> &'s
 
 fn memory_badge(total: Option<u64>, recommended_mib: u32, lang: Lang) -> &'static str {
     memory_badge_for(total, recommended_mib, lang)
-}
-
-fn host_status() -> (String, String, String) {
-    let os = tuxup_core::detect_current()
-        .map(|os| os.pretty_name().to_string())
-        .unwrap_or_else(|_| "OS unknown".to_string());
-    let (total, available) = memory_values()
-        .map(|(total, available)| (total.to_string(), available.to_string()))
-        .unwrap_or_else(|| ("?".into(), "?".into()));
-    (os, total, available)
 }
 
 fn docker_ready() -> bool {
@@ -1015,7 +1064,11 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn render(app: &TuiApp<'_>) -> String {
-        let backend = TestBackend::new(120, 40);
+        render_at(app, 120, 40)
+    }
+
+    fn render_at(app: &TuiApp<'_>, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.render(frame)).unwrap();
         terminal
@@ -1089,6 +1142,42 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_remains_visible_at_80_by_24() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.workflow, Workflow::Confirm);
+        assert!(render_at(&app, 80, 24).contains("Confirm:"));
+    }
+
+    #[test]
+    fn focus_changes_navigation_and_app_border_styles() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let border_colors = |terminal: &Terminal<TestBackend>| {
+            (0..120)
+                .filter_map(|x| {
+                    let cell = &terminal.backend().buffer()[(x, 4)];
+                    (cell.symbol() == "┌").then_some(cell.style().fg)
+                })
+                .take(2)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            border_colors(&terminal),
+            vec![Some(Color::Cyan), Some(Color::DarkGray)]
+        );
+        app.focus = Focus::Apps;
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(
+            border_colors(&terminal),
+            vec![Some(Color::DarkGray), Some(Color::Cyan)]
+        );
+    }
+
+    #[test]
     fn low_memory_badges_cover_1g_and_4g_hosts() {
         assert_eq!(
             memory_badge_for(Some(1024), 1024, Lang::En),
@@ -1099,28 +1188,47 @@ mod tests {
     }
 
     #[test]
-    fn slash_search_filters_catalog_and_help_overlay_toggles() {
+    fn slash_search_is_global_from_every_setup_view_enter_keeps_filter_and_esc_clears() {
         let catalog = tuxup_catalog::builtin();
+        for view in 0..CORE_VIEWS.len() {
+            let mut app = TuiApp::new(&catalog, Lang::En);
+            app.category_index = catalog.categories.len() + view;
+            app.handle_key(KeyCode::Char('/'));
+            for character in "navidrome".chars() {
+                app.handle_key(KeyCode::Char(character));
+            }
+            let filtered = app.current_apps();
+            assert_eq!(
+                filtered
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["navidrome"],
+                "view {view}"
+            );
+            assert!(render(&app).contains("Navidrome"), "view {view}");
+            app.handle_key(KeyCode::Enter);
+            assert!(
+                app.search.is_some(),
+                "Enter cleared search in setup view {view}"
+            );
+            assert_eq!(
+                app.current_apps()
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["navidrome"]
+            );
+            assert_eq!(app.focus, Focus::Apps);
+            app.handle_key(KeyCode::Down);
+            assert_eq!(
+                app.current_app().map(|item| item.id.as_str()),
+                Some("navidrome")
+            );
+            app.handle_key(KeyCode::Esc);
+            assert!(app.search.is_none());
+        }
         let mut app = TuiApp::new(&catalog, Lang::En);
-        app.handle_key(KeyCode::Char('/'));
-        app.handle_key(KeyCode::Char('n'));
-        app.handle_key(KeyCode::Char('a'));
-        app.handle_key(KeyCode::Char('v'));
-        app.handle_key(KeyCode::Char('i'));
-        app.handle_key(KeyCode::Char('d'));
-        app.handle_key(KeyCode::Char('r'));
-        app.handle_key(KeyCode::Char('o'));
-        app.handle_key(KeyCode::Char('m'));
-        app.handle_key(KeyCode::Char('e'));
-        assert_eq!(
-            app.current_apps()
-                .iter()
-                .map(|item| item.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["navidrome"]
-        );
-        app.handle_key(KeyCode::Esc);
-        assert!(app.search.is_none());
         app.handle_key(KeyCode::Char('?'));
         assert!(app.help_open);
         assert!(render(&app).contains("Safe preview"));
@@ -1151,6 +1259,7 @@ mod tests {
         app.handle_key(KeyCode::Enter);
         assert_eq!(app.workflow, Workflow::Confirm);
         assert!(app.cached_preview.is_some());
+        assert!(render(&app).contains("Confirm:"));
         app.handle_key(KeyCode::Char('n'));
         assert_eq!(app.workflow, Workflow::Result);
         assert!(app.result.as_deref().unwrap().contains("Cancelled"));

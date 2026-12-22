@@ -1068,7 +1068,7 @@ mod tests {
             }
         }
 
-        for unit in ["demo.service", "operator@example.invalid"] {
+        for unit in ["demo.service", concat!("_demo", "@instance-1.service")] {
             for step in [
                 UninstallStep::SystemctlStop {
                     unit: unit.to_string(),
