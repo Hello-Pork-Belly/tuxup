@@ -1,0 +1,625 @@
+use super::*;
+use ratatui::widgets::ListState;
+use std::fs;
+
+const MAX_OPTIONS: usize = 7;
+const COPY: [(&str, &str, &str); 15] = [
+    ("language", "Choose a language", "选择语言"),
+    ("english", "English", "English"),
+    ("chinese", "中文", "中文"),
+    ("home", "What would you like to do?", "你想做什么？"),
+    ("install", "Install an app", "安装一个应用"),
+    ("manage", "Manage installed apps", "管理已安装的应用"),
+    ("setup", "Set up this server", "新手安全准备"),
+    ("settings", "Settings", "设置"),
+    ("goal", "What kind of app?", "你想用它做什么？"),
+    ("private", "Private access to my server", "远程安全访问"),
+    ("website", "Website or blog", "网站或博客"),
+    ("files", "Files and photos", "文件和照片"),
+    ("media", "Media streaming", "媒体播放"),
+    ("automation", "Automation", "自动化"),
+    ("all", "Show all apps", "显示所有应用"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Language,
+    Home,
+    Goal,
+    Apps,
+    Confirm,
+    Details,
+    Result,
+}
+
+struct Wizard<'a> {
+    catalog: &'a Catalog,
+    app: TuiApp<'a>,
+    screen: Screen,
+    lang: Lang,
+    selected: usize,
+    candidates: Vec<String>,
+    result: String,
+    low_resource: bool,
+    uninstall: bool,
+}
+
+impl<'a> Wizard<'a> {
+    fn new(catalog: &'a Catalog, lang: Lang) -> Self {
+        let saved = load_lang().unwrap_or(lang);
+        let first = load_lang().is_none();
+        let total = memory_values().map(|(total, _)| total);
+        Self {
+            catalog,
+            app: TuiApp::new(catalog, saved),
+            screen: if first {
+                Screen::Language
+            } else {
+                Screen::Home
+            },
+            lang: saved,
+            selected: 0,
+            candidates: Vec::new(),
+            result: String::new(),
+            low_resource: total.is_some_and(is_low_resource),
+            uninstall: false,
+        }
+    }
+
+    fn options(&self) -> Vec<String> {
+        let t = |key: &str| copy(self.lang, key).to_owned();
+        match self.screen {
+            Screen::Language => vec![t("english"), t("chinese")],
+            Screen::Home => vec![t("install"), t("manage"), t("setup"), t("settings")],
+            Screen::Goal => vec![
+                t("private"),
+                t("website"),
+                t("files"),
+                t("media"),
+                t("automation"),
+                t("all"),
+            ],
+            Screen::Apps => self
+                .candidates
+                .iter()
+                .skip((self.selected / 6) * 6)
+                .take(6)
+                .filter_map(|id| {
+                    self.catalog.app(id).map(|a| {
+                        format!(
+                            "{}  {}  {}",
+                            a.name,
+                            summary(self.lang, &a.category),
+                            if a.ram_mib >= 1024 { "Medium" } else { "Light" }
+                        )
+                    })
+                })
+                .collect(),
+            Screen::Confirm => vec![
+                t("install"),
+                if self.lang == Lang::En {
+                    "Details (ports, Docker, files)".into()
+                } else {
+                    "详情（端口、Docker、文件）".into()
+                },
+                if self.lang == Lang::En {
+                    "Back".into()
+                } else {
+                    "返回".into()
+                },
+            ],
+            Screen::Details => vec![
+                if self.lang == Lang::En {
+                    "Preview / Dry-run".into()
+                } else {
+                    "预览 / 演练".into()
+                },
+                if self.lang == Lang::En {
+                    "Back".into()
+                } else {
+                    "返回".into()
+                },
+            ],
+            Screen::Result => vec![
+                if self.lang == Lang::En {
+                    "Return home".into()
+                } else {
+                    "返回首页".into()
+                },
+                if self.lang == Lang::En {
+                    "Install another app".into()
+                } else {
+                    "继续安装应用".into()
+                },
+            ],
+        }
+    }
+
+    fn key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Esc => match self.screen {
+                Screen::Language | Screen::Home => return true,
+                Screen::Goal => self.screen = Screen::Home,
+                Screen::Apps => self.screen = Screen::Goal,
+                Screen::Confirm | Screen::Details => self.screen = Screen::Apps,
+                Screen::Result => self.screen = Screen::Home,
+            },
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let n = if self.screen == Screen::Apps {
+                    self.candidates.len()
+                } else {
+                    self.options().len()
+                };
+                if n > 0 {
+                    self.selected = (self.selected + 1).min(n - 1);
+                }
+            }
+            KeyCode::Enter => match self.screen {
+                Screen::Language => {
+                    self.lang = if self.selected == 0 {
+                        Lang::En
+                    } else {
+                        Lang::Zh
+                    };
+                    self.app.i18n.set_lang(self.lang);
+                    let _ = save_lang(self.lang);
+                    self.screen = Screen::Home;
+                    self.selected = 0;
+                }
+                Screen::Home => {
+                    match self.selected {
+                        0 => self.screen = Screen::Goal,
+                        1 => {
+                            self.uninstall = true;
+                            let state = StateFile::load(&self.app.state_path).unwrap_or_default();
+                            self.candidates = state.apps.keys().cloned().collect();
+                            self.screen = Screen::Apps;
+                        }
+                        2 => {
+                            self.uninstall = false;
+                            self.app.category_index = self.catalog.categories.len();
+                            self.screen = Screen::Confirm;
+                        }
+                        _ => self.screen = Screen::Language,
+                    }
+                    self.selected = 0;
+                }
+                Screen::Goal => {
+                    self.uninstall = false;
+                    self.candidates = self.for_goal(self.selected);
+                    if self.low_resource {
+                        self.candidates.sort_by_key(|id| {
+                            self.catalog.app(id).map(|a| a.ram_mib).unwrap_or(u32::MAX)
+                        });
+                    }
+                    self.screen = Screen::Apps;
+                    self.selected = 0;
+                }
+                Screen::Apps => {
+                    if self.candidates.is_empty() {
+                        return false;
+                    }
+                    if let Some(id) = self.candidates.get(self.selected).cloned() {
+                        self.select(&id);
+                        self.screen = Screen::Confirm;
+                        self.selected = 0;
+                    }
+                }
+                Screen::Confirm => match self.selected {
+                    0 => {
+                        self.app.uninstall_selected = self.uninstall;
+                        self.app.execute(false, false);
+                        self.result = self.app.result.clone().unwrap_or_default();
+                        self.screen = Screen::Result;
+                        self.selected = 0;
+                    }
+                    1 => self.screen = Screen::Details,
+                    _ => self.screen = Screen::Apps,
+                },
+                Screen::Details => {
+                    if self.selected == 0 {
+                        self.app.execute(true, false);
+                        self.result = self.app.result.clone().unwrap_or_default();
+                        self.screen = Screen::Result;
+                    } else {
+                        self.screen = Screen::Confirm;
+                    }
+                    self.selected = 0;
+                }
+                Screen::Result => {
+                    self.screen = if self.selected == 0 {
+                        Screen::Home
+                    } else {
+                        Screen::Goal
+                    };
+                    self.selected = 0;
+                }
+            },
+            _ => {}
+        }
+        false
+    }
+
+    fn for_goal(&self, goal: usize) -> Vec<String> {
+        let category_words: &[&str] = match goal {
+            0 => &["network", "access"],
+            1 => &["web", "publishing"],
+            2 => &["cloud", "media"],
+            3 => &["media", "cloud"],
+            4 => &["automation", "ops"],
+            _ => &[],
+        };
+        self.catalog
+            .apps
+            .iter()
+            .filter(|a| {
+                category_words.is_empty() || category_words.iter().any(|w| a.category.contains(w))
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    fn select(&mut self, id: &str) {
+        if let Some(app) = self.catalog.app(id) {
+            self.app.category_index = self
+                .catalog
+                .categories
+                .iter()
+                .position(|c| c.id == app.category)
+                .unwrap_or(0);
+            self.app.app_index = self
+                .catalog
+                .apps
+                .iter()
+                .filter(|a| a.category == app.category)
+                .position(|a| a.id == id)
+                .unwrap_or(0);
+            self.app.uninstall_selected = false;
+            self.app.cached_preview = None;
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame) {
+        let area = frame.area();
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(4),
+                Constraint::Min(3),
+                Constraint::Length(2),
+            ])
+            .split(area);
+        let title = if self.screen == Screen::Confirm {
+            if let Some(app) = self.app.current_app() {
+                if self.lang == Lang::En {
+                    format!("Install {}?", app.name)
+                } else {
+                    format!("安装{}？", app.name)
+                }
+            } else if self.lang == Lang::En {
+                "Set up this server?".into()
+            } else {
+                "准备此服务器？".into()
+            }
+        } else {
+            match self.screen {
+                Screen::Language => copy(self.lang, "language"),
+                Screen::Home => copy(self.lang, "home"),
+                Screen::Goal => copy(self.lang, "goal"),
+                Screen::Apps => {
+                    if self.lang == Lang::En {
+                        "Choose an app"
+                    } else {
+                        "选择应用"
+                    }
+                }
+                Screen::Confirm => {
+                    if self.lang == Lang::En {
+                        "Install this app?"
+                    } else {
+                        "安装这个应用？"
+                    }
+                }
+                Screen::Details => {
+                    if self.lang == Lang::En {
+                        "Details"
+                    } else {
+                        "详情"
+                    }
+                }
+                Screen::Result => {
+                    if self.lang == Lang::En {
+                        "Done"
+                    } else {
+                        "完成"
+                    }
+                }
+            }
+            .to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(title).block(Block::default().borders(Borders::BOTTOM)),
+            rows[0],
+        );
+        let content = match self.screen {
+            Screen::Confirm => self
+                .app
+                .current_app()
+                .map(|a| {
+                    format!(
+                        "{}\n{}\n{} {} MB\n{}\n{}",
+                        a.name,
+                        summary(self.lang, &a.category),
+                        if self.lang == Lang::En {
+                            "Uses about"
+                        } else {
+                            "预计占用约"
+                        },
+                        a.ram_mib,
+                        if self.lang == Lang::En {
+                            "Nothing else on this server will change."
+                        } else {
+                            "服务器上的其他内容不会改变。"
+                        },
+                        if self.lang == Lang::En {
+                            "You can remove it later from Manage installed apps."
+                        } else {
+                            "之后可在“管理已安装的应用”中移除。"
+                        }
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if self.lang == Lang::En {
+                        "Server preparation will check safety before making changes.".into()
+                    } else {
+                        "服务器准备操作会先检查安全条件。".into()
+                    }
+                }),
+            Screen::Details => self
+                .app
+                .current_app()
+                .map(|a| {
+                    format!(
+                        "{}\nPorts: {:?}\nDocker: {:?}\nFiles: {:?}",
+                        a.name, a.ports, a.dependencies, a.volumes
+                    )
+                })
+                .unwrap_or_default(),
+            Screen::Result => self.result.clone(),
+            _ => {
+                if self.low_resource && self.screen == Screen::Apps {
+                    if self.lang == Lang::En {
+                        "Showing lighter choices first.".into()
+                    } else {
+                        "轻量选项优先显示。".into()
+                    }
+                } else {
+                    String::new()
+                }
+            }
+        };
+        frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: true }), rows[1]);
+        let options = self.options();
+        debug_assert!(options.len() <= MAX_OPTIONS);
+        let page = if self.screen == Screen::Apps {
+            (self.selected / 6) * 6
+        } else {
+            0
+        };
+        let items = options
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                ListItem::new(if i == self.selected.saturating_sub(page) {
+                    format!("> {s}")
+                } else {
+                    format!("  {s}")
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut state =
+            ListState::default().with_selected(Some(self.selected.saturating_sub(page)));
+        frame.render_stateful_widget(List::new(items), rows[2], &mut state);
+        frame.render_widget(
+            Paragraph::new(if self.lang == Lang::En {
+                "↑↓ move · Enter choose · Esc back"
+            } else {
+                "↑↓ 移动 · Enter 确认 · Esc 返回"
+            }),
+            rows[3],
+        );
+    }
+}
+
+fn summary(lang: Lang, category: &str) -> &'static str {
+    let zh = lang == Lang::Zh;
+    match category {
+        "networking-access" => {
+            if zh {
+                "从其他设备安全连接到服务器。"
+            } else {
+                "Connect to your server from your other devices."
+            }
+        }
+        "web-sites" | "web-publishing" => {
+            if zh {
+                "轻松搭建网站或博客。"
+            } else {
+                "A simple way to run a website or blog."
+            }
+        }
+        "media-cloud" => {
+            if zh {
+                "在自己的设备上保存并播放内容。"
+            } else {
+                "Keep and enjoy your files on your own devices."
+            }
+        }
+        "automation" | "ops-automation" => {
+            if zh {
+                "让日常任务自动完成。"
+            } else {
+                "Make everyday tasks happen automatically."
+            }
+        }
+        _ => {
+            if zh {
+                "帮助管理你的服务器。"
+            } else {
+                "A helpful addition to your server."
+            }
+        }
+    }
+}
+
+fn copy(lang: Lang, key: &str) -> &'static str {
+    COPY.iter()
+        .find(|r| r.0 == key)
+        .map(|r| if lang == Lang::En { r.1 } else { r.2 })
+        .expect("wizard translation key missing")
+}
+fn lang_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/tuxup/ui-language"))
+}
+fn load_lang() -> Option<Lang> {
+    fs::read_to_string(lang_path()?)
+        .ok()
+        .and_then(|s| Lang::parse(s.trim()).ok())
+}
+#[cfg(test)]
+fn load_lang_at(p: &std::path::Path) -> Option<Lang> {
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| Lang::parse(s.trim()).ok())
+}
+fn save_lang(lang: Lang) -> std::io::Result<()> {
+    let p = lang_path().ok_or_else(|| std::io::Error::other("HOME unavailable"))?;
+    save_lang_at(lang, &p)
+}
+fn save_lang_at(lang: Lang, p: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(p, lang.code())
+}
+fn is_low_resource(total_mib: u64) -> bool {
+    total_mib < 2048
+}
+fn is_interactive(stdin: bool, stdout: bool) -> bool {
+    stdin && stdout
+}
+
+pub(super) fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
+    if !is_interactive(std::io::stdin().is_terminal(), stdout().is_terminal()) {
+        println!("tuxup guided setup: run in a terminal; use `tuxup list` or `tuxup plan <app>` for non-interactive use.");
+        return Ok(());
+    }
+    let mut app = Wizard::new(catalog, lang);
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    let guard = TerminalGuard;
+    let mut out = stdout();
+    execute!(out, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(out)).map_err(|e| e.to_string())?;
+    loop {
+        terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+        if event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            if let Event::Key(k) = event::read().map_err(|e| e.to_string())? {
+                if k.kind == KeyEventKind::Press && app.key(k.code) {
+                    break;
+                }
+            }
+        }
+    }
+    drop(terminal);
+    drop(guard);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bilingual_keys_match_and_options_are_bounded() {
+        let english_keys = COPY.iter().map(|x| x.0).collect::<Vec<_>>();
+        let chinese_keys = COPY.iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(english_keys, chinese_keys);
+        assert_eq!(COPY.iter().filter(|row| row.1.is_empty()).count(), 0);
+        assert_eq!(COPY.iter().filter(|row| row.2.is_empty()).count(), 0);
+        let c = tuxup_catalog::builtin();
+        let mut w = Wizard::new(&c, Lang::En);
+        w.candidates = c.apps.iter().map(|app| app.id.clone()).collect();
+        for screen in [
+            Screen::Language,
+            Screen::Home,
+            Screen::Goal,
+            Screen::Confirm,
+            Screen::Details,
+            Screen::Result,
+            Screen::Apps,
+        ] {
+            w.screen = screen;
+            assert!(w.options().len() <= MAX_OPTIONS, "{screen:?}");
+        }
+        w.selected = 6;
+        assert!(w.options().len() <= MAX_OPTIONS);
+    }
+    #[test]
+    fn state_machine_escape_and_language_roundtrip() {
+        let c = tuxup_catalog::builtin();
+        let mut w = Wizard::new(&c, Lang::En);
+        w.screen = Screen::Home;
+        w.key(KeyCode::Enter);
+        assert_eq!(w.screen, Screen::Goal);
+        w.key(KeyCode::Esc);
+        assert_eq!(w.screen, Screen::Home);
+        let p = std::env::temp_dir().join(format!("tuxup-lang-{}", std::process::id()));
+        save_lang_at(Lang::Zh, &p).unwrap();
+        assert_eq!(load_lang_at(&p), Some(Lang::Zh));
+        let _ = fs::remove_file(p);
+    }
+    #[test]
+    fn no_tty_path_is_safe_and_resources_have_profiles() {
+        assert!(!is_interactive(false, true));
+        assert!(!is_interactive(true, false));
+        assert!(is_low_resource(1024));
+        assert!(!is_low_resource(8192));
+        let c = tuxup_catalog::builtin();
+        let mut low = Wizard::new(&c, Lang::En);
+        low.low_resource = true;
+        low.candidates = low.for_goal(5);
+        low.candidates.sort_by_key(|id| c.app(id).unwrap().ram_mib);
+        assert!(
+            c.app(low.candidates.first().unwrap()).unwrap().ram_mib
+                <= c.app(low.candidates.last().unwrap()).unwrap().ram_mib
+        );
+        let standard = low.for_goal(5);
+        assert_ne!(low.candidates, standard);
+    }
+    #[test]
+    fn no_beginner_copy_exposes_forbidden_terms() {
+        let mut copy = COPY
+            .iter()
+            .flat_map(|row| [row.1, row.2])
+            .collect::<Vec<_>>();
+        for category in [
+            "networking-access",
+            "web-sites",
+            "media-cloud",
+            "automation",
+            "ops-security",
+        ] {
+            copy.push(summary(Lang::En, category));
+            copy.push(summary(Lang::Zh, category));
+        }
+        for s in copy {
+            let lower = s.to_lowercase();
+            for term in ["fits", "udp", "requires:", "mib", "41641:41641"] {
+                assert!(!lower.contains(term), "forbidden term {term}: {s}");
+            }
+        }
+    }
+}

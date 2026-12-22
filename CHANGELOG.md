@@ -1,5 +1,13 @@
 # Changelog
 
+## [v1.2.0] - 2026-12-22
+
+### Added
+- Added a single-column, keyboard-guided first-run interface with English and Chinese language selection and a retained `--advanced` classic interface.
+
+### Changed
+- Bumped the workspace version to `1.2.0`.
+
 ## [v1.1.0] - 2026-12-22
 
 ### Added
