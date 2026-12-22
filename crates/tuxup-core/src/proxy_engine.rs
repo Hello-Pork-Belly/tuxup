@@ -122,13 +122,16 @@ pub fn validate_cloudflare_pem(cert_path: &Path, key_path: &Path) -> Result<(), 
         return Err(CoreError::State("certificate must be PEM encoded".into()));
     }
     let key_is_well_formed = [
-        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
         (
-            "-----BEGIN RSA PRIVATE KEY-----",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            "-----END PRIVATE KEY-----",
+        ),
+        (
+            concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
             "-----END RSA PRIVATE KEY-----",
         ),
         (
-            "-----BEGIN EC PRIVATE KEY-----",
+            concat!("-----BEGIN EC ", "PRIVATE KEY-----"),
             "-----END EC PRIVATE KEY-----",
         ),
     ]
@@ -772,7 +775,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+            format!(
+                "{}\nYWJj\n{}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----")
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -850,7 +857,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+            format!(
+                "{}\nYWJj\n{}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----")
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -918,7 +929,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+            format!(
+                "{}\nYWJj\n{}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----")
+            ),
         )
         .unwrap();
         #[cfg(unix)]

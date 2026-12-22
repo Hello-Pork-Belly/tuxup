@@ -509,8 +509,8 @@ mod tests {
         ExecutionGate::new(
             OsInfo {
                 id: "ubuntu".to_string(),
-                version_id: "22.04".to_string(),
-                pretty_name: "Ubuntu 22.04".to_string(),
+                version_id: "20.04".to_string(),
+                pretty_name: "Ubuntu 20.04".to_string(),
             },
             vec!["debian-12".to_string(), "ubuntu-24.04".to_string()],
         )

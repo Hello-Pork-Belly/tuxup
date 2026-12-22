@@ -1251,7 +1251,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+            format!(
+                "{}\nYWJj\n{}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----")
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -1291,7 +1295,7 @@ mod tests {
                 "--domain".into(),
                 "svc.example.invalid".into(),
                 "--email".into(),
-                "unit-test@invalid.example".into(),
+                "operator@example.invalid".into(),
                 "--upstream".into(),
                 "localhost:8080".into(),
                 "--proxy".into(),

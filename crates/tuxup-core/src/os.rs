@@ -64,6 +64,7 @@ fn unquote(value: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportedOs {
     DebianBookworm,
+    UbuntuJammy,
     UbuntuNoble,
 }
 
@@ -72,6 +73,7 @@ impl SupportedOs {
     pub fn id(self) -> &'static str {
         match self {
             SupportedOs::DebianBookworm => "debian-12",
+            SupportedOs::UbuntuJammy => "ubuntu-22.04",
             SupportedOs::UbuntuNoble => "ubuntu-24.04",
         }
     }
@@ -79,17 +81,19 @@ impl SupportedOs {
     pub fn pretty_name(self) -> &'static str {
         match self {
             SupportedOs::DebianBookworm => "Debian 12 (bookworm)",
+            SupportedOs::UbuntuJammy => "Ubuntu 22.04 LTS (jammy)",
             SupportedOs::UbuntuNoble => "Ubuntu 24.04 LTS (noble)",
         }
     }
 
-    /// Fail-closed gate: only Debian 12 and Ubuntu 24.04 are accepted.
+    /// Fail-closed gate for explicitly supported Debian and Ubuntu releases.
     pub fn from_info(info: &OsInfo) -> Result<Self, CoreError> {
         match (info.id.as_str(), info.version_id.as_str()) {
             ("debian", "12") => Ok(SupportedOs::DebianBookworm),
+            ("ubuntu", "22.04") => Ok(SupportedOs::UbuntuJammy),
             ("ubuntu", "24.04") => Ok(SupportedOs::UbuntuNoble),
             _ => Err(CoreError::UnsupportedOs(format!(
-                "{} (id={}, version_id={}); supported: Debian 12, Ubuntu 24.04",
+                "{} (id={}, version_id={}); supported: Debian 12, Ubuntu 22.04, Ubuntu 24.04",
                 info.pretty_name, info.id, info.version_id
             ))),
         }
@@ -131,6 +135,7 @@ impl ExecutionGate {
     pub fn allow(os: SupportedOs) -> Self {
         let (id, version_id) = match os {
             SupportedOs::DebianBookworm => ("debian", "12"),
+            SupportedOs::UbuntuJammy => ("ubuntu", "22.04"),
             SupportedOs::UbuntuNoble => ("ubuntu", "24.04"),
         };
         Self::new(
@@ -196,8 +201,17 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ubuntu_jammy_and_execution_gate() {
+        let raw = "ID=ubuntu\nVERSION_ID=\"22.04\"\nPRETTY_NAME=\"Ubuntu 22.04 LTS (jammy)\"\n";
+        assert_eq!(SupportedOs::detect(raw).unwrap(), SupportedOs::UbuntuJammy);
+        let gate =
+            ExecutionGate::from_release_contents(raw, &["ubuntu-22.04".to_string()]).unwrap();
+        assert_eq!(gate.check().unwrap(), SupportedOs::UbuntuJammy);
+    }
+
+    #[test]
     fn rejects_unsupported_versions() {
-        let ubuntu = "ID=ubuntu\nVERSION_ID=\"22.04\"\n";
+        let ubuntu = "ID=ubuntu\nVERSION_ID=\"20.04\"\n";
         assert!(SupportedOs::detect(ubuntu).is_err());
 
         let debian = "ID=debian\nVERSION_ID=\"11\"\n";
@@ -234,7 +248,7 @@ mod tests {
     #[test]
     fn gate_rejects_unsupported_host_os() {
         let gate = ExecutionGate::from_release_contents(
-            "ID=ubuntu\nVERSION_ID=\"22.04\"\n",
+            "ID=ubuntu\nVERSION_ID=\"20.04\"\n",
             &["ubuntu-24.04".to_string()],
         )
         .unwrap();

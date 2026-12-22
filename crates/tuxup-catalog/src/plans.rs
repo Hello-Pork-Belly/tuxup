@@ -668,7 +668,7 @@ mod m2_tests {
 
         let site = ProxySiteConfig {
             domain: "notes.example.com".to_string(),
-            email: "admin@example.com".to_string(),
+            email: "admin@example.invalid".to_string(),
             upstream: "localhost:8080".to_string(),
             guide_url: None,
         };

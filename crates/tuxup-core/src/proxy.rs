@@ -247,7 +247,7 @@ pub fn build_proxy_site_plan(site: &ProxySiteConfig) -> Result<Plan, CoreError> 
 pub fn build_proxy_remove_plan(domain: &str) -> Result<Plan, CoreError> {
     let dummy = ProxySiteConfig {
         domain: domain.to_string(),
-        email: "admin@example.com".to_string(),
+        email: "admin@example.invalid".to_string(),
         upstream: "localhost:8080".to_string(),
         guide_url: None,
     };
@@ -295,7 +295,7 @@ mod tests {
     fn proxy_rejects_invalid_domain_email_or_caddy_injection() {
         let bad_domain = ProxySiteConfig {
             domain: "not a domain".to_string(),
-            email: "ops@example.com".to_string(),
+            email: "ops@example.invalid".to_string(),
             upstream: "localhost:8080".to_string(),
             guide_url: None,
         };
@@ -303,7 +303,7 @@ mod tests {
 
         let bad_upstream = ProxySiteConfig {
             domain: "app.example.com".to_string(),
-            email: "ops@example.com".to_string(),
+            email: "ops@example.invalid".to_string(),
             upstream: "localhost:8080\n}".to_string(),
             guide_url: None,
         };
@@ -365,7 +365,7 @@ mod tests {
     fn proxy_rolls_back_site_file_when_caddy_validate_fails() {
         let site = ProxySiteConfig {
             domain: "app.example.com".to_string(),
-            email: "ops@example.com".to_string(),
+            email: "ops@example.invalid".to_string(),
             upstream: "localhost:8080".to_string(),
             guide_url: None,
         };

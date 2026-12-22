@@ -12,7 +12,7 @@ pub const MIN_HOST_RAM_MIB: u32 = 2048;
 /// Lower bound for a meaningful per-app recommendation.
 pub const MIN_APP_RAM_MIB: u32 = 32;
 /// Supported OS identifiers shared with the core OS gate.
-pub const SUPPORTED_OS_IDS: [&str; 2] = ["debian-12", "ubuntu-24.04"];
+pub const SUPPORTED_OS_IDS: [&str; 3] = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"];
 /// System dependencies that may appear alongside catalog app ids.
 pub const SYSTEM_DEPENDENCIES: [&str; 3] = ["docker", "systemd", "curl"];
 
@@ -1068,7 +1068,7 @@ mod tests {
             }
         }
 
-        for unit in ["demo.service", "_demo@instance-1.service"] {
+        for unit in ["demo.service", "operator@example.invalid"] {
             for step in [
                 UninstallStep::SystemctlStop {
                     unit: unit.to_string(),
