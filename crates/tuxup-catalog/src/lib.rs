@@ -118,6 +118,21 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_app_declares_all_supported_os_releases() {
+        let catalog = builtin();
+        assert_eq!(catalog.apps.len(), 22);
+        for app in &catalog.apps {
+            for os in ["debian-12", "ubuntu-22.04", "ubuntu-24.04"] {
+                assert!(
+                    app.supported_os.iter().any(|supported| supported == os),
+                    "{} missing {os}",
+                    app.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn builtin_has_no_immich() {
         assert!(builtin().app("immich").is_none());
     }

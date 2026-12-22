@@ -1,5 +1,15 @@
 # Changelog
 
+## [v1.1.0] - 2026-12-22
+
+### Added
+- Added Ubuntu 22.04 LTS (jammy) support across the OS gate, application catalog, Docker setup, CLI, and MCP schemas while keeping unsupported systems fail-closed.
+- Refreshed the TUI for first-time users with host readiness, focused navigation, app search, contextual help, memory-fit hints, and an explicit safe-preview guide in English and Chinese.
+
+### Changed
+- Updated the beginner-focused README, supported-platform matrix, installer quick start, and TUI preview.
+- Bumped the workspace version to `1.1.0`.
+
 ## [v1.0.0] - 2026-12-22
 
 ### Added

@@ -52,6 +52,7 @@ pub fn build_docker_install_plan(
     config.validate()?;
     let (distro, codename) = match os {
         SupportedOs::DebianBookworm => ("debian", "bookworm"),
+        SupportedOs::UbuntuJammy => ("ubuntu", "jammy"),
         SupportedOs::UbuntuNoble => ("ubuntu", "noble"),
     };
 
@@ -239,7 +240,11 @@ mod tests {
 
     #[test]
     fn docker_install_shell_syntax_is_valid_for_debian_and_ubuntu() {
-        for os in [SupportedOs::DebianBookworm, SupportedOs::UbuntuNoble] {
+        for os in [
+            SupportedOs::DebianBookworm,
+            SupportedOs::UbuntuJammy,
+            SupportedOs::UbuntuNoble,
+        ] {
             let plan = build_docker_install_plan(&DockerConfig::default(), os).unwrap();
             let Action::Command { args, .. } = &plan.steps[0].action else {
                 panic!("expected command action");

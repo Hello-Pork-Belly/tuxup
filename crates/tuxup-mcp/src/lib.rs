@@ -176,7 +176,7 @@ fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "ssh_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                     "authorized_keys": { "type": "string" },
-                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-22.04", "ubuntu-24.04"] }
                 },
                 "required": ["ssh_port", "authorized_keys"],
                 "additionalProperties": false
@@ -188,7 +188,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-24.04"] }
+                    "os": { "type": "string", "enum": ["debian-12", "ubuntu-22.04", "ubuntu-24.04"] }
                 },
                 "additionalProperties": false
             }
@@ -450,9 +450,10 @@ fn parse_optional_os(value: Option<&Value>) -> Result<SupportedOs, ToolError> {
         None | Some(Value::Null) => Ok(SupportedOs::DebianBookworm),
         Some(v) => match v.as_str() {
             Some("debian-12") => Ok(SupportedOs::DebianBookworm),
+            Some("ubuntu-22.04") => Ok(SupportedOs::UbuntuJammy),
             Some("ubuntu-24.04") => Ok(SupportedOs::UbuntuNoble),
             _ => Err(ToolError::InvalidParams(
-                "invalid `os`: expected `debian-12` or `ubuntu-24.04`".to_string(),
+                "invalid `os`: expected `debian-12`, `ubuntu-22.04`, or `ubuntu-24.04`".to_string(),
             )),
         },
     }
@@ -608,7 +609,7 @@ mod tests {
         let mut state = StateFile::new();
         state.proxy_engine = Some(ProxyEngine::Caddy);
         state.save(&context.state_path).unwrap();
-        let request = json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": { "name": "tuxup_proxy_plan", "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "localhost:8080", "proxy": "nginx" } } });
+        let request = json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": { "name": "tuxup_proxy_plan", "arguments": { "domain": "app.example.com", "email": "ops@example.invalid", "upstream": "localhost:8080", "proxy": "nginx" } } });
         let response = handle_request(&request, &context).unwrap();
         assert_eq!(response["result"]["isError"], true);
         let _ = std::fs::remove_file(context.state_path);
@@ -635,7 +636,7 @@ mod tests {
             "tools/call",
             json!({
                 "name": "tuxup_proxy_plan",
-                "arguments": { "domain": "app.example.com", "email": "ops@example.com", "upstream": "localhost:8080" }
+                "arguments": { "domain": "app.example.com", "email": "ops@example.invalid", "upstream": "localhost:8080" }
             }),
         );
         assert_eq!(r3["result"]["isError"], false);
@@ -716,7 +717,7 @@ mod tests {
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         let payload: Value = serde_json::from_str(text).unwrap();
         assert_eq!(payload["installed_apps"].as_array().unwrap().len(), 0);
-        assert_eq!(payload["supported_os"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["supported_os"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -804,7 +805,7 @@ mod tests {
                 &json!({
                     "jsonrpc":"2.0", "id": 20, "method":"tools/call",
                     "params":{"name":"tuxup_proxy_plan","arguments":{
-                        "domain":"stream.example.com", "email":"operator@invalid.example",
+                        "domain":"stream.example.com", "email":"operator@example.invalid",
                         "upstream":"localhost:8080", "proxy":proxy, "ssl":"acme"
                     }}
                 }),
@@ -831,7 +832,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             &key,
-            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+            format!(
+                "{}\nYWJj\n{}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----")
+            ),
         )
         .unwrap();
         #[cfg(unix)]

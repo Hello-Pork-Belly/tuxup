@@ -7,7 +7,7 @@ use crate::error::CoreError;
 use crate::os::SupportedOs;
 use crate::plan::Plan;
 
-/// Declarative parameters for Debian 12 / Ubuntu 24.04 VPS hardening.
+/// Declarative parameters for Debian 12 and Ubuntu 22.04/24.04 VPS hardening.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardenConfig {
     pub ssh_port: u16,
@@ -667,6 +667,18 @@ exit 0
         let mut exec2 = MockExecutor::new().fail_on("harden-sshd-preflight");
         let report2 = apply(&plan, &mut exec2, &gate).unwrap();
         assert_eq!(report2.status, ApplyStatus::RolledBack);
+    }
+
+    #[test]
+    fn harden_plan_supports_ubuntu_jammy() {
+        let cfg = HardenConfig::new(2222, "/root/.ssh/authorized_keys");
+        let plan = build_harden_plan(&cfg, SupportedOs::UbuntuJammy).unwrap();
+        let gate = ExecutionGate::allow(SupportedOs::UbuntuJammy);
+        let mut exec = MockExecutor::new();
+        assert_eq!(
+            apply(&plan, &mut exec, &gate).unwrap().status,
+            ApplyStatus::Applied
+        );
     }
 
     #[test]
