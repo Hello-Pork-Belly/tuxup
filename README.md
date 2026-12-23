@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="tuxup >_ logo" width="120">
+</p>
+
 # tuxup
 
-**A beginner-friendly Rust TUI and CLI for safely self-hosting apps on a Linux VPS.** Preview every change before you confirm it, with clear setup guidance and low-memory hints for entry-level servers.
+**A beginner-friendly Rust TUI and CLI for safely self-hosting apps on a Linux VPS.** Explore a change plan before applying it, with clear setup guidance and low-memory hints for entry-level servers.
 
 `tuxup` supports Debian 12 (bookworm), Ubuntu 22.04 LTS (jammy), and Ubuntu 24.04 LTS (noble) on x86_64 and ARM64. Unsupported operating systems fail closed.
 
@@ -9,27 +13,32 @@
 Install the latest stable release:
 
 ```sh
-curl -fsSL https://sh.horizontech.page/install.sh | sh
+curl -fsSL https://sh.horizontech.page | sh
 ```
 
 Preview the installer without changing the machine:
 
 ```sh
-curl -fsSL https://sh.horizontech.page/install.sh | sh -s -- --dry-run
+curl -fsSL https://sh.horizontech.page | sh -s -- --dry-run
 ```
 
-Start the beginner-friendly interface with `tuxup` or `tuxup tui`. Choose an item and press `Enter` to inspect its plan; nothing is applied until you explicitly confirm. Use `Tab` or `←`/`→` to move focus, `↑`/`↓` to navigate, `/` to search, `?` for help, and `l` to switch between English and Chinese.
+## The guided wizard
+
+Run `tuxup` (or `tuxup tui`) for the default single-column novice wizard. Move with `↑` and `↓`, press `Enter` to choose, and press `Esc` to return to the previous screen; `Esc` on the home screen quits. The wizard includes a **Preview / Dry-run** step before an operation is confirmed.
 
 ```text
-┌ tuxup · Ubuntu 22.04 · RAM 1024 MiB · Docker: Not installed ┐
-│ Server Setup        │ Apps (22)             │ App preview   │
-│ Docker              │ Navidrome · 256 MiB   │ Fits · Light  │
-│ Hardening           │ File Browser · 128 MiB│ Enter to see  │
-│ Web / Proxy         │ ...                   │ a safe plan   │
-│ SSL                │                       │               │
-│ Backup / Restore    │                       │               │
-└─────────────────────────────────────────────────────────────┘
+>_ tuxup
+
+What would you like to do?
+  Install an app
+  Manage installed apps
+  Set up this server
+  Settings (Language / 中文)
+
+↑↓ move · Enter choose · Esc quit
 ```
+
+For an expert three-pane panel, run `tuxup --advanced`. It provides the classic interface with navigation, app list, and app preview panes. The wizard is the default; the panel is opt-in.
 
 ## Supported systems and low-spec VPS
 
@@ -44,10 +53,10 @@ The built-in catalog contains 22 applications. Each app shows its recommended me
 
 ## What it does
 
-- **Beginner-first TUI:** host readiness, grouped setup and apps, keyboard help, search, bilingual labels, and a structured safe preview.
+- **Beginner-first TUI:** guided host setup and app selection, keyboard help, bilingual labels, and safe previews.
 - **Safe plans:** deterministic `Plan → ChangePreview → Apply → Verify → Rollback` transactions; real changes require explicit confirmation.
 - **CLI:** `list`, `plan`, `apply`, `status`, `rollback`, `docker`, `harden`, `proxy`, `backup`, and `restore` workflows.
-- **Read-only MCP:** stdio JSON-RPC tools for listing apps, planning, and status.
+- **Read-only MCP:** stdio JSON-RPC tools for listing apps, planning, and checking status; MCP tools do not apply changes.
 - **Fail-closed OS gate:** only the three listed OS releases are accepted; each catalog entry also declares its supported systems.
 
 ## CLI examples
@@ -58,6 +67,7 @@ tuxup plan navidrome
 tuxup apply navidrome --dry-run
 tuxup status
 tuxup tui
+tuxup --advanced
 ```
 
 `apply` and other mutating operations print a change preview and require confirmation. `--dry-run` uses a mock executor and does not perform system changes. Unsupported OS releases are rejected before execution.
@@ -67,7 +77,7 @@ tuxup tui
 - `crates/tuxup-core`: OS gate, transaction engine, system executor, and state persistence.
 - `crates/tuxup-catalog`: validated TOML catalog and built-in app definitions.
 - `crates/tuxup-i18n`: English and Chinese UI localization.
-- `crates/tuxup-cli`: CLI and interactive ratatui TUI.
+- `crates/tuxup-cli`: CLI, guided wizard, and interactive ratatui TUI.
 - `crates/tuxup-mcp`: read-only stdio JSON-RPC MCP server.
 
 ## Development
