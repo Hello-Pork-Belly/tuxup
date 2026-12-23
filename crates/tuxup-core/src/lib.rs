@@ -21,6 +21,7 @@ pub fn is_valid_https_url(url: &str) -> bool {
 pub mod action;
 pub mod backup;
 pub mod docker;
+pub mod doctor;
 pub mod error;
 pub mod executor;
 pub mod harden;

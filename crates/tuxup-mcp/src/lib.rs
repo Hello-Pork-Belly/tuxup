@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 use tuxup_catalog::Catalog;
 use tuxup_core::{
     build_backup_plan, build_docker_install_plan, build_harden_plan,
-    build_proxy_engine_plan_with_installed, build_proxy_site_plan, build_restore_plan, preview,
-    BackupConfig, CoreError, DockerConfig, HardenConfig, MockExecutor, ProxyEngine,
+    build_proxy_engine_plan_with_installed, build_proxy_site_plan, build_restore_plan,
+    doctor::{diagnose, SystemDoctorProbes},
+    preview, BackupConfig, CoreError, DockerConfig, HardenConfig, MockExecutor, ProxyEngine,
     ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile, SupportedOs,
 };
 
@@ -160,6 +161,11 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "tuxup_doctor",
+            "description": "Run read-only host readiness diagnostics.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
             "name": "tuxup_status",
             "description": "Report supported OS and installed applications.",
             "inputSchema": {
@@ -284,6 +290,13 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
             let preview =
                 preview(&plan, &mut executor).map_err(|err| ToolError::Tool(err.to_string()))?;
             Ok(tool_result(&preview))
+        }
+        "tuxup_doctor" => {
+            let report = diagnose(&SystemDoctorProbes {
+                state_path: ctx.state_path.clone(),
+                authorized_keys: PathBuf::from("/root/.ssh/authorized_keys"),
+            });
+            Ok(tool_result(&report))
         }
         "tuxup_status" => {
             let payload = status_payload(ctx);
@@ -593,6 +606,7 @@ mod tests {
             vec![
                 "tuxup_list_apps",
                 "tuxup_plan",
+                "tuxup_doctor",
                 "tuxup_status",
                 "tuxup_harden_plan",
                 "tuxup_docker_plan",
@@ -601,6 +615,18 @@ mod tests {
                 "tuxup_restore_plan",
             ]
         );
+    }
+
+    #[test]
+    fn doctor_tool_returns_read_only_report() {
+        let response = call(
+            "tools/call",
+            json!({ "name": "tuxup_doctor", "arguments": {} }),
+        );
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let report: Value = serde_json::from_str(text).unwrap();
+        assert!(report["overall"].is_string());
+        assert_eq!(report["checks"].as_array().unwrap().len(), 7);
     }
 
     #[test]
@@ -782,7 +808,7 @@ mod tests {
             })
             .collect();
         assert_eq!(responses[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 9);
         let catalog_text = responses[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap();
@@ -873,7 +899,7 @@ mod tests {
             .collect();
         assert_eq!(responses.len(), 7);
         assert_eq!(responses[0]["result"]["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 9);
         let catalog: Value = serde_json::from_str(
             responses[2]["result"]["content"][0]["text"]
                 .as_str()
