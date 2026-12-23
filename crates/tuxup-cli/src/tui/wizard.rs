@@ -11,7 +11,11 @@ const COPY: [(&str, &str, &str); 15] = [
     ("install", "Install an app", "安装一个应用"),
     ("manage", "Manage installed apps", "管理已安装的应用"),
     ("setup", "Set up this server", "新手安全准备"),
-    ("settings", "Settings", "设置"),
+    (
+        "settings",
+        "Settings (Language / 中文)",
+        "设置 (语言 / English)",
+    ),
     ("goal", "What kind of app?", "你想用它做什么？"),
     ("private", "Private access to my server", "远程安全访问"),
     ("website", "Website or blog", "网站或博客"),
@@ -42,6 +46,7 @@ struct Wizard<'a> {
     result: String,
     low_resource: bool,
     uninstall: bool,
+    back_stack: Vec<Screen>,
 }
 
 impl<'a> Wizard<'a> {
@@ -63,7 +68,22 @@ impl<'a> Wizard<'a> {
             result: String::new(),
             low_resource: total.is_some_and(is_low_resource),
             uninstall: false,
+            back_stack: Vec::new(),
         }
+    }
+
+    fn navigate(&mut self, screen: Screen) {
+        if screen == Screen::Home {
+            self.back_stack.clear();
+            self.screen = screen;
+            self.selected = 0;
+            return;
+        }
+        if self.screen != screen {
+            self.back_stack.push(self.screen);
+            self.screen = screen;
+        }
+        self.selected = 0;
     }
 
     fn options(&self) -> Vec<String> {
@@ -137,13 +157,14 @@ impl<'a> Wizard<'a> {
 
     fn key(&mut self, key: KeyCode) -> bool {
         match key {
-            KeyCode::Esc => match self.screen {
-                Screen::Language | Screen::Home => return true,
-                Screen::Goal => self.screen = Screen::Home,
-                Screen::Apps => self.screen = Screen::Goal,
-                Screen::Confirm | Screen::Details => self.screen = Screen::Apps,
-                Screen::Result => self.screen = Screen::Home,
-            },
+            KeyCode::Esc => {
+                if let Some(previous) = self.back_stack.pop() {
+                    self.screen = previous;
+                    self.selected = 0;
+                } else {
+                    return true;
+                }
+            }
             KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
             }
@@ -166,24 +187,23 @@ impl<'a> Wizard<'a> {
                     };
                     self.app.i18n.set_lang(self.lang);
                     let _ = save_lang(self.lang);
-                    self.screen = Screen::Home;
-                    self.selected = 0;
+                    self.navigate(Screen::Home);
                 }
                 Screen::Home => {
                     match self.selected {
-                        0 => self.screen = Screen::Goal,
+                        0 => self.navigate(Screen::Goal),
                         1 => {
                             self.uninstall = true;
                             let state = StateFile::load(&self.app.state_path).unwrap_or_default();
                             self.candidates = state.apps.keys().cloned().collect();
-                            self.screen = Screen::Apps;
+                            self.navigate(Screen::Apps);
                         }
                         2 => {
                             self.uninstall = false;
                             self.app.category_index = self.catalog.categories.len();
-                            self.screen = Screen::Confirm;
+                            self.navigate(Screen::Confirm);
                         }
-                        _ => self.screen = Screen::Language,
+                        _ => self.navigate(Screen::Language),
                     }
                     self.selected = 0;
                 }
@@ -195,7 +215,7 @@ impl<'a> Wizard<'a> {
                             self.catalog.app(id).map(|a| a.ram_mib).unwrap_or(u32::MAX)
                         });
                     }
-                    self.screen = Screen::Apps;
+                    self.navigate(Screen::Apps);
                     self.selected = 0;
                 }
                 Screen::Apps => {
@@ -204,7 +224,7 @@ impl<'a> Wizard<'a> {
                     }
                     if let Some(id) = self.candidates.get(self.selected).cloned() {
                         self.select(&id);
-                        self.screen = Screen::Confirm;
+                        self.navigate(Screen::Confirm);
                         self.selected = 0;
                     }
                 }
@@ -213,29 +233,27 @@ impl<'a> Wizard<'a> {
                         self.app.uninstall_selected = self.uninstall;
                         self.app.execute(false, false);
                         self.result = self.app.result.clone().unwrap_or_default();
-                        self.screen = Screen::Result;
-                        self.selected = 0;
+                        self.navigate(Screen::Result);
                     }
-                    1 => self.screen = Screen::Details,
-                    _ => self.screen = Screen::Apps,
+                    1 => self.navigate(Screen::Details),
+                    _ => self.navigate(Screen::Apps),
                 },
                 Screen::Details => {
                     if self.selected == 0 {
                         self.app.execute(true, false);
                         self.result = self.app.result.clone().unwrap_or_default();
-                        self.screen = Screen::Result;
+                        self.navigate(Screen::Result);
                     } else {
-                        self.screen = Screen::Confirm;
+                        self.navigate(Screen::Confirm);
                     }
                     self.selected = 0;
                 }
                 Screen::Result => {
-                    self.screen = if self.selected == 0 {
+                    self.navigate(if self.selected == 0 {
                         Screen::Home
                     } else {
                         Screen::Goal
-                    };
-                    self.selected = 0;
+                    });
                 }
             },
             _ => {}
@@ -284,15 +302,30 @@ impl<'a> Wizard<'a> {
 
     fn draw(&self, frame: &mut Frame) {
         let area = frame.area();
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(4),
-                Constraint::Min(3),
-                Constraint::Length(2),
-            ])
-            .split(area);
+        let home_logo = self.screen == Screen::Home;
+        let compact_logo = area.height < 20;
+        let rows = if home_logo {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(if compact_logo { 1 } else { 4 }),
+                    Constraint::Length(3),
+                    Constraint::Length(2),
+                    Constraint::Min(3),
+                    Constraint::Length(2),
+                ])
+                .split(area)
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Length(4),
+                    Constraint::Min(3),
+                    Constraint::Length(2),
+                ])
+                .split(area)
+        };
         let title = if self.screen == Screen::Confirm {
             if let Some(app) = self.app.current_app() {
                 if self.lang == Lang::En {
@@ -341,9 +374,65 @@ impl<'a> Wizard<'a> {
             }
             .to_string()
         };
+        let (title_row, content_row, options_row, footer_row) = if home_logo {
+            let mark = if compact_logo {
+                vec![Line::from(vec![
+                    Span::styled(
+                        ">",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "_",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  tuxup"),
+                ])]
+            } else {
+                let chevron = Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD);
+                vec![
+                    Line::from(Span::styled("  ▀██▄", chevron)),
+                    Line::from(vec![
+                        Span::styled("     ▀██▄     ", chevron),
+                        Span::styled("tuxup", Style::default().add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("     ▄██▀     ", chevron),
+                        Span::styled(
+                            if self.lang == Lang::En {
+                                "Linux server setup"
+                            } else {
+                                "Linux 服务器向导"
+                            },
+                            Style::default().add_modifier(Modifier::DIM),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  ▄██▀   ", chevron),
+                        Span::styled(
+                            "▄▄▄▄▄",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                ]
+            };
+            frame.render_widget(Paragraph::new(mark), rows[0]);
+            (rows[1], rows[2], rows[3], rows[4])
+        } else {
+            (rows[0], rows[1], rows[2], rows[3])
+        };
         frame.render_widget(
-            Paragraph::new(title).block(Block::default().borders(Borders::BOTTOM)),
-            rows[0],
+            Paragraph::new(title)
+                .style(Style::default().add_modifier(Modifier::BOLD))
+                .block(Block::default().borders(Borders::BOTTOM)),
+            title_row,
         );
         let content = match self.screen {
             Screen::Confirm => self
@@ -402,7 +491,10 @@ impl<'a> Wizard<'a> {
                 }
             }
         };
-        frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: true }), rows[1]);
+        frame.render_widget(
+            Paragraph::new(content).wrap(Wrap { trim: true }),
+            content_row,
+        );
         let options = self.options();
         debug_assert!(options.len() <= MAX_OPTIONS);
         let page = if self.screen == Screen::Apps {
@@ -423,14 +515,30 @@ impl<'a> Wizard<'a> {
             .collect::<Vec<_>>();
         let mut state =
             ListState::default().with_selected(Some(self.selected.saturating_sub(page)));
-        frame.render_stateful_widget(List::new(items), rows[2], &mut state);
+        frame.render_stateful_widget(
+            List::new(items).highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            options_row,
+            &mut state,
+        );
         frame.render_widget(
-            Paragraph::new(if self.lang == Lang::En {
+            Paragraph::new(if self.back_stack.is_empty() {
+                if self.lang == Lang::En {
+                    "↑↓ move · Enter choose · Esc quit"
+                } else {
+                    "↑↓ 移动 · Enter 确认 · Esc 退出"
+                }
+            } else if self.lang == Lang::En {
                 "↑↓ move · Enter choose · Esc back"
             } else {
                 "↑↓ 移动 · Enter 确认 · Esc 返回"
-            }),
-            rows[3],
+            })
+            .style(Style::default().add_modifier(Modifier::DIM)),
+            footer_row,
         );
     }
 }
@@ -542,6 +650,78 @@ pub(super) fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn rendered(w: &Wizard<'_>, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| w.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn wizard_navigation_footer_highlight_and_logo_render() {
+        let c = tuxup_catalog::builtin();
+        let mut w = Wizard::new(&c, Lang::En);
+        w.screen = Screen::Home;
+        w.back_stack.clear();
+        let buffer = rendered(&w, 110, 40);
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        assert!(text.contains("tuxup") && text.contains("Linux server setup"));
+        assert!(text.contains("Esc quit"));
+        let selected = &buffer[(0, 9)];
+        assert_eq!(selected.bg, Color::Cyan);
+        assert_eq!(selected.fg, Color::Black);
+        w.screen = Screen::Home;
+        w.selected = 3;
+        w.key(KeyCode::Enter);
+        assert_eq!(w.screen, Screen::Language);
+        assert!(rendered(&w, 80, 24)
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "E"));
+        assert!(w.back_stack.last() == Some(&Screen::Home));
+        assert!(!w.key(KeyCode::Esc));
+        assert_eq!(w.screen, Screen::Home);
+        assert!(w.options()[3].contains("中文"));
+        w.screen = Screen::Home;
+        w.back_stack.clear();
+        w.key(KeyCode::Enter);
+        assert_eq!(w.screen, Screen::Goal);
+        let sub_text = rendered(&w, 80, 24)
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(sub_text.contains("Esc back"));
+        assert!(!w.key(KeyCode::Esc));
+        assert_eq!(w.screen, Screen::Home);
+        w.screen = Screen::Home;
+        w.back_stack.clear();
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Enter);
+        assert_eq!(w.screen, Screen::Apps);
+        assert!(!w.key(KeyCode::Esc));
+        assert_eq!(w.screen, Screen::Home);
+        w.screen = Screen::Home;
+        w.back_stack.clear();
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Enter);
+        assert_eq!(w.screen, Screen::Confirm);
+        assert!(!w.key(KeyCode::Esc));
+        assert_eq!(w.screen, Screen::Home);
+        let compact = rendered(&w, 80, 19);
+        assert!(compact.content.iter().any(|cell| cell.symbol() == ">"));
+        assert!(compact.content.iter().any(|cell| cell.symbol() == "_"));
+    }
+
     #[test]
     fn bilingual_keys_match_and_options_are_bounded() {
         let english_keys = COPY.iter().map(|x| x.0).collect::<Vec<_>>();

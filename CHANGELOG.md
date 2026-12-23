@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.1] - 2026-12-23
+
+### Fixed
+- Return through the wizard's actual navigation history with contextual root/back footer hints, expose the bilingual language entry on Home, and visibly highlight the selected option.
+- Add the official `>_` Home brand placeholder, with a compact layout on short terminals.
+
+### Changed
+- Bumped the workspace version to `1.2.1`.
+
 ## [v1.2.0] - 2026-12-22
 
 ### Added
