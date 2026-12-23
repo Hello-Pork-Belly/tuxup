@@ -36,9 +36,9 @@ run_image() {
             # Keep the plan syntax separate: only apply accepts --dry-run.
             for action in plan apply; do
                 if [ "$action" = plan ]; then
-                    if "$bin" plan navidrome > /tmp/out 2>&1; then cat /tmp/out; echo 'plan unexpectedly succeeded' >&2; exit 1; fi
+                    if "$bin" plan navidrome > /tmp/out 2>&1; then cat /tmp/out; echo "plan unexpectedly succeeded" >&2; exit 1; fi
                 else
-                    if "$bin" apply navidrome --dry-run > /tmp/out 2>&1; then cat /tmp/out; echo 'apply unexpectedly succeeded' >&2; exit 1; fi
+                    if "$bin" apply navidrome --dry-run > /tmp/out 2>&1; then cat /tmp/out; echo "apply unexpectedly succeeded" >&2; exit 1; fi
                 fi
                 if ! grep -i '\''unsupported operating system'\'' /tmp/out >/dev/null; then cat /tmp/out; echo "$action failed for the wrong reason" >&2; exit 1; fi
             done
