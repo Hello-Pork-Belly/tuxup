@@ -13,10 +13,11 @@ use tuxup_catalog::{
 use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_docker_uninstall_plan,
     build_harden_plan, build_proxy_engine_plan_with_installed, build_proxy_engine_remove_plan,
-    build_proxy_site_plan, build_restore_plan, detect_current, preview, ApplyReport, ApplyStatus,
-    BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor,
-    MockExecutor, Plan, ProxyEngine, ProxyEngineConfig, ProxySiteConfig, SslMode, StateFile,
-    StateLock, StepReversibility, SupportedOs,
+    build_proxy_site_plan, build_restore_plan, detect_current,
+    doctor::{diagnose, SystemDoctorProbes},
+    preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig, ExecutionGate,
+    HardenConfig, LocalExecutor, MockExecutor, Plan, ProxyEngine, ProxyEngineConfig,
+    ProxySiteConfig, SslMode, StateFile, StateLock, StepReversibility, SupportedOs,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -80,6 +81,8 @@ enum Commands {
     },
     /// Show supported OS and installed applications
     Status,
+    /// Run read-only host readiness checks
+    Doctor,
     /// Run clean uninstall actions for an application
     Rollback {
         /// Application id
@@ -235,6 +238,7 @@ fn run_with_executor(
             os_override,
         ),
         Commands::Status => cmd_status(&cli, state_path),
+        Commands::Doctor => cmd_doctor(&cli, state_path),
         Commands::Rollback { app, dry_run } => {
             cmd_rollback(&cli, &app, dry_run, executor, state_path, os_override)
         }
@@ -724,6 +728,78 @@ fn cmd_apply(
     Ok(())
 }
 
+fn cmd_doctor(cli: &Cli, state_path: &Path) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let authorized_keys = resolve_authorized_keys_path(
+        None,
+        sudo_user.clone(),
+        sudo_user_home(sudo_user.as_deref()),
+        std::env::var_os("HOME").map(PathBuf::from),
+        |path| path.is_file(),
+    );
+    let report = diagnose(&SystemDoctorProbes {
+        state_path: state_path.to_path_buf(),
+        authorized_keys,
+    });
+    let status_name = |status| match status {
+        tuxup_core::doctor::DoctorStatus::Pass => "pass",
+        tuxup_core::doctor::DoctorStatus::Warn => "warn",
+        tuxup_core::doctor::DoctorStatus::Fail => "fail",
+    };
+    let localized = report
+        .checks
+        .iter()
+        .map(|check| {
+            let state = status_name(check.status);
+            let key = match check.id.as_str() {
+                "architecture" => "arch",
+                id => id,
+            };
+            let summary = i18n.t(&format!("doctor.{key}.{state}"));
+            let hint = check
+                .hint
+                .as_ref()
+                .map(|_| i18n.t(&format!("doctor.{key}.hint")));
+            json!({ "id": check.id, "status": state, "summary": summary, "hint": hint })
+        })
+        .collect::<Vec<_>>();
+    let overall = status_name(report.overall);
+    if cli.json {
+        print_json(&json!({ "overall": overall, "checks": localized }))?;
+    } else {
+        println!(
+            "{}: {}",
+            i18n.t("doctor.overall"),
+            i18n.t(&format!("doctor.status.{overall}"))
+        );
+        for check in localized {
+            println!(
+                "[{}] {}: {}",
+                i18n.t(&format!(
+                    "doctor.status.{}",
+                    check["status"].as_str().unwrap_or("warn")
+                )),
+                check["id"].as_str().unwrap_or(""),
+                check["summary"].as_str().unwrap_or("")
+            );
+            if let Some(hint) = check["hint"].as_str() {
+                println!("  {hint}");
+            }
+        }
+    }
+    doctor_exit_result(report.overall)
+}
+
+fn doctor_exit_result(overall: tuxup_core::doctor::DoctorStatus) -> Result<(), String> {
+    if overall == tuxup_core::doctor::DoctorStatus::Fail {
+        Err("doctor found a failed check".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn cmd_status(cli: &Cli, state_path: &Path) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
@@ -1102,6 +1178,26 @@ mod tests {
         assert!(matches!(cli.command, Some(Commands::List)));
         let advanced = parse(&["--advanced"]);
         assert!(advanced.advanced);
+    }
+
+    #[test]
+    fn doctor_exit_status_fails_only_for_failed_checks() {
+        use tuxup_core::doctor::DoctorStatus;
+        assert!(doctor_exit_result(DoctorStatus::Pass).is_ok());
+        assert!(doctor_exit_result(DoctorStatus::Warn).is_ok());
+        assert!(doctor_exit_result(DoctorStatus::Fail).is_err());
+    }
+
+    #[test]
+    fn doctor_cli_flags_and_localized_strings_are_available() {
+        for lang in ["en", "zh"] {
+            let cli = parse(&["--lang", lang, "--json", "doctor"]);
+            assert!(matches!(cli.command, Some(Commands::Doctor)));
+            assert!(cli.json);
+            let i18n = I18n::new(Lang::parse(lang).unwrap());
+            assert_ne!(i18n.t("doctor.os.pass"), "doctor.os.pass");
+            assert_ne!(i18n.t("doctor.docker.hint"), "doctor.docker.hint");
+        }
     }
 
     #[test]
