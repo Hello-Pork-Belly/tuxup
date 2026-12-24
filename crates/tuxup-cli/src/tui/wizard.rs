@@ -1,6 +1,5 @@
 use super::*;
 use ratatui::widgets::ListState;
-use std::fs;
 
 const MAX_OPTIONS: usize = 7;
 const COPY: [(&str, &str, &str); 15] = [
@@ -50,9 +49,8 @@ struct Wizard<'a> {
 }
 
 impl<'a> Wizard<'a> {
-    fn new(catalog: &'a Catalog, lang: Lang) -> Self {
-        let saved = load_lang().unwrap_or(lang);
-        let first = load_lang().is_none();
+    fn new(catalog: &'a Catalog, lang: Lang, first: bool) -> Self {
+        let saved = lang;
         let total = memory_values().map(|(total, _)| total);
         Self {
             catalog,
@@ -186,7 +184,8 @@ impl<'a> Wizard<'a> {
                         Lang::Zh
                     };
                     self.app.i18n.set_lang(self.lang);
-                    let _ = save_lang(self.lang);
+                    #[cfg(not(test))]
+                    super::super::config::save_lang(self.lang);
                     self.navigate(Screen::Home);
                 }
                 Screen::Home => {
@@ -590,30 +589,7 @@ fn copy(lang: Lang, key: &str) -> &'static str {
         .map(|r| if lang == Lang::En { r.1 } else { r.2 })
         .expect("wizard translation key missing")
 }
-fn lang_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/tuxup/ui-language"))
-}
-fn load_lang() -> Option<Lang> {
-    fs::read_to_string(lang_path()?)
-        .ok()
-        .and_then(|s| Lang::parse(s.trim()).ok())
-}
-#[cfg(test)]
-fn load_lang_at(p: &std::path::Path) -> Option<Lang> {
-    fs::read_to_string(p)
-        .ok()
-        .and_then(|s| Lang::parse(s.trim()).ok())
-}
-fn save_lang(lang: Lang) -> std::io::Result<()> {
-    let p = lang_path().ok_or_else(|| std::io::Error::other("HOME unavailable"))?;
-    save_lang_at(lang, &p)
-}
-fn save_lang_at(lang: Lang, p: &std::path::Path) -> std::io::Result<()> {
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(p, lang.code())
-}
+
 fn is_low_resource(total_mib: u64) -> bool {
     total_mib < 2048
 }
@@ -621,12 +597,12 @@ fn is_interactive(stdin: bool, stdout: bool) -> bool {
     stdin && stdout
 }
 
-pub(super) fn run(catalog: &Catalog, lang: Lang) -> Result<(), String> {
+pub(super) fn run(catalog: &Catalog, lang: Lang, show_language_screen: bool) -> Result<(), String> {
     if !is_interactive(std::io::stdin().is_terminal(), stdout().is_terminal()) {
         println!("tuxup guided setup: run in a terminal; use `tuxup list` or `tuxup plan <app>` for non-interactive use.");
         return Ok(());
     }
-    let mut app = Wizard::new(catalog, lang);
+    let mut app = Wizard::new(catalog, lang, show_language_screen);
     enable_raw_mode().map_err(|e| e.to_string())?;
     let guard = TerminalGuard;
     let mut out = stdout();
@@ -662,7 +638,7 @@ mod tests {
     #[test]
     fn wizard_navigation_footer_highlight_and_logo_render() {
         let c = tuxup_catalog::builtin();
-        let mut w = Wizard::new(&c, Lang::En);
+        let mut w = Wizard::new(&c, Lang::En, true);
         w.screen = Screen::Home;
         w.back_stack.clear();
         let buffer = rendered(&w, 110, 40);
@@ -730,7 +706,7 @@ mod tests {
         assert_eq!(COPY.iter().filter(|row| row.1.is_empty()).count(), 0);
         assert_eq!(COPY.iter().filter(|row| row.2.is_empty()).count(), 0);
         let c = tuxup_catalog::builtin();
-        let mut w = Wizard::new(&c, Lang::En);
+        let mut w = Wizard::new(&c, Lang::En, true);
         w.candidates = c.apps.iter().map(|app| app.id.clone()).collect();
         for screen in [
             Screen::Language,
@@ -750,16 +726,12 @@ mod tests {
     #[test]
     fn state_machine_escape_and_language_roundtrip() {
         let c = tuxup_catalog::builtin();
-        let mut w = Wizard::new(&c, Lang::En);
+        let mut w = Wizard::new(&c, Lang::En, true);
         w.screen = Screen::Home;
         w.key(KeyCode::Enter);
         assert_eq!(w.screen, Screen::Goal);
         w.key(KeyCode::Esc);
         assert_eq!(w.screen, Screen::Home);
-        let p = std::env::temp_dir().join(format!("tuxup-lang-{}", std::process::id()));
-        save_lang_at(Lang::Zh, &p).unwrap();
-        assert_eq!(load_lang_at(&p), Some(Lang::Zh));
-        let _ = fs::remove_file(p);
     }
     #[test]
     fn no_tty_path_is_safe_and_resources_have_profiles() {
@@ -768,7 +740,7 @@ mod tests {
         assert!(is_low_resource(1024));
         assert!(!is_low_resource(8192));
         let c = tuxup_catalog::builtin();
-        let mut low = Wizard::new(&c, Lang::En);
+        let mut low = Wizard::new(&c, Lang::En, true);
         low.low_resource = true;
         low.candidates = low.for_goal(5);
         low.candidates.sort_by_key(|id| c.app(id).unwrap().ram_mib);
