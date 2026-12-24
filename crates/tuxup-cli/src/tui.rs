@@ -210,6 +210,8 @@ impl<'a> TuiApp<'a> {
             KeyCode::Esc if self.workflow == Workflow::Browse => return true,
             KeyCode::Char('l') => {
                 self.i18n.toggle();
+                #[cfg(not(test))]
+                crate::config::save_lang(self.i18n.lang());
             }
             KeyCode::Enter if self.workflow == Workflow::Browse => {
                 self.result = None;
@@ -1014,11 +1016,16 @@ fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
 }
 
 /// Run the interactive TUI and restore the terminal on exit.
-pub fn run(catalog: &Catalog, lang: Lang, advanced: bool) -> Result<(), String> {
+pub fn run(
+    catalog: &Catalog,
+    lang: Lang,
+    advanced: bool,
+    show_language_screen: bool,
+) -> Result<(), String> {
     if advanced {
         return run_advanced(catalog, lang);
     }
-    wizard::run(catalog, lang)
+    wizard::run(catalog, lang, show_language_screen)
 }
 
 fn run_advanced(catalog: &Catalog, lang: Lang) -> Result<(), String> {

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod config;
 mod tui;
 
 use std::io::{self, Write};
@@ -26,12 +27,12 @@ use tuxup_mcp::ServerContext;
 #[command(
     name = "tuxup",
     version,
-    about = "One-command Linux workstation bootstrap and environment orchestrator"
+    about = "A beginner-friendly Rust TUI and CLI for safely self-hosting apps on a Linux VPS"
 )]
 struct Cli {
     /// UI language: en or zh
-    #[arg(long, global = true, default_value = "en", value_name = "en|zh")]
-    lang: String,
+    #[arg(long, global = true, value_name = "en|zh")]
+    lang: Option<String>,
 
     /// External catalog location: local path or http(s) URL
     #[arg(long, global = true, value_name = "PATH_OR_URL")]
@@ -418,7 +419,12 @@ fn execute_plan(
         return Ok(());
     }
     if !cli.yes {
-        return Err("confirmation required: pass --yes or --dry-run".to_string());
+        return Err(hint_error(
+            "confirmation required: pass --yes or --dry-run",
+            lang,
+            "Preview with --dry-run or add --yes to confirm.",
+            "请先用 --dry-run 预览，或添加 --yes 确认。",
+        ));
     }
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
     let gate = if let Some(os) = os_override {
@@ -426,7 +432,8 @@ fn execute_plan(
     } else {
         ExecutionGate::detect(&supported).map_err(|err| err.to_string())?
     };
-    let report = apply(plan, executor, &gate).map_err(|err| err.to_string())?;
+    let report =
+        apply(plan, executor, &gate).map_err(|err| permission_hint(err.to_string(), lang))?;
     if report.status == ApplyStatus::Applied && plan.app_id.starts_with("proxy-engine-") {
         let path = state_path;
         let _lock = StateLock::acquire(path).map_err(|e| e.to_string())?;
@@ -440,9 +447,12 @@ fn execute_plan(
         print_apply(&report, &i18n, "cli.apply_header");
     }
     if is_failure_status(report.status) {
-        return Err(report
-            .error
-            .unwrap_or_else(|| "execution failed and was rolled back".to_string()));
+        return Err(permission_hint(
+            report
+                .error
+                .unwrap_or_else(|| "execution failed and was rolled back".to_string()),
+            lang,
+        ));
     }
     Ok(())
 }
@@ -496,8 +506,45 @@ fn proxy_engine_from_plan_app_id(app_id: &str) -> Option<ProxyEngine> {
     }
 }
 
+fn resolve_lang(explicit: Option<&str>, saved: Lang) -> Result<Lang, String> {
+    explicit
+        .map(Lang::parse)
+        .transpose()
+        .map(|lang| lang.unwrap_or(saved))
+        .map_err(|err| err.to_string())
+}
+
 fn parse_lang(cli: &Cli) -> Result<Lang, String> {
-    Lang::parse(&cli.lang).map_err(|err| err.to_string())
+    resolve_lang(cli.lang.as_deref(), config::saved_lang())
+}
+
+fn permission_hint(original: String, lang: Lang) -> String {
+    if original.to_ascii_lowercase().contains("permission denied") {
+        hint_error(
+            &original,
+            lang,
+            "Try `sudo tuxup ...`.",
+            "请尝试使用 `sudo tuxup ...`。",
+        )
+    } else {
+        original
+    }
+}
+
+fn unknown_app_error(app_id: &str, lang: Lang) -> String {
+    hint_error(
+        &format!("unknown app `{app_id}`"),
+        lang,
+        "Run `tuxup list` to see available apps.",
+        "运行 `tuxup list` 查看可用应用。",
+    )
+}
+
+fn hint_error(original: &str, lang: Lang, english: &str, chinese: &str) -> String {
+    format!(
+        "{original}. {}",
+        if lang == Lang::En { english } else { chinese }
+    )
 }
 
 fn load_catalog(cli: &Cli) -> Result<Catalog, String> {
@@ -571,7 +618,7 @@ fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
-        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
+        .ok_or_else(|| unknown_app_error(app_id, lang))?;
     if cli.json {
         print_json(app)?;
     } else {
@@ -606,7 +653,7 @@ fn cmd_plan(cli: &Cli, app_id: &str, deployment_option: Option<&str>) -> Result<
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
-        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
+        .ok_or_else(|| unknown_app_error(app_id, lang))?;
     let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
         app,
         &[],
@@ -641,7 +688,7 @@ fn cmd_apply(
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
-        .ok_or_else(|| format!("unknown app `{app_id}`"))?;
+        .ok_or_else(|| unknown_app_error(app_id, lang))?;
     let gate = gate_for(&catalog, app_id, dry_run, os_override)?;
     gate.check().map_err(|err| err.to_string())?;
 
@@ -866,7 +913,7 @@ fn cmd_rollback(
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
-        .ok_or_else(|| CatalogError::UnknownApp(app_id.to_string()).to_string())?;
+        .ok_or_else(|| unknown_app_error(app_id, lang))?;
     let plan = uninstall_plan_for(&catalog, app_id).map_err(|err| err.to_string())?;
 
     let state_path = state_path.to_path_buf();
@@ -988,7 +1035,7 @@ fn cmd_mcp(cli: &Cli) -> Result<(), String> {
 fn cmd_tui(cli: &Cli) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let catalog = load_catalog(cli)?;
-    tui::run(&catalog, lang, cli.advanced)
+    tui::run(&catalog, lang, cli.advanced, !config::has_saved_lang())
 }
 
 fn confirm(i18n: &I18n) -> Result<bool, String> {
@@ -1121,6 +1168,41 @@ mod tests {
     }
 
     #[test]
+    fn language_priority_and_hints_preserve_original_errors() {
+        assert_eq!(resolve_lang(Some("en"), Lang::Zh).unwrap(), Lang::En);
+        assert_eq!(resolve_lang(None, Lang::Zh).unwrap(), Lang::Zh);
+        assert_eq!(resolve_lang(None, Lang::En).unwrap(), Lang::En);
+        for (lang, expected) in [
+            (Lang::En, "Preview with --dry-run or add --yes to confirm."),
+            (Lang::Zh, "请先用 --dry-run 预览，或添加 --yes 确认。"),
+        ] {
+            let message = hint_error(
+                "confirmation required",
+                lang,
+                "Preview with --dry-run or add --yes to confirm.",
+                "请先用 --dry-run 预览，或添加 --yes 确认。",
+            );
+            assert!(message.contains("confirmation required"));
+            assert!(message.contains(expected));
+            let unknown = unknown_app_error("missing-id", lang);
+            assert!(unknown.contains("unknown app `missing-id`"));
+            assert!(unknown.contains(if lang == Lang::En {
+                "tuxup list"
+            } else {
+                "查看可用应用"
+            }));
+            let original = "operation failed: Permission denied";
+            let permission = permission_hint(original.into(), lang);
+            assert!(permission.contains(original));
+            assert!(permission.contains(if lang == Lang::En {
+                "Try `sudo tuxup ...`."
+            } else {
+                "请尝试使用 `sudo tuxup ...`。"
+            }));
+        }
+    }
+
+    #[test]
     fn authorized_keys_explicit_path_wins_without_filesystem_checks() {
         let explicit = PathBuf::from("/custom/keys");
         let result = resolve_authorized_keys_path(
@@ -1172,7 +1254,7 @@ mod tests {
     #[test]
     fn parses_global_flags_and_subcommand() {
         let cli = parse(&["--lang", "zh", "--catalog", "custom.toml", "--json", "list"]);
-        assert_eq!(cli.lang, "zh");
+        assert_eq!(cli.lang.as_deref(), Some("zh"));
         assert_eq!(cli.catalog.as_deref(), Some("custom.toml"));
         assert!(cli.json);
         assert!(matches!(cli.command, Some(Commands::List)));
@@ -1204,7 +1286,7 @@ mod tests {
     fn no_subcommand_defaults_to_tui() {
         let cli = parse(&[]);
         assert!(cli.command.is_none());
-        assert_eq!(cli.lang, "en");
+        assert_eq!(cli.lang, None);
     }
 
     #[test]
@@ -1288,7 +1370,7 @@ mod tests {
         for lang in ["en", "zh"] {
             let cli = parse(&["--json", "--lang", lang, "info", "wordpress"]);
             assert!(cli.json);
-            assert_eq!(cli.lang, lang);
+            assert_eq!(cli.lang.as_deref(), Some(lang));
             assert!(matches!(cli.command, Some(Commands::Info { app }) if app == "wordpress"));
         }
     }
