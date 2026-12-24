@@ -184,6 +184,20 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "category.web-publishing") => "Web & Publishing",
         (Zh, "category.web-publishing") => "网站与发布",
 
+        (En, "self_update.updated") => "Update installed.",
+        (Zh, "self_update.updated") => "升级完成。",
+        (En, "self_update.current") => "Already up to date; no changes.",
+        (Zh, "self_update.current") => "已是最新版本，无需更改。",
+        (En, "self_update.available") => "Upgrade available",
+        (Zh, "self_update.available") => "有可用升级",
+        (En, "self_update.download") => "Download",
+        (Zh, "self_update.download") => "下载",
+        (En, "self_update.verify") => "SHA256SUMS verification is required",
+        (Zh, "self_update.verify") => "必须通过 SHA256SUMS 校验",
+        (En, "self_update.replace") => "Replace executable atomically",
+        (Zh, "self_update.replace") => "原子替换可执行文件",
+        (En, "self_update.confirm") => "Install this verified update? [y/N]",
+        (Zh, "self_update.confirm") => "是否安装此已验证升级？[y/N]",
         (En, "cli.list_header") => "Available applications",
         (Zh, "cli.list_header") => "可用应用",
         (En, "cli.plan_header") => "Change preview",
@@ -353,6 +367,25 @@ mod tests {
         let i18n = I18n::default();
         assert_eq!(i18n.lang(), Lang::En);
         assert_eq!(i18n.t("cli.plan_header"), "Change preview");
+    }
+
+    #[test]
+    fn self_update_prompts_are_localized_in_both_languages() {
+        let en = I18n::new(Lang::En);
+        let zh = I18n::new(Lang::Zh);
+        for key in [
+            "self_update.current",
+            "self_update.available",
+            "self_update.download",
+            "self_update.verify",
+            "self_update.replace",
+            "self_update.confirm",
+            "self_update.updated",
+        ] {
+            assert_ne!(en.t(key), "???");
+            assert_ne!(zh.t(key), "???");
+            assert_ne!(en.t(key), zh.t(key));
+        }
     }
 
     #[test]
