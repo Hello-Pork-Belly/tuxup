@@ -33,6 +33,7 @@ enum Screen {
     Confirm,
     Details,
     Result,
+    Doctor,
 }
 
 struct Wizard<'a> {
@@ -46,10 +47,27 @@ struct Wizard<'a> {
     low_resource: bool,
     uninstall: bool,
     back_stack: Vec<Screen>,
+    doctor: tuxup_core::doctor::DoctorReport,
 }
 
 impl<'a> Wizard<'a> {
     fn new(catalog: &'a Catalog, lang: Lang, first: bool) -> Self {
+        let report = tuxup_core::doctor::diagnose(&tuxup_core::doctor::SystemDoctorProbes {
+            state_path: StateFile::default_path(),
+            authorized_keys: std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join(".ssh/authorized_keys"),
+        });
+        Self::from_report(catalog, lang, first, report)
+    }
+
+    fn from_report(
+        catalog: &'a Catalog,
+        lang: Lang,
+        first: bool,
+        doctor: tuxup_core::doctor::DoctorReport,
+    ) -> Self {
         let saved = lang;
         let total = memory_values().map(|(total, _)| total);
         Self {
@@ -67,7 +85,18 @@ impl<'a> Wizard<'a> {
             low_resource: total.is_some_and(is_low_resource),
             uninstall: false,
             back_stack: Vec::new(),
+            doctor,
         }
+    }
+
+    #[cfg(test)]
+    fn with_doctor_probes(
+        catalog: &'a Catalog,
+        lang: Lang,
+        first: bool,
+        probes: &impl tuxup_core::doctor::DoctorProbes,
+    ) -> Self {
+        Self::from_report(catalog, lang, first, tuxup_core::doctor::diagnose(probes))
     }
 
     fn navigate(&mut self, screen: Screen) {
@@ -88,7 +117,13 @@ impl<'a> Wizard<'a> {
         let t = |key: &str| copy(self.lang, key).to_owned();
         match self.screen {
             Screen::Language => vec![t("english"), t("chinese")],
-            Screen::Home => vec![t("install"), t("manage"), t("setup"), t("settings")],
+            Screen::Home => vec![
+                t("install"),
+                t("manage"),
+                self.app.i18n.t("tui.doctor.entry").to_owned(),
+                t("setup"),
+                t("settings"),
+            ],
             Screen::Goal => vec![
                 t("private"),
                 t("website"),
@@ -138,6 +173,7 @@ impl<'a> Wizard<'a> {
                     "返回".into()
                 },
             ],
+            Screen::Doctor => vec![self.app.i18n.t("tui.doctor.back").to_owned()],
             Screen::Result => vec![
                 if self.lang == Lang::En {
                     "Return home".into()
@@ -197,7 +233,8 @@ impl<'a> Wizard<'a> {
                             self.candidates = state.apps.keys().cloned().collect();
                             self.navigate(Screen::Apps);
                         }
-                        2 => {
+                        2 => self.navigate(Screen::Doctor),
+                        3 => {
                             self.uninstall = false;
                             self.app.category_index = self.catalog.categories.len();
                             self.navigate(Screen::Confirm);
@@ -247,6 +284,7 @@ impl<'a> Wizard<'a> {
                     }
                     self.selected = 0;
                 }
+                Screen::Doctor => self.navigate(Screen::Home),
                 Screen::Result => {
                     self.navigate(if self.selected == 0 {
                         Screen::Home
@@ -317,12 +355,21 @@ impl<'a> Wizard<'a> {
         } else {
             Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Length(4),
-                    Constraint::Min(3),
-                    Constraint::Length(2),
-                ])
+                .constraints(if self.screen == Screen::Doctor {
+                    [
+                        Constraint::Length(3),
+                        Constraint::Min(10),
+                        Constraint::Length(2),
+                        Constraint::Length(2),
+                    ]
+                } else {
+                    [
+                        Constraint::Length(3),
+                        Constraint::Length(4),
+                        Constraint::Min(3),
+                        Constraint::Length(2),
+                    ]
+                })
                 .split(area)
         };
         let title = if self.screen == Screen::Confirm {
@@ -363,6 +410,7 @@ impl<'a> Wizard<'a> {
                         "详情"
                     }
                 }
+                Screen::Doctor => self.app.i18n.t("doctor.overall"),
                 Screen::Result => {
                     if self.lang == Lang::En {
                         "Done"
@@ -478,6 +526,43 @@ impl<'a> Wizard<'a> {
                 })
                 .unwrap_or_default(),
             Screen::Result => self.result.clone(),
+            Screen::Doctor => self
+                .doctor
+                .checks
+                .iter()
+                .map(|check| {
+                    let key = match check.id.as_str() {
+                        "architecture" => "arch",
+                        other => other,
+                    };
+                    let status = match check.status {
+                        tuxup_core::doctor::DoctorStatus::Pass => "pass",
+                        tuxup_core::doctor::DoctorStatus::Warn => "warn",
+                        tuxup_core::doctor::DoctorStatus::Fail => "fail",
+                    };
+                    let summary = self.app.i18n.t(&format!("doctor.{key}.{status}"));
+                    let hint = if check.hint.is_some() {
+                        self.app.i18n.t(&format!("doctor.{key}.hint"))
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "[{}] {}{}",
+                        self.app.i18n.t(&format!("doctor.status.{status}")),
+                        if summary.starts_with("doctor.") {
+                            check.summary.as_str()
+                        } else {
+                            summary
+                        },
+                        if hint.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n  {hint}")
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => {
                 if self.low_resource && self.screen == Screen::Apps {
                     if self.lang == Lang::En {
@@ -655,7 +740,7 @@ mod tests {
         assert_eq!(selected.bg, Color::Cyan);
         assert_eq!(selected.fg, Color::Black);
         w.screen = Screen::Home;
-        w.selected = 3;
+        w.selected = 4;
         w.key(KeyCode::Enter);
         assert_eq!(w.screen, Screen::Language);
         assert!(rendered(&w, 80, 24)
@@ -665,7 +750,7 @@ mod tests {
         assert!(w.back_stack.last() == Some(&Screen::Home));
         assert!(!w.key(KeyCode::Esc));
         assert_eq!(w.screen, Screen::Home);
-        assert!(w.options()[3].contains("中文"));
+        assert!(w.options()[4].contains("中文"));
         w.screen = Screen::Home;
         w.back_stack.clear();
         w.key(KeyCode::Enter);
@@ -687,6 +772,7 @@ mod tests {
         assert_eq!(w.screen, Screen::Home);
         w.screen = Screen::Home;
         w.back_stack.clear();
+        w.key(KeyCode::Down);
         w.key(KeyCode::Down);
         w.key(KeyCode::Down);
         w.key(KeyCode::Enter);
@@ -715,6 +801,7 @@ mod tests {
             Screen::Confirm,
             Screen::Details,
             Screen::Result,
+            Screen::Doctor,
             Screen::Apps,
         ] {
             w.screen = screen;
@@ -723,6 +810,71 @@ mod tests {
         w.selected = 6;
         assert!(w.options().len() <= MAX_OPTIONS);
     }
+    struct DoctorMock;
+    impl tuxup_core::doctor::DoctorProbes for DoctorMock {
+        fn os_info(&self) -> Result<tuxup_core::os::OsInfo, String> {
+            Ok(tuxup_core::os::OsInfo {
+                id: "debian".into(),
+                version_id: "12".into(),
+                pretty_name: "Debian 12".into(),
+            })
+        }
+        fn architecture(&self) -> String {
+            "x86_64".into()
+        }
+        fn memory_bytes(&self) -> Result<(u64, u64), String> {
+            Ok((2 << 30, 2 << 30))
+        }
+        fn free_disk_bytes(&self) -> Result<u64, String> {
+            Ok(10 << 30)
+        }
+        fn docker_ready(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn authorized_keys_nonempty(&self) -> bool {
+            true
+        }
+        fn state_readable(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn doctor_view_renders_seven_injected_checks_and_esc_returns_home() {
+        let c = tuxup_catalog::builtin();
+        let mut w = Wizard::with_doctor_probes(&c, Lang::Zh, false, &DoctorMock);
+        w.screen = Screen::Home;
+        w.selected = 2;
+        assert!(!w.key(KeyCode::Enter));
+        assert_eq!(w.screen, Screen::Doctor);
+        assert_eq!(w.doctor.checks.len(), 7);
+        let text = rendered(&w, 100, 30)
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let compact = text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(compact.contains("通过") && compact.contains("操作系统受支持"));
+        assert!(!w.key(KeyCode::Esc));
+        assert_eq!(w.screen, Screen::Home);
+    }
+
+    #[test]
+    fn doctor_home_entry_is_bilingual() {
+        let c = tuxup_catalog::builtin();
+        for (lang, expected) in [
+            (Lang::En, "Check this server (Doctor)"),
+            (Lang::Zh, "主机自检 (Doctor)"),
+        ] {
+            let w = Wizard::new(&c, lang, false);
+            assert!(w.options().iter().any(|option| option == expected));
+            assert_ne!(w.app.i18n.t("tui.doctor.entry"), "tui.doctor.entry");
+        }
+    }
+
     #[test]
     fn state_machine_escape_and_language_roundtrip() {
         let c = tuxup_catalog::builtin();

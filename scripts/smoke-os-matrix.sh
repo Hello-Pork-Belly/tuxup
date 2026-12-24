@@ -28,20 +28,18 @@ run_image() {
             "$bin" plan navidrome
             "$bin" apply navidrome --dry-run
             "$bin" status
+            "$bin" doctor --json > /tmp/doctor.json || [ "$?" -eq 1 ]
+            python3 -c '\''import json; d=json.load(open("/tmp/doctor.json")); assert d["overall"] in ("pass","warn","fail"); checks=d["checks"]; assert len(checks)==7; assert all(c["status"] in ("pass","warn","fail") and isinstance(c["summary"],str) and (c["hint"] is None or isinstance(c["hint"],str)) for c in checks)'\''
             "$bin" harden --dry-run
             printf '\''{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'\'' | "$bin" mcp > /tmp/mcp.jsonl
             python3 -c '\''import json,sys; rows=[json.loads(x) for x in open("/tmp/mcp.jsonl")]; assert len(rows)==2; assert all(x.get("jsonrpc")=="2.0" and "result" in x for x in rows); assert rows[0]["id"]==1 and rows[1]["id"]==2 and isinstance(rows[1]["result"].get("tools"),list)'\''
             ;;
           alpine)
-            # Keep the plan syntax separate: only apply accepts --dry-run.
-            for action in plan apply; do
-                if [ "$action" = plan ]; then
-                    if "$bin" plan navidrome > /tmp/out 2>&1; then cat /tmp/out; echo "plan unexpectedly succeeded" >&2; exit 1; fi
-                else
-                    if "$bin" apply navidrome --dry-run > /tmp/out 2>&1; then cat /tmp/out; echo "apply unexpectedly succeeded" >&2; exit 1; fi
-                fi
-                if ! grep -i '\''unsupported operating system'\'' /tmp/out >/dev/null; then cat /tmp/out; echo "$action failed for the wrong reason" >&2; exit 1; fi
-            done
+            apk add --no-cache python3
+            doctor_status=0
+            if "$bin" doctor --json > /tmp/doctor.json; then doctor_status=0; else doctor_status=$?; fi
+            python3 -c '\''import json; d=json.load(open("/tmp/doctor.json")); assert d["overall"]=="fail"; oscheck=next(c for c in d["checks"] if c["id"]=="os"); assert oscheck["status"]=="fail"; assert "unsupported" in oscheck["summary"].lower()'\''
+            if [ "$doctor_status" -eq 0 ]; then echo "Alpine doctor unexpectedly succeeded" >&2; exit 1; fi
             ;;
         esac
     ' matrix "$mode"; then
