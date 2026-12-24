@@ -1,47 +1,54 @@
 # Changelog
 
+All notable changes to tuxup are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- Added a diagnostics view to the guided wizard.
+- Added a verified self-update command with check-only mode.
+
+## [v1.2.2] - 2026-12-24
+
+### Added
+- Added read-only `doctor` diagnostics through the CLI and MCP.
+- Added persistent language preferences and beginner-oriented CLI hints.
+
+### Fixed
+- Corrected Alpine plan smoke-test command handling.
+
 ## [v1.2.1] - 2026-12-23
 
 ### Fixed
-- Return through the wizard's actual navigation history with contextual root/back footer hints, expose the bilingual language entry on Home, and visibly highlight the selected option.
-- Add the official `>_` Home brand placeholder, with a compact layout on short terminals.
-
-### Changed
-- Bumped the workspace version to `1.2.1`.
+- Improved wizard back-navigation, contextual navigation hints, and selected-option highlighting.
+- Added the home-screen brand mark with a compact layout for short terminals.
 
 ## [v1.2.0] - 2026-12-22
 
 ### Added
-- Added a single-column, keyboard-guided first-run interface with English and Chinese language selection and a retained `--advanced` classic interface.
-
-### Changed
-- Bumped the workspace version to `1.2.0`.
+- Introduced a single-column, keyboard-guided beginner wizard with English and Chinese language selection; the classic interface remains available with `--advanced`.
 
 ## [v1.1.0] - 2026-12-22
 
 ### Added
-- Added Ubuntu 22.04 LTS (jammy) support across the OS gate, application catalog, Docker setup, CLI, and MCP schemas while keeping unsupported systems fail-closed.
-- Refreshed the TUI for first-time users with host readiness, focused navigation, app search, contextual help, memory-fit hints, and an explicit safe-preview guide in English and Chinese.
-
-### Changed
-- Updated the beginner-focused README, supported-platform matrix, installer quick start, and TUI preview.
-- Bumped the workspace version to `1.1.0`.
+- Added Ubuntu 22.04 LTS support while keeping unsupported systems fail-closed.
+- Refreshed the beginner TUI with host-readiness guidance, focused navigation, app search, contextual help, memory-fit hints, and a safe-preview guide.
 
 ## [v1.0.0] - 2026-12-22
 
 ### Added
-- Published the stable release with a built-in catalog of 22 applications across five categories and support for Debian 12 and Ubuntu 24.04 on x86_64 and ARM64.
+- Published the first stable release with a built-in catalog of 22 applications across five categories and support for Debian 12 and Ubuntu 24.04 on x86_64 and ARM64.
 - Added complete CLI, interactive TUI, and read-only stdio MCP workflows for server setup, hardening, proxy management, backup, and restore.
 
 ### Fixed
-- Safely quiesce managed containers that mount restore data while snapshots are staged and extracted, with failure-safe restart compensation.
-- Retry SSH daemon verification after reload and retain fail-safe rollback behavior when hardening checks do not pass.
+- Safely quiesced managed containers that mount restore data while snapshots are staged and extracted, with failure-safe restart compensation.
+- Retried SSH daemon verification after reload and retained fail-safe rollback behavior when hardening checks did not pass.
 
 ## [v0.4.1] - 2026-12-22
 
 ### Fixed
-- Quiesce managed containers that mount restore data while staging and extracting snapshots, with failure-safe restart compensation.
-- Keep staging rollback separate from container restart rollback and fail closed on archive staging errors.
+- Quiesced managed containers that mount restore data while staging and extracting snapshots, with failure-safe restart compensation.
+- Kept staging rollback separate from container restart rollback and failed closed on archive staging errors.
 
 ### Changed
 - Synchronized the Cargo workspace package version to `0.4.1`.
@@ -49,21 +56,21 @@
 ## [v0.4.0-m4] - 2026-12-21
 
 ### Verified
-- Completed the M4 end-to-end validation matrix across Debian 12 and Ubuntu 24.04 ARM64, covering SSH hardening, Docker, reverse-proxy lifecycle, application deployment, backup/restore, and stdio MCP smoke checks.
-- Includes the SSH hardening verification retry fix released in `v0.3.3-m3`.
-- The `v0.4.0-m4` source tag is anchored at the validated baseline.
+- Completed the end-to-end validation matrix across Debian 12 and Ubuntu 24.04 ARM64, covering SSH hardening, Docker, reverse-proxy lifecycle, application deployment, backup/restore, and stdio MCP smoke checks.
+- Included the SSH hardening verification retry fix released in `v0.3.3-m3`.
+- Anchored the `v0.4.0-m4` source tag at the validated baseline.
 
 ## [v0.3.2-m3] - 2026-12-21
 
 ### Fixed
-- Improved SSH hardening compatibility with socket-activated systems and ensured preflight prepares the runtime directory and resolves the daemon path.
+- Improved SSH hardening compatibility with socket-activated systems and ensured preflight prepared the runtime directory and resolved the daemon path.
 - Added non-interactive UFW bootstrap and refreshed package metadata before security package installation.
 - Improved default authorized-keys path resolution while preserving explicit path selection.
 
 ## [v0.3.1-m3] - 2026-12-19
 
 ### Added
-- Added a checksums GitHub Actions job that publishes a `tuxup-checksums` artifact containing `SHA256SUMS` on manual dispatches and `v*` tags; stable-release gating prevents pre-release and milestone tags from publishing a public release.
+- Added a checksums workflow job that publishes a `tuxup-checksums` artifact containing `SHA256SUMS` on manual dispatches and `v*` tags; stable-release gating prevents pre-release and milestone tags from publishing a public release.
 
 ## [v0.3.0-m3] - 2026-12-18
 
@@ -83,14 +90,21 @@
 ## [v0.2.0-m2] - 2026-12-18
 
 ### Added
-- **VPS Hardening (`tuxup-core::harden`)**: Anti-lockout SSH hardening (`authorized_keys` non-empty verification, `sshd -t` preflight, automatic rollback), UFW firewall baseline, `fail2ban`, and `unattended-upgrades` declarative orchestration for Debian 12 and Ubuntu 24.04.
-- **Docker Engine Management (`tuxup-core::docker`)**: Official apt repository installation for Docker Engine and Compose plugin, daemon log rotation defaults, shared `tuxup-proxy` network, healthcheck, idempotency probes, and clean uninstall with explicit data purge control.
-- **Reverse Proxy & Auto SSL (`tuxup-core::proxy`)**: Declarative Caddy site routing and Let's Encrypt HTTPS with domain/email validation, `caddy validate` preflight, graceful reload, and automatic rollback on failure.
-- **Application Compose & Proxy Wiring (`tuxup-catalog::plans`)**: Declarative Docker Compose generation, host port conflict and environment validation, optional reverse-proxy site registration, and `MockExecutor` test coverage across all four categories.
-- **Backup & Restore (`tuxup-core::backup`)**: Snapshot `tar` + SHA-256 manifest generation and checksum-verified restore with failure rollback.
-- **CLI & MCP Integration (`tuxup-cli`, `tuxup-mcp`)**: Added `harden`, `docker`, `proxy`, `backup`, and `restore` subcommands (`--dry-run`, `--yes`, `--json`) and corresponding MCP preview tools.
+- Added VPS hardening with anti-lockout SSH checks, automatic rollback, a UFW firewall baseline, `fail2ban`, and `unattended-upgrades` orchestration for Debian 12 and Ubuntu 24.04.
+- Added Docker Engine and Compose plugin management, daemon log-rotation defaults, the shared `tuxup-proxy` network, health checks, idempotency probes, and clean uninstall with explicit data-purge control.
+- Added declarative Caddy site routing and Let's Encrypt HTTPS with domain/email validation, preflight validation, graceful reload, and automatic rollback on failure.
+- Added declarative Docker Compose generation, host-port conflict and environment validation, optional reverse-proxy site registration, and mock-executor test coverage across all four categories.
+- Added snapshot archives with SHA-256 manifests and checksum-verified restore with failure rollback.
+- Added CLI subcommands for hardening, Docker, proxy, backup, and restore, plus corresponding MCP preview tools.
 
 ## [v0.1.0-m1] - 2026-12-17
 
 ### Added
-- Core transaction engine, declarative application catalog, i18n (`en`/`zh`), MCP stdio server, and CLI/TUI skeleton.
+- Added the core transaction engine, declarative application catalog, English and Chinese localization, MCP stdio server, and CLI/TUI skeleton.
+
+[Unreleased]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.2...HEAD
+[v1.2.2]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.1...v1.2.2
+[v1.2.1]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.0...v1.2.1
+[v1.2.0]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.1.0...v1.2.0
+[v1.1.0]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.0.0...v1.1.0
+[v1.0.0]: https://github.com/Hello-Pork-Belly/tuxup/releases/tag/v1.0.0
