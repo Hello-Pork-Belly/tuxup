@@ -4,9 +4,12 @@ All notable changes to tuxup are documented here. This project follows [Keep a C
 
 ## [Unreleased]
 
+## [v1.2.4] - 2026-12-25
+
 ### Added
-- Added offline CLI binary and MCP stdio integration coverage, complementing existing restore and self-update failure-path regression tests.
-- Documented JSON output parity, read-only logs, and actionable doctor remediation guidance.
+- Added `--json` parity for `list`, `status`, and `self-update --check`, plus a TUI Settings option to check for updates.
+- Added actionable remediation hints to `doctor` and read-only `tuxup logs` output.
+- Added offline CLI and MCP end-to-end tests, corrected the MCP unknown-tool error to `-32602`, and synchronized documentation.
 
 ## [v1.2.3] - 2026-12-24
 
@@ -108,7 +111,8 @@ All notable changes to tuxup are documented here. This project follows [Keep a C
 ### Added
 - Added the core transaction engine, declarative application catalog, English and Chinese localization, MCP stdio server, and CLI/TUI skeleton.
 
-[Unreleased]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.4...HEAD
+[v1.2.4]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.3...v1.2.4
 [v1.2.3]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.2...v1.2.3
 [v1.2.2]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.1...v1.2.2
 [v1.2.1]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.0...v1.2.1

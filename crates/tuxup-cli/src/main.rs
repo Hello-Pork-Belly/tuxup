@@ -1492,7 +1492,7 @@ mod tests {
 
     #[test]
     fn self_update_check_json_schema_covers_up_to_date_and_update_available() {
-        for version in ["1.2.3", "1.2.4"] {
+        for version in ["1.2.4", "1.2.5"] {
             let cli = parse(&["--json", "self-update", "--check", "--version", version]);
             let (check, dry_run, selected) = match cli.command.as_ref().unwrap() {
                 Commands::SelfUpdate {
@@ -1519,7 +1519,7 @@ mod tests {
                 assert!(parsed.get(field).is_some(), "missing {field}");
             }
             assert_eq!(parsed["latest_version"], version);
-            assert_eq!(parsed["update_available"], version == "1.2.4");
+            assert_eq!(parsed["update_available"], version == "1.2.5");
             assert_eq!(parsed["dry_run"], false);
             assert_eq!(parsed["check_only"], true);
             assert_eq!(parsed["writes"], false);
