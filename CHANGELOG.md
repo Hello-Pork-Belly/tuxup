@@ -4,6 +4,8 @@ All notable changes to tuxup are documented here. This project follows [Keep a C
 
 ## [Unreleased]
 
+## [v1.2.3] - 2026-12-24
+
 ### Added
 - Added a diagnostics view to the guided wizard.
 - Added a verified self-update command with check-only mode.
@@ -102,7 +104,8 @@ All notable changes to tuxup are documented here. This project follows [Keep a C
 ### Added
 - Added the core transaction engine, declarative application catalog, English and Chinese localization, MCP stdio server, and CLI/TUI skeleton.
 
-[Unreleased]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.3...HEAD
+[v1.2.3]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.2...v1.2.3
 [v1.2.2]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.1...v1.2.2
 [v1.2.1]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.2.0...v1.2.1
 [v1.2.0]: https://github.com/Hello-Pork-Belly/tuxup/compare/v1.1.0...v1.2.0
