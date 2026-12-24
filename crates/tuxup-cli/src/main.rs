@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod self_update_backend;
 mod tui;
 
 use std::io::{self, Write};
@@ -84,6 +85,15 @@ enum Commands {
     Status,
     /// Run read-only host readiness checks
     Doctor,
+    /// Check or plan a verified self-update
+    SelfUpdate {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+    },
     /// Run clean uninstall actions for an application
     Rollback {
         /// Application id
@@ -198,6 +208,124 @@ enum ProxyAction {
     },
 }
 
+fn cmd_self_update(
+    cli: &Cli,
+    check: bool,
+    dry_run: bool,
+    version: Option<&str>,
+) -> Result<(), String> {
+    if check && dry_run {
+        return Err("--check and --dry-run are mutually exclusive".into());
+    }
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    let current = env!("CARGO_PKG_VERSION");
+    let target = match version {
+        Some(v) => v.trim_start_matches('v').to_owned(),
+        None => {
+            let output = std::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "https://api.github.com/repos/Hello-Pork-Belly/tuxup/releases/latest",
+                ])
+                .output()
+                .map_err(|e| format!("curl is required to check releases: {e}"))?;
+            if !output.status.success() {
+                return Err("could not query latest GitHub release".into());
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+            value["tag_name"]
+                .as_str()
+                .ok_or("latest release has no tag_name")?
+                .trim_start_matches('v')
+                .to_owned()
+        }
+    };
+    let ordering = tuxup_core::self_update::compare_versions(current, &target)?;
+    let arch = std::env::consts::ARCH;
+    let plan = tuxup_core::self_update::plan(
+        &target,
+        arch,
+        &format!("https://github.com/Hello-Pork-Belly/tuxup/releases/download/v{target}"),
+        &std::env::current_exe().map_err(|e| e.to_string())?,
+    )?;
+    let needs = ordering == std::cmp::Ordering::Less;
+    if !needs {
+        if cli.json {
+            println!(
+                "{}",
+                json!({"current":current,"target":target,"needs_upgrade":false,"writes":false})
+            );
+        } else {
+            println!("{}", i18n.t("self_update.current"));
+        }
+        return Ok(());
+    }
+    if check {
+        if cli.json {
+            println!(
+                "{}",
+                json!({"current":current,"target":target,"needs_upgrade":true,"writes":false})
+            );
+        } else {
+            println!("{}: {current} -> {target}", i18n.t("self_update.available"));
+        }
+        return Ok(());
+    }
+    if cli.json {
+        println!(
+            "{}",
+            json!({"current":current,"target":target,"needs_upgrade":true,"asset_url":plan.asset_url,"sums_url":plan.sums_url,"replace_path":plan.replace_path,"checksum_required":true,"writes":dry_run})
+        );
+    } else {
+        println!(
+            "{}: {}\n{}: {}\n{}: {}",
+            i18n.t("self_update.download"),
+            plan.asset_url,
+            i18n.t("self_update.verify"),
+            plan.asset,
+            i18n.t("self_update.replace"),
+            plan.replace_path.display()
+        );
+    }
+    if dry_run {
+        return Ok(());
+    }
+    if !cli.yes {
+        print!("{} ", i18n.t("self_update.confirm"));
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes" | "是"
+        ) {
+            return Ok(());
+        }
+    }
+    let mut backend = self_update_backend::CurlUpdateBackend;
+    tuxup_core::self_update::apply(&mut backend, &plan)?;
+    if cli.json {
+        println!(
+            "{}",
+            json!({"current":current,"target":target,"updated":true,"checksum_verified":true})
+        );
+    } else {
+        println!(
+            "{}",
+            if lang == Lang::Zh {
+                "升级完成。"
+            } else {
+                "Update installed."
+            }
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
@@ -239,6 +367,11 @@ fn run_with_executor(
             os_override,
         ),
         Commands::Status => cmd_status(&cli, state_path),
+        Commands::SelfUpdate {
+            check,
+            dry_run,
+            version,
+        } => cmd_self_update(&cli, check, dry_run, version.as_deref()),
         Commands::Doctor => cmd_doctor(&cli, state_path),
         Commands::Rollback { app, dry_run } => {
             cmd_rollback(&cli, &app, dry_run, executor, state_path, os_override)

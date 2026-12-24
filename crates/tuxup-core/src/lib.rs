@@ -29,6 +29,7 @@ pub mod os;
 pub mod plan;
 pub mod proxy;
 pub mod proxy_engine;
+pub mod self_update;
 pub mod state;
 pub mod transaction;
 
