@@ -112,6 +112,37 @@ pub fn plan(
 }
 
 /// Fetch both release files, verify the selected asset, and only then invoke replacement.
+/// Install already-verified executable bytes through a same-directory atomic rename.
+pub fn atomic_replace(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = destination.parent().ok_or("destination has no parent")?;
+    let name = destination
+        .file_name()
+        .ok_or("destination has no filename")?
+        .to_string_lossy();
+    let temp = parent.join(format!(".{name}.self-update.tmp"));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&temp, destination).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
 pub fn apply<B: SelfUpdateBackend>(backend: &mut B, plan: &UpdatePlan) -> Result<(), String> {
     let archive = backend.fetch(&plan.asset_url)?;
     let sums = backend.fetch(&plan.sums_url)?;
@@ -197,6 +228,25 @@ mod tests {
         assert_eq!(mock.writes.get(), 0);
         assert_eq!(mock.fetches.get(), 0);
     }
+    #[test]
+    fn atomic_replace_failure_preserves_original_and_cleans_temp() {
+        let dir =
+            std::env::temp_dir().join(format!("tuxup-self-update-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("tuxup");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("original"), b"preserved").unwrap();
+        let temp = dir.join(".tuxup.self-update.tmp");
+        assert!(atomic_replace(&destination, b"replacement").is_err());
+        assert_eq!(
+            std::fs::read(destination.join("original")).unwrap(),
+            b"preserved"
+        );
+        assert!(!temp.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn apply_verifies_before_replace() {
         let p = plan(

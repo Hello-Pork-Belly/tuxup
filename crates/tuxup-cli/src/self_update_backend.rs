@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tuxup_core::self_update::SelfUpdateBackend;
@@ -81,27 +80,7 @@ impl SelfUpdateBackend for CurlUpdateBackend {
                 .ok_or("release archive does not contain tuxup")?;
             let source = extracted.join(binary);
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
-            let temp = parent.join(format!(".tuxup-self-update-{}.tmp", std::process::id()));
-            let write = (|| {
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)
-                    .map_err(|e| e.to_string())?;
-                f.write_all(&bytes).map_err(|e| e.to_string())?;
-                f.sync_all().map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))
-                        .map_err(|e| e.to_string())?;
-                }
-                fs::rename(&temp, destination).map_err(|e| e.to_string())
-            })();
-            if write.is_err() {
-                let _ = fs::remove_file(temp);
-            }
-            write
+            tuxup_core::self_update::atomic_replace(destination, &bytes)
         })();
         let _ = fs::remove_dir_all(dir);
         result
