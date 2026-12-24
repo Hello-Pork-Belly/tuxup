@@ -35,6 +35,7 @@ run_image() {
             python3 -c '\''import json,sys; rows=[json.loads(x) for x in open("/tmp/mcp.jsonl")]; assert len(rows)==2; assert all(x.get("jsonrpc")=="2.0" and "result" in x for x in rows); assert rows[0]["id"]==1 and rows[1]["id"]==2 and isinstance(rows[1]["result"].get("tools"),list)'\''
             ;;
           alpine)
+            apk add --no-cache python3
             doctor_status=0
             if "$bin" doctor --json > /tmp/doctor.json; then doctor_status=0; else doctor_status=$?; fi
             python3 -c '\''import json; d=json.load(open("/tmp/doctor.json")); assert d["overall"]=="fail"; oscheck=next(c for c in d["checks"] if c["id"]=="os"); assert oscheck["status"]=="fail"; assert "unsupported" in oscheck["summary"].lower()'\''
