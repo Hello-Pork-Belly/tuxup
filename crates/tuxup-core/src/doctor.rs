@@ -21,6 +21,8 @@ pub struct DoctorCheck {
     pub status: DoctorStatus,
     pub summary: String,
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +133,23 @@ fn check(id: &str, status: DoctorStatus, summary: &str, hint: Option<&str>) -> D
         status,
         summary: summary.into(),
         hint: hint.map(str::to_string),
+        remediation: match status {
+            DoctorStatus::Pass => None,
+            DoctorStatus::Warn | DoctorStatus::Fail => Some(remediation(id).to_string()),
+        },
+    }
+}
+
+fn remediation(id: &str) -> &'static str {
+    match id {
+        "os" => "Review supported operating systems before migrating; run tuxup doctor again after the host change.",
+        "architecture" => "Use x86_64 or aarch64 for the tested release binaries.",
+        "memory" => "Review host memory usage and capacity before installing applications.",
+        "disk" => "Review free space on / or /var and free space before installing applications.",
+        "docker" => "Review `tuxup docker install --dry-run`; install Docker only after reviewing the plan.",
+        "ssh_keys" => "Review SSH access and add a trusted public key before running `tuxup harden`.",
+        "state" => "Inspect the tuxup state file and restore a known-good copy before retrying.",
+        _ => "Review the check details and verify the host before making changes.",
     }
 }
 
@@ -347,6 +366,32 @@ mod tests {
         f.state = Err("bad".into());
         assert_eq!(diagnose(&f).overall, DoctorStatus::Fail);
     }
+    #[test]
+    fn remediation_is_present_for_warn_fail_and_omitted_for_pass() {
+        let healthy_report = diagnose(&healthy());
+        assert!(healthy_report
+            .checks
+            .iter()
+            .all(|check| check.remediation.is_none()));
+        let pass_json = serde_json::to_value(&healthy_report.checks[0]).unwrap();
+        assert!(pass_json.get("remediation").is_none());
+
+        let mut f = healthy();
+        f.os = Err("missing".into());
+        f.docker = Err("unavailable".into());
+        let report = diagnose(&f);
+        assert!(report
+            .checks
+            .iter()
+            .filter(|check| check.status != DoctorStatus::Pass)
+            .all(|check| check
+                .remediation
+                .as_ref()
+                .is_some_and(|hint| !hint.is_empty())));
+        let failed = serde_json::to_value(&report.checks[0]).unwrap();
+        assert!(failed["remediation"].as_str().is_some());
+    }
+
     #[test]
     fn each_probe_maps_to_expected_status() {
         let mut f = healthy();

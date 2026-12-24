@@ -642,8 +642,13 @@ impl<'a> Wizard<'a> {
                     } else {
                         ""
                     };
+                    let remediation = if check.remediation.is_some() {
+                        self.app.i18n.t(&format!("doctor.{key}.remediation"))
+                    } else {
+                        ""
+                    };
                     format!(
-                        "[{}] {}{}",
+                        "[{}] {}{}{}",
                         self.app.i18n.t(&format!("doctor.status.{status}")),
                         if summary.starts_with("doctor.") {
                             check.summary.as_str()
@@ -654,6 +659,14 @@ impl<'a> Wizard<'a> {
                             String::new()
                         } else {
                             format!("\n  {hint}")
+                        },
+                        if remediation.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\n  {}: {remediation}",
+                                self.app.i18n.t("doctor.remediation.label")
+                            )
                         }
                     )
                 })
@@ -1071,6 +1084,40 @@ mod tests {
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!wizard.key(KeyCode::Esc));
         assert_eq!(wizard.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn doctor_view_localizes_remediation_and_esc_returns_home() {
+        for lang in [Lang::En, Lang::Zh] {
+            let catalog = tuxup_catalog::builtin();
+            let mut report = tuxup_core::doctor::diagnose(&DoctorMock);
+            let docker = &mut report.checks[4];
+            docker.status = tuxup_core::doctor::DoctorStatus::Warn;
+            docker.hint = Some("Docker is unavailable".into());
+            docker.remediation = Some("Review docker install plan".into());
+            let mut wizard = Wizard::from_report(&catalog, lang, false, report);
+            wizard.screen = Screen::Home;
+            wizard.selected = 2;
+            assert!(!wizard.key(KeyCode::Enter));
+            assert_eq!(wizard.screen, Screen::Doctor);
+            let text = rendered(&wizard, 110, 32)
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            let compact = text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            let remediation = I18n::new(lang)
+                .t("doctor.docker.remediation")
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            assert!(compact.contains(&remediation));
+            assert!(!wizard.key(KeyCode::Esc));
+            assert_eq!(wizard.screen, Screen::Home);
+        }
     }
 
     #[test]

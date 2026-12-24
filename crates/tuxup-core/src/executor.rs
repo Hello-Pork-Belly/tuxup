@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -45,6 +45,17 @@ pub trait SystemExecutor {
 
     /// Undo a previously applied step.
     fn rollback(&mut self, step: &Step) -> Result<(), ExecutorError>;
+
+    /// Capture output from a read-only argv command without invoking a shell.
+    fn capture_output(
+        &mut self,
+        _program: &str,
+        _args: &[String],
+    ) -> Result<Vec<u8>, ExecutorError> {
+        Err(ExecutorError::Simulated(
+            "read-only command output capture is unavailable".into(),
+        ))
+    }
 
     /// Wait between bounded verification retries. Dry/mock executors may no-op.
     fn wait_for_retry(&mut self, _interval_ms: u64) {}
@@ -216,6 +227,10 @@ impl LocalExecutor {
 }
 
 impl SystemExecutor for LocalExecutor {
+    fn capture_output(&mut self, program: &str, args: &[String]) -> Result<Vec<u8>, ExecutorError> {
+        run_command_capture_stdout(resolve_program(program, &self.docker_program), args, false)
+    }
+
     fn dry_run(&self) -> bool {
         self.dry_run
     }
@@ -664,6 +679,8 @@ fn handle_inspect_failure(
 #[derive(Debug, Clone, Default)]
 pub struct MockExecutor {
     dry_run: bool,
+    capture_results: VecDeque<Result<Vec<u8>, String>>,
+    pub captured_commands: Vec<(String, Vec<String>)>,
     satisfied: BTreeSet<String>,
     fail_on: BTreeSet<String>,
     fail_probe_on: BTreeSet<String>,
@@ -703,6 +720,14 @@ impl MockExecutor {
             satisfied: ids.into_iter().map(Into::into).collect(),
             ..Self::default()
         }
+    }
+
+    pub fn with_capture_results(
+        mut self,
+        results: impl IntoIterator<Item = Result<Vec<u8>, String>>,
+    ) -> Self {
+        self.capture_results.extend(results);
+        self
     }
 
     pub fn fail_on(mut self, id: impl Into<String>) -> Self {
@@ -755,6 +780,18 @@ impl MockExecutor {
 }
 
 impl SystemExecutor for MockExecutor {
+    fn capture_output(&mut self, program: &str, args: &[String]) -> Result<Vec<u8>, ExecutorError> {
+        self.captured_commands
+            .push((program.to_string(), args.to_vec()));
+        match self.capture_results.pop_front() {
+            Some(Ok(output)) => Ok(output),
+            Some(Err(error)) => Err(ExecutorError::Simulated(error)),
+            None => Err(ExecutorError::Simulated(
+                "no mock command output configured".into(),
+            )),
+        }
+    }
+
     fn dry_run(&self) -> bool {
         self.dry_run
     }
