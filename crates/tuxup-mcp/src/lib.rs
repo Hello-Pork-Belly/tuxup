@@ -448,7 +448,7 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
             let prev = preview(&plan, &mut executor).map_err(|e| ToolError::Tool(e.to_string()))?;
             Ok(tool_result(&prev))
         }
-        other => Err(ToolError::Tool(format!("unknown tool: {other}"))),
+        other => Err(ToolError::InvalidParams(format!("unknown tool: {other}"))),
     }
 }
 

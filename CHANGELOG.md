@@ -4,6 +4,10 @@ All notable changes to tuxup are documented here. This project follows [Keep a C
 
 ## [Unreleased]
 
+### Added
+- Added offline CLI binary and MCP stdio integration coverage, complementing existing restore and self-update failure-path regression tests.
+- Documented JSON output parity, read-only logs, and actionable doctor remediation guidance.
+
 ## [v1.2.3] - 2026-12-24
 
 ### Added

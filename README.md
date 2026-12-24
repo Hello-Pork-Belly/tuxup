@@ -58,7 +58,7 @@ The built-in catalog contains 22 applications. Each app shows its recommended me
 
 - **Beginner-first TUI:** guided host setup and app selection, keyboard help, bilingual labels, and safe previews.
 - **Safe plans:** deterministic `Plan → ChangePreview → Apply → Verify → Rollback` transactions; real changes require explicit confirmation.
-- **CLI:** `list`, `plan`, `apply`, `status`, `doctor`, `self-update`, `rollback`, `docker`, `harden`, `proxy`, `backup`, and `restore` workflows. `tuxup doctor` runs read-only host-readiness checks; `tuxup self-update --check` checks for an available verified update without applying it.
+- **CLI:** `list`, `plan`, `apply`, `status`, `doctor`, `logs`, `self-update`, `rollback`, `docker`, `harden`, `proxy`, `backup`, and `restore` workflows. `tuxup doctor` runs read-only host-readiness checks and offers actionable next steps; `tuxup logs` reads recent logs for a managed installed app without changing it. `list`, `status`, and `self-update --check` support machine-readable `--json` output; `self-update --check` does not apply an update.
 - **Language preference:** the selected UI language is saved in `tuxup/config.toml` under `$XDG_CONFIG_HOME`, or `$HOME/.config` when `XDG_CONFIG_HOME` is unset. `--lang en|zh` takes precedence over the saved preference; English is the fallback.
 - **Read-only MCP:** stdio JSON-RPC tools for listing apps, planning, checking status, and host diagnostics; MCP tools do not apply changes.
 - **Fail-closed OS gate:** only the three listed OS releases are accepted; each catalog entry also declares its supported systems.
@@ -67,11 +67,15 @@ The built-in catalog contains 22 applications. Each app shows its recommended me
 
 ```sh
 tuxup list
+tuxup list --json
 tuxup plan navidrome
 tuxup apply navidrome --dry-run
 tuxup status
+tuxup status --json
 tuxup doctor
+tuxup logs navidrome --tail 100
 tuxup self-update --check
+tuxup self-update --check --json
 tuxup tui
 tuxup --advanced
 ```
