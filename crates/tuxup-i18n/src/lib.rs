@@ -107,6 +107,10 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "app.title") => "tuxup",
         (Zh, "app.title") => "tuxup",
 
+        (En, "tui.doctor.entry") => "Check this server (Doctor)",
+        (Zh, "tui.doctor.entry") => "主机自检 (Doctor)",
+        (En, "tui.doctor.back") => "Back to home",
+        (Zh, "tui.doctor.back") => "返回首页",
         (En, "doctor.overall") => "Doctor report",
         (Zh, "doctor.overall") => "自检报告",
         (En, "doctor.os.pass") => "Supported operating system",
