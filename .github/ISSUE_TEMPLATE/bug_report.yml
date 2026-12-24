@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a reproducible problem with tuxup
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: OS and version
+      description: Include distribution and release (for example, Ubuntu 24.04).
+      placeholder: Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Architecture
+      options: [x86_64, ARM64, Other]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: tuxup version
+      description: Output of `tuxup --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Redacted doctor report
+      description: Paste `tuxup doctor --json` after removing hostnames, addresses, usernames, and other identifying details. Never include credentials.
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

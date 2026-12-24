@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="340" height="28" viewBox="0 0 340 28" role="img" aria-label="Built with Gemini, Claude, Muse, and Codex">
+  <g fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="1">
+    <rect x="0.5" y="0.5" width="339" height="27" rx="6"/>
+    <path d="M82 5v18M153 5v18M207 5v18M270 5v18"/>
+  </g>
+  <g fill="currentColor" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif" font-size="11">
+    <text x="11" y="18" font-weight="600">Built with</text>
+    <text x="92" y="18">Gemini</text>
+    <text x="164" y="18">Claude</text>
+    <text x="217" y="18">Muse</text>
+    <text x="280" y="18">Codex</text>
+  </g>
+</svg>

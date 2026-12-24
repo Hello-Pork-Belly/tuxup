@@ -1,3 +1,6 @@
+<p align="right">
+  <img src="assets/badges/built-with-ai.svg" alt="Built with Gemini, Claude, Muse, and Codex">
+</p>
 <p align="center">
   <img src="assets/logo.svg" alt="tuxup >_ logo" width="120">
 </p>
@@ -94,3 +97,5 @@ Every crate forbids unsafe code. CI runs formatting, clippy, tests, and audit ch
 ## License
 
 Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license ([LICENSE-MIT](LICENSE-MIT)), at your option.
+
+Documentation: [MCP guide](docs/MCP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
