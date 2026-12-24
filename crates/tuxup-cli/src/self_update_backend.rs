@@ -1,13 +1,23 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HASH_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 use tuxup_core::self_update::SelfUpdateBackend;
+
+struct OwnedTempDir(std::path::PathBuf);
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 pub struct CurlUpdateBackend;
 impl SelfUpdateBackend for CurlUpdateBackend {
     fn fetch(&mut self, url: &str) -> Result<Vec<u8>, String> {
         let output = Command::new("curl")
-            .args(["-fsSL", url])
+            .args(["-fsSL", "--connect-timeout", "10", "--max-time", "120", url])
             .output()
             .map_err(|e| format!("curl is required for self-update: {e}"))?;
         if !output.status.success() {
@@ -16,9 +26,19 @@ impl SelfUpdateBackend for CurlUpdateBackend {
         Ok(output.stdout)
     }
     fn sha256(&mut self, bytes: &[u8]) -> Result<String, String> {
-        let dir =
-            std::env::temp_dir().join(format!("tuxup-self-update-hash-{}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = loop {
+            let nonce = HASH_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "tuxup-self-update-hash-{}-{nonce}",
+                std::process::id()
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let _owned_dir = OwnedTempDir(dir.clone());
         let file = dir.join("asset");
         fs::write(&file, bytes).map_err(|e| e.to_string())?;
         let output = if let Ok(out) = Command::new("sha256sum").arg(&file).output() {
@@ -30,7 +50,6 @@ impl SelfUpdateBackend for CurlUpdateBackend {
                 .output()
                 .map_err(|e| format!("sha256sum or shasum is required: {e}"))?
         };
-        let _ = fs::remove_dir_all(&dir);
         if !output.status.success() {
             return Err("checksum utility failed".into());
         }
@@ -62,6 +81,26 @@ impl SelfUpdateBackend for CurlUpdateBackend {
             {
                 return Err("unsafe archive path; refusing extraction".into());
             }
+            let verbose = Command::new("tar")
+                .args(["-tvzf"])
+                .arg(&archive_path)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !verbose.status.success() {
+                return Err("could not inspect archive entry types".into());
+            }
+            let binary = String::from_utf8_lossy(&verbose.stdout)
+                .lines()
+                .find(|line| {
+                    line.starts_with('-')
+                        && line
+                            .split_whitespace()
+                            .last()
+                            .is_some_and(|name| name == "tuxup")
+                })
+                .and_then(|line| line.split_whitespace().last())
+                .ok_or("release archive does not contain a regular tuxup file")?
+                .to_owned();
             let extracted = dir.join("unpacked");
             fs::create_dir(&extracted).map_err(|e| e.to_string())?;
             let status = Command::new("tar")
@@ -74,10 +113,6 @@ impl SelfUpdateBackend for CurlUpdateBackend {
             if !status.success() {
                 return Err("archive extraction failed".into());
             }
-            let binary = entries
-                .lines()
-                .find(|p| p.trim_end_matches('/') == "tuxup" || p.ends_with("/tuxup"))
-                .ok_or("release archive does not contain tuxup")?;
             let source = extracted.join(binary);
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
             tuxup_core::self_update::atomic_replace(destination, &bytes)

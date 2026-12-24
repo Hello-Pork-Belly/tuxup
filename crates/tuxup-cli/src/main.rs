@@ -208,12 +208,13 @@ enum ProxyAction {
     },
 }
 
-fn cmd_self_update(
+fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
     cli: &Cli,
     check: bool,
     dry_run: bool,
     version: Option<&str>,
-) -> Result<(), String> {
+    backend: &mut B,
+) -> Result<Value, String> {
     if check && dry_run {
         return Err("--check and --dry-run are mutually exclusive".into());
     }
@@ -226,6 +227,10 @@ fn cmd_self_update(
             let output = std::process::Command::new("curl")
                 .args([
                     "-fsSL",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "120",
                     "https://api.github.com/repos/Hello-Pork-Belly/tuxup/releases/latest",
                 ])
                 .output()
@@ -260,7 +265,7 @@ fn cmd_self_update(
         } else {
             println!("{}", i18n.t("self_update.current"));
         }
-        return Ok(());
+        return Ok(json!({"current":current,"target":target,"needs_upgrade":false,"writes":false}));
     }
     if check {
         if cli.json {
@@ -271,12 +276,12 @@ fn cmd_self_update(
         } else {
             println!("{}: {current} -> {target}", i18n.t("self_update.available"));
         }
-        return Ok(());
+        return Ok(json!({"current":current,"target":target,"needs_upgrade":true,"writes":false}));
     }
     if cli.json {
         println!(
             "{}",
-            json!({"current":current,"target":target,"needs_upgrade":true,"asset_url":plan.asset_url,"sums_url":plan.sums_url,"replace_path":plan.replace_path,"checksum_required":true,"writes":dry_run})
+            json!({"current":current,"target":target,"needs_upgrade":true,"asset_url":plan.asset_url,"sums_url":plan.sums_url,"replace_path":plan.replace_path,"checksum_required":true,"writes":false})
         );
     } else {
         println!(
@@ -290,7 +295,9 @@ fn cmd_self_update(
         );
     }
     if dry_run {
-        return Ok(());
+        return Ok(
+            json!({"current":current,"target":target,"needs_upgrade":true,"asset_url":plan.asset_url,"sums_url":plan.sums_url,"replace_path":plan.replace_path,"checksum_required":true,"writes":false}),
+        );
     }
     if !cli.yes {
         print!("{} ", i18n.t("self_update.confirm"));
@@ -303,27 +310,19 @@ fn cmd_self_update(
             answer.trim().to_ascii_lowercase().as_str(),
             "y" | "yes" | "是"
         ) {
-            return Ok(());
+            return Ok(json!({"current":current,"target":target,"cancelled":true,"writes":false}));
         }
     }
-    let mut backend = self_update_backend::CurlUpdateBackend;
-    tuxup_core::self_update::apply(&mut backend, &plan)?;
+    tuxup_core::self_update::apply(backend, &plan)?;
     if cli.json {
         println!(
             "{}",
             json!({"current":current,"target":target,"updated":true,"checksum_verified":true})
         );
     } else {
-        println!(
-            "{}",
-            if lang == Lang::Zh {
-                "升级完成。"
-            } else {
-                "Update installed."
-            }
-        );
+        println!("{}", i18n.t("self_update.updated"));
     }
-    Ok(())
+    Ok(json!({"current":current,"target":target,"updated":true,"checksum_verified":true}))
 }
 
 fn main() {
@@ -371,7 +370,10 @@ fn run_with_executor(
             check,
             dry_run,
             version,
-        } => cmd_self_update(&cli, check, dry_run, version.as_deref()),
+        } => {
+            let mut backend = self_update_backend::CurlUpdateBackend;
+            cmd_self_update(&cli, check, dry_run, version.as_deref(), &mut backend).map(|_| ())
+        }
         Commands::Doctor => cmd_doctor(&cli, state_path),
         Commands::Rollback { app, dry_run } => {
             cmd_rollback(&cli, &app, dry_run, executor, state_path, os_override)
@@ -1295,9 +1297,65 @@ fn print_apply(report: &ApplyReport, i18n: &I18n, header_key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct SelfUpdateMock {
+        calls: Cell<usize>,
+    }
+    impl tuxup_core::self_update::SelfUpdateBackend for SelfUpdateMock {
+        fn fetch(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(Vec::new())
+        }
+        fn sha256(&mut self, _: &[u8]) -> Result<String, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(String::new())
+        }
+        fn replace(&mut self, _: &Path, _: &[u8]) -> Result<(), String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(())
+        }
+    }
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("tuxup").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn self_update_check_and_dry_run_are_read_only_with_json_writes_false() {
+        for args in [
+            vec![
+                "--json",
+                "--lang",
+                "en",
+                "self-update",
+                "--version",
+                "1.2.3",
+                "--check",
+            ],
+            vec![
+                "--json",
+                "--lang",
+                "en",
+                "self-update",
+                "--version",
+                "1.2.3",
+                "--dry-run",
+            ],
+        ] {
+            let cli = parse(&args);
+            let (check, dry_run) = match cli.command.as_ref().unwrap() {
+                Commands::SelfUpdate { check, dry_run, .. } => (*check, *dry_run),
+                _ => panic!("expected self-update"),
+            };
+            let mut backend = SelfUpdateMock {
+                calls: Cell::new(0),
+            };
+            let result =
+                cmd_self_update(&cli, check, dry_run, Some("1.2.3"), &mut backend).unwrap();
+            assert_eq!(backend.calls.get(), 0);
+            assert_eq!(result["writes"], false);
+        }
     }
 
     #[test]

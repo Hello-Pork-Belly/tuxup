@@ -184,8 +184,8 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "category.web-publishing") => "Web & Publishing",
         (Zh, "category.web-publishing") => "网站与发布",
 
-        (En, "self_update.latest") => "Checking latest release…",
-        (Zh, "self_update.latest") => "正在检查最新版本…",
+        (En, "self_update.updated") => "Update installed.",
+        (Zh, "self_update.updated") => "升级完成。",
         (En, "self_update.current") => "Already up to date; no changes.",
         (Zh, "self_update.current") => "已是最新版本，无需更改。",
         (En, "self_update.available") => "Upgrade available",
@@ -380,6 +380,7 @@ mod tests {
             "self_update.verify",
             "self_update.replace",
             "self_update.confirm",
+            "self_update.updated",
         ] {
             assert_ne!(en.t(key), "???");
             assert_ne!(zh.t(key), "???");

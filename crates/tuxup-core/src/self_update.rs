@@ -1,6 +1,9 @@
 //! Offline-testable self-update policy and injectable execution boundary.
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePlan {
@@ -23,7 +26,15 @@ pub fn compare_versions(current: &str, latest: &str) -> Result<Ordering, String>
         let (core, pre) = version
             .split_once('-')
             .map_or((version, None), |(a, b)| (a, Some(b.to_owned())));
-        if core.is_empty() || pre.as_ref().is_some_and(|p| p.is_empty()) {
+        if core.is_empty()
+            || pre.as_ref().is_some_and(|p| {
+                p.is_empty()
+                    || p.split('.').any(|segment| segment.is_empty())
+                    || !p
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+            })
+        {
             return Err(format!("invalid version: {input}"));
         }
         let parts = core
@@ -120,13 +131,23 @@ pub fn atomic_replace(destination: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .ok_or("destination has no filename")?
         .to_string_lossy();
-    let temp = parent.join(format!(".{name}.self-update.tmp"));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    let (temp, mut file) = loop {
+        let nonce = TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{name}.self-update.{}.{nonce}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)
-            .map_err(|e| e.to_string())?;
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let result = (|| {
         file.write_all(bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -189,6 +210,18 @@ mod tests {
             assert_eq!(compare_versions(a, b).unwrap(), o);
         }
         assert!(compare_versions("bad", "1.0").is_err());
+        for unsafe_version in [
+            "1.0.0-../",
+            "1.0.0-a/b",
+            "1.0.0-a?x",
+            "1.0.0-a b",
+            "1.0.0-a..b",
+        ] {
+            assert!(
+                compare_versions("1.0.0", unsafe_version).is_err(),
+                "accepted {unsafe_version}"
+            );
+        }
     }
     #[test]
     fn assets() {
@@ -208,7 +241,14 @@ mod tests {
         let sums = format!("{digest}  {asset}\n");
         assert!(verify_sha256(&sums, asset, &digest).is_ok());
         assert!(verify_sha256(&sums, asset, &"b".repeat(64)).is_err());
-        assert!(verify_sha256("", asset, &digest).is_err());
+        assert!(expected_sha256("", asset).is_err());
+        assert!(expected_sha256(&format!("{}  {asset}\n", "g".repeat(64)), asset).is_err());
+        assert!(expected_sha256(&format!("bad line\n{digest}  {asset}"), asset).is_err());
+        assert!(expected_sha256(&format!("{}  {asset}\n", "a".repeat(63)), asset).is_err());
+        assert!(
+            expected_sha256(&format!("{digest}  {asset}\n{digest}  {asset}\n"), asset).is_err()
+        );
+        assert!(expected_sha256(&format!("{digest}  other.tar.gz\n"), asset).is_err());
     }
     #[test]
     fn check_and_dry_run_are_zero_write() {
@@ -237,13 +277,63 @@ mod tests {
         let destination = dir.join("tuxup");
         std::fs::create_dir(&destination).unwrap();
         std::fs::write(destination.join("original"), b"preserved").unwrap();
-        let temp = dir.join(".tuxup.self-update.tmp");
         assert!(atomic_replace(&destination, b"replacement").is_err());
         assert_eq!(
             std::fs::read(destination.join("original")).unwrap(),
             b"preserved"
         );
-        assert!(!temp.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_replace_happy_path_sets_mode_and_replaces_contents() {
+        let dir =
+            std::env::temp_dir().join(format!("tuxup-self-update-happy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("tuxup");
+        std::fs::write(&destination, b"old").unwrap();
+        atomic_replace(&destination, b"new executable").unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&destination)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn apply_mismatch_or_missing_sums_never_replaces_original() {
+        let dir =
+            std::env::temp_dir().join(format!("tuxup-self-update-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("tuxup");
+        std::fs::write(&destination, b"original").unwrap();
+        let p = plan("1.2.3", "x86_64", "https://example.invalid", &destination).unwrap();
+        for sums in [
+            Vec::new(),
+            format!("{}  {}\n", "b".repeat(64), p.asset).into_bytes(),
+        ] {
+            let mut mock = Mock {
+                writes: Cell::new(0),
+                fetches: Cell::new(0),
+                digest: "a".repeat(64),
+                sums,
+            };
+            assert!(apply(&mut mock, &p).is_err());
+            assert_eq!(mock.writes.get(), 0);
+            assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
