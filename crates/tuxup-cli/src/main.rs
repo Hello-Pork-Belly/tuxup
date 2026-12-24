@@ -224,22 +224,10 @@ fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
     let target = match version {
         Some(v) => v.trim_start_matches('v').to_owned(),
         None => {
-            let output = std::process::Command::new("curl")
-                .args([
-                    "-fsSL",
-                    "--connect-timeout",
-                    "10",
-                    "--max-time",
-                    "120",
-                    "https://api.github.com/repos/Hello-Pork-Belly/tuxup/releases/latest",
-                ])
-                .output()
-                .map_err(|e| format!("curl is required to check releases: {e}"))?;
-            if !output.status.success() {
-                return Err("could not query latest GitHub release".into());
-            }
+            let output = backend
+                .fetch("https://api.github.com/repos/Hello-Pork-Belly/tuxup/releases/latest")?;
             let value: serde_json::Value =
-                serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+                serde_json::from_slice(&output).map_err(|err| err.to_string())?;
             value["tag_name"]
                 .as_str()
                 .ok_or("latest release has no tag_name")?
@@ -256,6 +244,25 @@ fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
         &std::env::current_exe().map_err(|e| e.to_string())?,
     )?;
     let needs = ordering == std::cmp::Ordering::Less;
+    if check {
+        let check_result = json!({
+            "current_version": current,
+            "latest_version": target,
+            "update_available": needs,
+            "asset_name": plan.asset,
+            "dry_run": false,
+            "check_only": true,
+            "writes": false
+        });
+        if cli.json {
+            print_json(&check_result)?;
+        } else if needs {
+            println!("{}: {current} -> {target}", i18n.t("self_update.available"));
+        } else {
+            println!("{}", i18n.t("self_update.current"));
+        }
+        return Ok(check_result);
+    }
     if !needs {
         if cli.json {
             println!(
@@ -266,17 +273,6 @@ fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
             println!("{}", i18n.t("self_update.current"));
         }
         return Ok(json!({"current":current,"target":target,"needs_upgrade":false,"writes":false}));
-    }
-    if check {
-        if cli.json {
-            println!(
-                "{}",
-                json!({"current":current,"target":target,"needs_upgrade":true,"writes":false})
-            );
-        } else {
-            println!("{}: {current} -> {target}", i18n.t("self_update.available"));
-        }
-        return Ok(json!({"current":current,"target":target,"needs_upgrade":true,"writes":false}));
     }
     if cli.json {
         println!(
@@ -327,10 +323,32 @@ fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
 
 fn main() {
     let cli = Cli::parse();
+    let json_check = cli.json
+        && matches!(
+            cli.command.as_ref(),
+            Some(Commands::SelfUpdate { check: true, .. })
+        );
     if let Err(err) = run(cli) {
-        eprintln!("error: {err}");
+        if json_check {
+            println!("{}", self_update_error_json(&err));
+        } else {
+            eprintln!("error: {err}");
+        }
         std::process::exit(1);
     }
+}
+
+fn self_update_error_json(error: &str) -> Value {
+    json!({
+        "error": error,
+        "current_version": env!("CARGO_PKG_VERSION"),
+        "latest_version": Value::Null,
+        "update_available": Value::Null,
+        "asset_name": Value::Null,
+        "dry_run": false,
+        "check_only": true,
+        "writes": false
+    })
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -698,28 +716,7 @@ fn cmd_list(cli: &Cli) -> Result<(), String> {
     let visible = visible_apps(&catalog, lang);
 
     if cli.json {
-        let categories: Vec<Value> = catalog
-            .categories
-            .iter()
-            .map(|category| {
-                let app_ids: Vec<&str> = visible
-                    .iter()
-                    .filter(|app| app.category == category.id)
-                    .map(|app| app.id.as_str())
-                    .collect();
-                json!({
-                    "id": category.id,
-                    "name": category.name,
-                    "display_name": i18n.category_name(&category.id),
-                    "apps": app_ids
-                })
-            })
-            .collect();
-        let payload = json!({
-            "language": lang.code(),
-            "categories": categories,
-            "apps": catalog.apps
-        });
+        let payload = catalog_json_payload(&catalog, lang, &visible);
         print_json(&payload)?;
         return Ok(());
     }
@@ -745,6 +742,49 @@ fn cmd_list(cli: &Cli) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn catalog_json_payload(catalog: &Catalog, lang: Lang, visible: &[&App]) -> Value {
+    let i18n = I18n::new(lang);
+    let categories: Vec<Value> = catalog
+        .categories
+        .iter()
+        .map(|category| {
+            let app_ids: Vec<&str> = visible
+                .iter()
+                .filter(|app| app.category == category.id)
+                .map(|app| app.id.as_str())
+                .collect();
+            json!({
+                "id": category.id,
+                "name": category.name,
+                "display_name": i18n.category_name(&category.id),
+                "apps": app_ids
+            })
+        })
+        .collect();
+    let apps: Vec<Value> = catalog
+        .apps
+        .iter()
+        .map(|app| {
+            json!({
+                "id": app.id,
+                "name": app.name,
+                "description": app.description,
+                "category": app.category,
+                "recommended_memory_mb": app.ram_mib,
+                "ram_mib": app.ram_mib,
+                "supported_os": app.supported_os,
+                "ports": app.ports,
+                "dependencies": app.dependencies,
+                "optional": app.optional,
+                "hardware_transcoding": app.hardware_transcoding,
+                "guide_url": app.guide_url,
+                "deployment_options": app.deployment_options
+            })
+        })
+        .collect();
+    json!({ "language": lang.code(), "categories": categories, "apps": apps })
 }
 
 fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
@@ -989,17 +1029,7 @@ fn cmd_status(cli: &Cli, state_path: &Path) -> Result<(), String> {
     let detected = detect_current();
 
     if cli.json {
-        let detected_json = match &detected {
-            Ok(os) => json!({ "id": os.id(), "name": os.pretty_name() }),
-            Err(err) => json!({ "error": err.to_string() }),
-        };
-        let payload = json!({
-            "state_path": state_path.display().to_string(),
-            "supported_os": SUPPORTED_OS_IDS,
-            "detected_os": detected_json,
-            "installed_apps": state.apps.values().collect::<Vec<_>>(),
-            "proxy_engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
-        });
+        let payload = status_json_payload(&state, state_path, &detected);
         print_json(&payload)?;
         return Ok(());
     }
@@ -1033,6 +1063,28 @@ fn cmd_status(cli: &Cli, state_path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn status_json_payload(
+    state: &StateFile,
+    state_path: &Path,
+    detected: &Result<SupportedOs, tuxup_core::CoreError>,
+) -> Value {
+    let detected_json = match detected {
+        Ok(os) => json!({ "id": os.id(), "name": os.pretty_name() }),
+        Err(err) => json!({ "error": err.to_string() }),
+    };
+    json!({
+        "host": {
+            "state_path": state_path.display().to_string(),
+            "supported_os": SUPPORTED_OS_IDS,
+            "detected_os": detected_json
+        },
+        "installed_apps": state.apps.values().collect::<Vec<_>>(),
+        "proxy": {
+            "engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
+        }
+    })
 }
 
 fn cmd_rollback(
@@ -1319,6 +1371,83 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("tuxup").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn list_json_has_catalog_metadata_and_parses() {
+        let catalog = tuxup_catalog::builtin();
+        let value = catalog_json_payload(&catalog, Lang::En, &visible_apps(&catalog, Lang::En));
+        let parsed: Value = serde_json::from_str(&value.to_string()).unwrap();
+        assert!(parsed["apps"].is_array());
+        let app = &parsed["apps"][0];
+        for field in [
+            "id",
+            "name",
+            "category",
+            "recommended_memory_mb",
+            "supported_os",
+        ] {
+            assert!(app.get(field).is_some(), "missing {field}");
+        }
+        assert_eq!(app["recommended_memory_mb"], app["ram_mib"]);
+        assert!(parsed["categories"].is_array());
+    }
+
+    #[test]
+    fn status_json_has_host_installed_and_proxy_state() {
+        let state = StateFile::default();
+        let value = status_json_payload(
+            &state,
+            Path::new("/tmp/state.json"),
+            &Ok(SupportedOs::UbuntuNoble),
+        );
+        let parsed: Value = serde_json::from_str(&value.to_string()).unwrap();
+        assert_eq!(parsed["host"]["detected_os"]["id"], "ubuntu-24.04");
+        assert!(parsed["host"]["supported_os"].is_array());
+        assert!(parsed["installed_apps"].is_array());
+        assert!(parsed["proxy"].get("engine").is_some());
+    }
+
+    #[test]
+    fn self_update_check_json_schema_covers_up_to_date_and_update_available() {
+        for version in ["1.2.3", "1.2.4"] {
+            let cli = parse(&["--json", "self-update", "--check", "--version", version]);
+            let (check, dry_run, selected) = match cli.command.as_ref().unwrap() {
+                Commands::SelfUpdate {
+                    check,
+                    dry_run,
+                    version,
+                } => (*check, *dry_run, version.as_deref()),
+                _ => panic!("expected self-update"),
+            };
+            let mut backend = SelfUpdateMock {
+                calls: Cell::new(0),
+            };
+            let result = cmd_self_update(&cli, check, dry_run, selected, &mut backend).unwrap();
+            let parsed: Value = serde_json::from_str(&result.to_string()).unwrap();
+            for field in [
+                "current_version",
+                "latest_version",
+                "update_available",
+                "asset_name",
+                "dry_run",
+                "check_only",
+                "writes",
+            ] {
+                assert!(parsed.get(field).is_some(), "missing {field}");
+            }
+            assert_eq!(parsed["latest_version"], version);
+            assert_eq!(parsed["update_available"], version == "1.2.4");
+            assert_eq!(parsed["dry_run"], false);
+            assert_eq!(parsed["check_only"], true);
+            assert_eq!(parsed["writes"], false);
+            assert_eq!(backend.calls.get(), 0);
+        }
+        let error: Value =
+            serde_json::from_str(&self_update_error_json("offline").to_string()).unwrap();
+        assert_eq!(error["error"], "offline");
+        assert_eq!(error["check_only"], true);
+        assert_eq!(error["writes"], false);
     }
 
     #[test]

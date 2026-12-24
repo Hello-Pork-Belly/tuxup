@@ -34,7 +34,14 @@ enum Screen {
     Details,
     Result,
     Doctor,
+    Settings,
+    UpdateCheck,
 }
+
+type UpdateTaskResult = (
+    Box<dyn tuxup_core::self_update::SelfUpdateBackend + Send>,
+    Result<crate::self_update_backend::UpdateCheck, String>,
+);
 
 struct Wizard<'a> {
     catalog: &'a Catalog,
@@ -48,6 +55,9 @@ struct Wizard<'a> {
     uninstall: bool,
     back_stack: Vec<Screen>,
     doctor: tuxup_core::doctor::DoctorReport,
+    update_backend: Box<dyn tuxup_core::self_update::SelfUpdateBackend + Send>,
+    update_task: Option<std::thread::JoinHandle<UpdateTaskResult>>,
+    update_result: String,
 }
 
 impl<'a> Wizard<'a> {
@@ -68,6 +78,22 @@ impl<'a> Wizard<'a> {
         first: bool,
         doctor: tuxup_core::doctor::DoctorReport,
     ) -> Self {
+        Self::from_report_with_backend(
+            catalog,
+            lang,
+            first,
+            doctor,
+            Box::new(crate::self_update_backend::CurlUpdateBackend),
+        )
+    }
+
+    fn from_report_with_backend(
+        catalog: &'a Catalog,
+        lang: Lang,
+        first: bool,
+        doctor: tuxup_core::doctor::DoctorReport,
+        update_backend: Box<dyn tuxup_core::self_update::SelfUpdateBackend + Send>,
+    ) -> Self {
         let saved = lang;
         let total = memory_values().map(|(total, _)| total);
         Self {
@@ -86,6 +112,9 @@ impl<'a> Wizard<'a> {
             uninstall: false,
             back_stack: Vec::new(),
             doctor,
+            update_backend,
+            update_task: None,
+            update_result: String::new(),
         }
     }
 
@@ -174,6 +203,11 @@ impl<'a> Wizard<'a> {
                 },
             ],
             Screen::Doctor => vec![self.app.i18n.t("tui.doctor.back").to_owned()],
+            Screen::Settings => vec![
+                self.app.i18n.t("tui.settings.language").to_owned(),
+                self.app.i18n.t("tui.settings.check_updates").to_owned(),
+            ],
+            Screen::UpdateCheck => vec![self.app.i18n.t("tui.update.back").to_owned()],
             Screen::Result => vec![
                 if self.lang == Lang::En {
                     "Return home".into()
@@ -186,6 +220,45 @@ impl<'a> Wizard<'a> {
                     "继续安装应用".into()
                 },
             ],
+        }
+    }
+
+    fn poll_update_check(&mut self) {
+        let finished = self
+            .update_task
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished);
+        if !finished {
+            return;
+        }
+        if let Some(task) = self.update_task.take() {
+            match task.join() {
+                Ok((backend, result)) => {
+                    self.update_backend = backend;
+                    self.update_result = match result {
+                        Ok(check) if check.update_available => format!(
+                            "{}: {}\n{}: {}\n{}\ntuxup self-update",
+                            self.app.i18n.t("tui.update.current"),
+                            check.current_version,
+                            self.app.i18n.t("tui.update.latest"),
+                            check.latest_version,
+                            self.app.i18n.t("tui.update.available")
+                        ),
+                        Ok(check) => format!(
+                            "{}: {}\n{}: {}\n{}",
+                            self.app.i18n.t("tui.update.current"),
+                            check.current_version,
+                            self.app.i18n.t("tui.update.latest"),
+                            check.latest_version,
+                            self.app.i18n.t("tui.update.current_status")
+                        ),
+                        Err(error) => format!("{}: {error}", self.app.i18n.t("tui.update.error")),
+                    };
+                }
+                Err(_) => {
+                    self.update_result = self.app.i18n.t("tui.update.error").to_owned();
+                }
+            }
         }
     }
 
@@ -239,7 +312,7 @@ impl<'a> Wizard<'a> {
                             self.app.category_index = self.catalog.categories.len();
                             self.navigate(Screen::Confirm);
                         }
-                        _ => self.navigate(Screen::Language),
+                        _ => self.navigate(Screen::Settings),
                     }
                     self.selected = 0;
                 }
@@ -285,6 +358,26 @@ impl<'a> Wizard<'a> {
                     self.selected = 0;
                 }
                 Screen::Doctor => self.navigate(Screen::Home),
+                Screen::Settings => {
+                    if self.selected == 0 {
+                        self.navigate(Screen::Language);
+                    } else {
+                        if self.update_task.is_none() {
+                            self.update_result = self.app.i18n.t("tui.update.checking").to_owned();
+                            let mut backend = std::mem::replace(
+                                &mut self.update_backend,
+                                Box::new(crate::self_update_backend::CurlUpdateBackend),
+                            );
+                            self.update_task = Some(std::thread::spawn(move || {
+                                let result =
+                                    crate::self_update_backend::check_latest(backend.as_mut());
+                                (backend, result)
+                            }));
+                        }
+                        self.navigate(Screen::UpdateCheck);
+                    }
+                }
+                Screen::UpdateCheck => self.navigate(Screen::Settings),
                 Screen::Result => {
                     self.navigate(if self.selected == 0 {
                         Screen::Home
@@ -411,6 +504,8 @@ impl<'a> Wizard<'a> {
                     }
                 }
                 Screen::Doctor => self.app.i18n.t("doctor.overall"),
+                Screen::Settings => self.app.i18n.t("tui.settings.title"),
+                Screen::UpdateCheck => self.app.i18n.t("tui.settings.check_updates"),
                 Screen::Result => {
                     if self.lang == Lang::En {
                         "Done"
@@ -526,6 +621,7 @@ impl<'a> Wizard<'a> {
                 })
                 .unwrap_or_default(),
             Screen::Result => self.result.clone(),
+            Screen::UpdateCheck => self.update_result.clone(),
             Screen::Doctor => self
                 .doctor
                 .checks
@@ -694,6 +790,7 @@ pub(super) fn run(catalog: &Catalog, lang: Lang, show_language_screen: bool) -> 
     execute!(out, EnterAlternateScreen).map_err(|e| e.to_string())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(out)).map_err(|e| e.to_string())?;
     loop {
+        app.poll_update_check();
         terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
         if event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             if let Event::Key(k) = event::read().map_err(|e| e.to_string())? {
@@ -742,15 +839,16 @@ mod tests {
         w.screen = Screen::Home;
         w.selected = 4;
         w.key(KeyCode::Enter);
-        assert_eq!(w.screen, Screen::Language);
+        assert_eq!(w.screen, Screen::Settings);
         assert!(rendered(&w, 80, 24)
             .content
             .iter()
             .any(|cell| cell.symbol() == "E"));
         assert!(w.back_stack.last() == Some(&Screen::Home));
+        assert_eq!(w.options().len(), 2);
+        assert_eq!(w.options()[0], "Choose language");
         assert!(!w.key(KeyCode::Esc));
         assert_eq!(w.screen, Screen::Home);
-        assert!(w.options()[4].contains("中文"));
         w.screen = Screen::Home;
         w.back_stack.clear();
         w.key(KeyCode::Enter);
@@ -797,6 +895,8 @@ mod tests {
         for screen in [
             Screen::Language,
             Screen::Home,
+            Screen::Settings,
+            Screen::UpdateCheck,
             Screen::Goal,
             Screen::Confirm,
             Screen::Details,
@@ -837,6 +937,140 @@ mod tests {
         fn state_readable(&self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    struct UpdateMock {
+        response: Result<Vec<u8>, String>,
+        fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl tuxup_core::self_update::SelfUpdateBackend for UpdateMock {
+        fn fetch(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            self.fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.response.clone()
+        }
+        fn sha256(&mut self, _: &[u8]) -> Result<String, String> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(String::new())
+        }
+        fn replace(&mut self, _: &std::path::Path, _: &[u8]) -> Result<(), String> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn update_wizard(
+        lang: Lang,
+        response: Result<Vec<u8>, String>,
+    ) -> (
+        Wizard<'static>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = UpdateMock {
+            response,
+            fetches: fetches.clone(),
+            writes: writes.clone(),
+        };
+        let catalog = Box::leak(Box::new(tuxup_catalog::builtin()));
+        let doctor = tuxup_core::doctor::diagnose(&DoctorMock);
+        let mut wizard =
+            Wizard::from_report_with_backend(catalog, lang, false, doctor, Box::new(backend));
+        wizard.screen = Screen::Home;
+        (wizard, fetches, writes)
+    }
+
+    fn poll_until_update_finishes(wizard: &mut Wizard<'_>) {
+        for _ in 0..10_000 {
+            wizard.poll_update_check();
+            if wizard.update_task.is_none() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("mock update check did not finish");
+    }
+
+    #[test]
+    fn update_check_settings_navigation_is_bilingual_read_only_and_escape_returns() {
+        for lang in [Lang::En, Lang::Zh] {
+            let expected_label = I18n::new(lang).t("tui.settings.check_updates");
+            let response = if lang == Lang::En {
+                br#"{"tag_name":"v9.9.9"}"#.to_vec()
+            } else {
+                br#"{"tag_name":"v1.2.3"}"#.to_vec()
+            };
+            let (mut wizard, fetches, writes) = update_wizard(lang, Ok(response));
+            wizard.selected = 4;
+            assert!(!wizard.key(KeyCode::Enter));
+            assert_eq!(wizard.screen, Screen::Settings);
+            assert!(wizard
+                .options()
+                .iter()
+                .any(|option| option == expected_label));
+            wizard.selected = 1;
+            assert!(!wizard.key(KeyCode::Enter));
+            assert_eq!(wizard.screen, Screen::UpdateCheck);
+            poll_until_update_finishes(&mut wizard);
+            let text = rendered(&wizard, 100, 30)
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            let compact = text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            let expected = expected_label
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            assert!(compact.contains(&expected), "rendered text: {text}");
+            if lang == Lang::En {
+                assert!(text.contains("tuxup self-update"));
+            } else {
+                let current_status = I18n::new(lang).t("tui.update.current_status");
+                let current_status = current_status
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>();
+                assert!(compact.contains(&current_status));
+            }
+            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!wizard.key(KeyCode::Esc));
+            assert_eq!(wizard.screen, Screen::Settings);
+            assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn update_check_errors_render_and_escape_without_writes() {
+        let (mut wizard, fetches, writes) = update_wizard(Lang::En, Err("offline".into()));
+        wizard.selected = 4;
+        wizard.key(KeyCode::Enter);
+        wizard.selected = 1;
+        wizard.key(KeyCode::Enter);
+        poll_until_update_finishes(&mut wizard);
+        let text = rendered(&wizard, 100, 30)
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let compact = text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(compact.contains("Updatecheckfailed") && compact.contains("offline"));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!wizard.key(KeyCode::Esc));
+        assert_eq!(wizard.screen, Screen::Settings);
     }
 
     #[test]

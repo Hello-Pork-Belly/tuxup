@@ -121,3 +121,34 @@ impl SelfUpdateBackend for CurlUpdateBackend {
         result
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheck {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub asset_name: String,
+}
+
+pub fn check_latest<B: SelfUpdateBackend + ?Sized>(backend: &mut B) -> Result<UpdateCheck, String> {
+    let output =
+        backend.fetch("https://api.github.com/repos/Hello-Pork-Belly/tuxup/releases/latest")?;
+    let release: serde_json::Value =
+        serde_json::from_slice(&output).map_err(|err| err.to_string())?;
+    let latest_version = release["tag_name"]
+        .as_str()
+        .ok_or("latest release has no tag_name")?
+        .trim_start_matches('v')
+        .to_owned();
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let update_available =
+        tuxup_core::self_update::compare_versions(&current_version, &latest_version)?
+            == std::cmp::Ordering::Less;
+    let asset_name = tuxup_core::self_update::asset_name(std::env::consts::ARCH)?.to_owned();
+    Ok(UpdateCheck {
+        current_version,
+        latest_version,
+        update_available,
+        asset_name,
+    })
+}
