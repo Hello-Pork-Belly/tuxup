@@ -19,7 +19,7 @@ use tuxup_core::{
     doctor::{diagnose, SystemDoctorProbes},
     preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig, ExecutionGate,
     HardenConfig, LocalExecutor, MockExecutor, Plan, ProxyEngine, ProxyEngineConfig,
-    ProxySiteConfig, SslMode, StateFile, StateLock, StepReversibility, SupportedOs,
+    ProxySiteConfig, SslMode, StateFile, StateLock, StepReversibility, SupportedOs, SystemExecutor,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -85,6 +85,14 @@ enum Commands {
     Status,
     /// Run read-only host readiness checks
     Doctor,
+    /// Show read-only Docker Compose logs for an installed application
+    Logs {
+        /// Built-in application id
+        app: String,
+        /// Number of recent lines to show (1 through 1000)
+        #[arg(long, default_value_t = 100, value_parser = parse_log_tail)]
+        tail: usize,
+    },
     /// Check or plan a verified self-update
     SelfUpdate {
         #[arg(long)]
@@ -393,6 +401,12 @@ fn run_with_executor(
             cmd_self_update(&cli, check, dry_run, version.as_deref(), &mut backend).map(|_| ())
         }
         Commands::Doctor => cmd_doctor(&cli, state_path),
+        Commands::Logs { app, tail } => {
+            let catalog = tuxup_catalog::load_builtin().map_err(|err| err.to_string())?;
+            let output = read_app_logs(&app, tail, &catalog, state_path, executor)?;
+            print!("{output}");
+            Ok(())
+        }
         Commands::Rollback { app, dry_run } => {
             cmd_rollback(&cli, &app, dry_run, executor, state_path, os_override)
         }
@@ -973,19 +987,7 @@ fn cmd_doctor(cli: &Cli, state_path: &Path) -> Result<(), String> {
     let localized = report
         .checks
         .iter()
-        .map(|check| {
-            let state = status_name(check.status);
-            let key = match check.id.as_str() {
-                "architecture" => "arch",
-                id => id,
-            };
-            let summary = i18n.t(&format!("doctor.{key}.{state}"));
-            let hint = check
-                .hint
-                .as_ref()
-                .map(|_| i18n.t(&format!("doctor.{key}.hint")));
-            json!({ "id": check.id, "status": state, "summary": summary, "hint": hint })
-        })
+        .map(|check| localized_doctor_check(check, &i18n, status_name(check.status)))
         .collect::<Vec<_>>();
     let overall = status_name(report.overall);
     if cli.json {
@@ -1009,9 +1011,33 @@ fn cmd_doctor(cli: &Cli, state_path: &Path) -> Result<(), String> {
             if let Some(hint) = check["hint"].as_str() {
                 println!("  {hint}");
             }
+            if let Some(remediation) = check["remediation"].as_str() {
+                println!("  {}: {remediation}", i18n.t("doctor.remediation.label"));
+            }
         }
     }
     doctor_exit_result(report.overall)
+}
+
+fn localized_doctor_check(
+    check: &tuxup_core::doctor::DoctorCheck,
+    i18n: &I18n,
+    state: &str,
+) -> Value {
+    let key = match check.id.as_str() {
+        "architecture" => "arch",
+        id => id,
+    };
+    let summary = i18n.t(&format!("doctor.{key}.{state}"));
+    let hint = check
+        .hint
+        .as_ref()
+        .map(|_| i18n.t(&format!("doctor.{key}.hint")));
+    let mut value = json!({ "id": check.id, "status": state, "summary": summary, "hint": hint });
+    if check.remediation.is_some() {
+        value["remediation"] = json!(i18n.t(&format!("doctor.{key}.remediation")));
+    }
+    value
 }
 
 fn doctor_exit_result(overall: tuxup_core::doctor::DoctorStatus) -> Result<(), String> {
@@ -1085,6 +1111,62 @@ fn status_json_payload(
             "engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
         }
     })
+}
+
+fn parse_log_tail(value: &str) -> Result<usize, String> {
+    let tail = value
+        .parse::<usize>()
+        .map_err(|_| "--tail must be an integer between 1 and 1000".to_string())?;
+    if !(1..=1000).contains(&tail) {
+        return Err("--tail must be between 1 and 1000".into());
+    }
+    Ok(tail)
+}
+
+fn read_app_logs(
+    app_id: &str,
+    tail: usize,
+    catalog: &Catalog,
+    state_path: &Path,
+    executor: &mut dyn SystemExecutor,
+) -> Result<String, String> {
+    if !(1..=1000).contains(&tail) {
+        return Err("--tail must be between 1 and 1000".into());
+    }
+    catalog
+        .app(app_id)
+        .ok_or_else(|| format!("unknown built-in app `{app_id}`"))?;
+    let state = StateFile::load(state_path).map_err(|err| err.to_string())?;
+    if !state
+        .apps
+        .get(app_id)
+        .is_some_and(|installed| installed.app_id == app_id)
+    {
+        return Err(format!(
+            "`{app_id}` is not recorded as installed; review `tuxup plan {app_id} --dry-run` before installing."
+        ));
+    }
+    let compose_version = vec!["compose".to_string(), "version".to_string()];
+    executor
+        .capture_output("docker", &compose_version)
+        .map_err(|_| {
+            "Docker Compose is unavailable; review `tuxup docker install --dry-run` before installing Docker."
+                .to_string()
+        })?;
+    let compose_file = format!("/opt/tuxup/apps/{app_id}/docker-compose.yml");
+    let args = vec![
+        "compose".to_string(),
+        "-f".to_string(),
+        compose_file,
+        "logs".to_string(),
+        "--no-color".to_string(),
+        "--tail".to_string(),
+        tail.to_string(),
+    ];
+    let output = executor.capture_output("docker", &args).map_err(|_| {
+        format!("Could not read logs for `{app_id}`; verify Docker Compose and the installed app.")
+    })?;
+    String::from_utf8(output).map_err(|_| "Docker Compose logs were not valid UTF-8".into())
 }
 
 fn cmd_rollback(
@@ -1583,6 +1665,31 @@ mod tests {
     }
 
     #[test]
+    fn doctor_json_localizes_remediation_and_omits_it_for_pass() {
+        let i18n = I18n::new(Lang::En);
+        let passing = tuxup_core::doctor::DoctorCheck {
+            id: "docker".into(),
+            status: tuxup_core::doctor::DoctorStatus::Pass,
+            summary: "ready".into(),
+            hint: None,
+            remediation: None,
+        };
+        let pass_json = localized_doctor_check(&passing, &i18n, "pass");
+        assert!(pass_json.get("remediation").is_none());
+        let warning = tuxup_core::doctor::DoctorCheck {
+            status: tuxup_core::doctor::DoctorStatus::Warn,
+            hint: Some("Docker unavailable".into()),
+            remediation: Some("Review plan".into()),
+            ..passing
+        };
+        let warn_json = localized_doctor_check(&warning, &i18n, "warn");
+        assert_eq!(
+            warn_json["remediation"],
+            i18n.t("doctor.docker.remediation")
+        );
+    }
+
+    #[test]
     fn doctor_exit_status_fails_only_for_failed_checks() {
         use tuxup_core::doctor::DoctorStatus;
         assert!(doctor_exit_result(DoctorStatus::Pass).is_ok());
@@ -1901,6 +2008,8 @@ mod tests {
             ],
             &["--yes", "apply", "wordpress", "--dry-run"],
             &["status"],
+            &["logs", "jellyfin"],
+            &["logs", "jellyfin", "--tail", "5"],
             &["rollback", "wordpress", "--dry-run"],
             &["harden", "--dry-run"],
             &["docker", "install", "--dry-run"],
@@ -1930,6 +2039,95 @@ mod tests {
         for args in cases {
             assert!(parse(args).command.is_some(), "failed args: {args:?}");
         }
+    }
+
+    #[test]
+    fn logs_rejects_invalid_tail_and_unknown_apps_without_executor_calls() {
+        let catalog = tuxup_catalog::load_builtin().unwrap();
+        let state_path = Path::new("/path/that/does/not/exist");
+        let mut executor = MockExecutor::new();
+        assert!(
+            read_app_logs("jellyfin", 0, &catalog, state_path, &mut executor)
+                .unwrap_err()
+                .contains("between 1 and 1000")
+        );
+        assert!(
+            read_app_logs("jellyfin", 1001, &catalog, state_path, &mut executor)
+                .unwrap_err()
+                .contains("between 1 and 1000")
+        );
+        assert!(read_app_logs(
+            "not-a-built-in-app",
+            100,
+            &catalog,
+            state_path,
+            &mut executor
+        )
+        .unwrap_err()
+        .contains("unknown built-in app"));
+        assert!(executor.captured_commands.is_empty());
+        assert!(Cli::try_parse_from(["tuxup", "logs", "jellyfin", "--tail", "0"]).is_err());
+        assert!(Cli::try_parse_from(["tuxup", "logs", "jellyfin", "--tail", "1001"]).is_err());
+    }
+
+    #[test]
+    fn logs_uses_argv_read_only_and_reports_missing_docker_or_uninstalled_app() {
+        let catalog = tuxup_catalog::load_builtin().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("tuxup-logs-state-{}.json", std::process::id()));
+        let mut state = StateFile::default();
+        state.apps.insert(
+            "jellyfin".into(),
+            tuxup_core::InstalledApp {
+                app_id: "jellyfin".into(),
+                plan_id: "jellyfin-plan".into(),
+                steps: vec!["compose-up".into()],
+                installed_at_unix: 0,
+            },
+        );
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut executor = MockExecutor::new().with_capture_results([
+            Ok(b"Docker Compose version".to_vec()),
+            Ok(b"service | ready\n".to_vec()),
+        ]);
+        assert_eq!(
+            read_app_logs("jellyfin", 5, &catalog, &path, &mut executor).unwrap(),
+            "service | ready\n"
+        );
+        assert_eq!(executor.captured_commands.len(), 2);
+        assert_eq!(
+            executor.captured_commands[0],
+            ("docker".into(), vec!["compose".into(), "version".into()])
+        );
+        assert_eq!(executor.captured_commands[1].0, "docker");
+        assert_eq!(
+            executor.captured_commands[1].1,
+            vec![
+                "compose",
+                "-f",
+                "/opt/tuxup/apps/jellyfin/docker-compose.yml",
+                "logs",
+                "--no-color",
+                "--tail",
+                "5"
+            ]
+        );
+        let mut missing = MockExecutor::new().with_capture_results([Err("docker missing".into())]);
+        let error = read_app_logs("jellyfin", 100, &catalog, &path, &mut missing).unwrap_err();
+        assert!(error.contains("Docker Compose is unavailable"));
+        let _ = std::fs::remove_file(&path);
+
+        let mut empty_executor = MockExecutor::new();
+        let error = read_app_logs(
+            "jellyfin",
+            100,
+            &catalog,
+            Path::new("/missing"),
+            &mut empty_executor,
+        )
+        .unwrap_err();
+        assert!(error.contains("not recorded as installed"));
+        assert!(empty_executor.captured_commands.is_empty());
     }
 
     #[test]

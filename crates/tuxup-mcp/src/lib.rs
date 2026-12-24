@@ -630,6 +630,27 @@ mod tests {
     }
 
     #[test]
+    fn doctor_tool_result_serializes_optional_remediation() {
+        let report = tuxup_core::doctor::DoctorReport {
+            overall: tuxup_core::doctor::DoctorStatus::Warn,
+            checks: vec![tuxup_core::doctor::DoctorCheck {
+                id: "docker".into(),
+                status: tuxup_core::doctor::DoctorStatus::Warn,
+                summary: "Docker unavailable".into(),
+                hint: Some("Check Docker".into()),
+                remediation: Some("Review the dry-run plan".into()),
+            }],
+        };
+        let result = tool_result(&report);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            payload["checks"][0]["remediation"],
+            "Review the dry-run plan"
+        );
+    }
+
+    #[test]
     fn proxy_plan_fails_closed_when_persisted_engine_conflicts() {
         let context = ctx();
         let mut state = StateFile::new();
