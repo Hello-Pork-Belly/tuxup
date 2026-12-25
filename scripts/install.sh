@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
 
-usage() { echo 'Usage: install.sh [--version TAG] [--install-dir DIR] [--dry-run]' >&2; }
+usage() { echo 'Usage: install.sh [--version TAG] [--install-dir DIR] [--dry-run] [--no-launch]' >&2; }
 version=${TUXUP_VERSION:-latest}
 install_dir=${TUXUP_INSTALL_DIR:-/usr/local/bin}
 dry_run=0
+no_launch=0
 os_override=${TUXUP_TEST_OS:-${UNAME_S:-}}
 arch_override=${TUXUP_TEST_ARCH:-${UNAME_M:-}}
 while [ "$#" -gt 0 ]; do
@@ -14,6 +15,7 @@ while [ "$#" -gt 0 ]; do
         --version) [ "$#" -ge 2 ] || { usage; exit 2; }; version=$2; shift 2 ;;
         --install-dir) [ "$#" -ge 2 ] || { usage; exit 2; }; install_dir=$2; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
+        --no-launch) no_launch=1; shift ;;
         *) usage; exit 2 ;;
     esac
 done
@@ -87,3 +89,7 @@ else
     install -m 0755 "$bin" "$install_dir/tuxup"
 fi
 printf 'Installed tuxup to %s/tuxup\n' "$install_dir"
+if [ "$no_launch" -eq 0 ] && [ "${TUXUP_NO_LAUNCH:-0}" = 0 ] && [ -t 1 ] && [ -r /dev/tty ]; then
+    exec "$install_dir/tuxup" </dev/tty
+fi
+printf 'Run %s/tuxup to start the interactive setup.\n' "$install_dir"

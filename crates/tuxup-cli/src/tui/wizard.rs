@@ -2,28 +2,6 @@ use super::*;
 use ratatui::widgets::ListState;
 
 const MAX_OPTIONS: usize = 7;
-const COPY: [(&str, &str, &str); 15] = [
-    ("language", "Choose a language", "选择语言"),
-    ("english", "English", "English"),
-    ("chinese", "中文", "中文"),
-    ("home", "What would you like to do?", "你想做什么？"),
-    ("install", "Install an app", "安装一个应用"),
-    ("manage", "Manage installed apps", "管理已安装的应用"),
-    ("setup", "Set up this server", "新手安全准备"),
-    (
-        "settings",
-        "Settings (Language / 中文)",
-        "设置 (语言 / English)",
-    ),
-    ("goal", "What kind of app?", "你想用它做什么？"),
-    ("private", "Private access to my server", "远程安全访问"),
-    ("website", "Website or blog", "网站或博客"),
-    ("files", "Files and photos", "文件和照片"),
-    ("media", "Media streaming", "媒体播放"),
-    ("automation", "Automation", "自动化"),
-    ("all", "Show all apps", "显示所有应用"),
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Language,
@@ -145,7 +123,11 @@ impl<'a> Wizard<'a> {
     fn options(&self) -> Vec<String> {
         let t = |key: &str| copy(self.lang, key).to_owned();
         match self.screen {
-            Screen::Language => vec![t("english"), t("chinese")],
+            Screen::Language => vec![
+                t("english"),
+                copy(self.lang, "japanese").to_owned(),
+                t("chinese"),
+            ],
             Screen::Home => vec![
                 t("install"),
                 t("manage"),
@@ -179,28 +161,12 @@ impl<'a> Wizard<'a> {
                 .collect(),
             Screen::Confirm => vec![
                 t("install"),
-                if self.lang == Lang::En {
-                    "Details (ports, Docker, files)".into()
-                } else {
-                    "详情（端口、Docker、文件）".into()
-                },
-                if self.lang == Lang::En {
-                    "Back".into()
-                } else {
-                    "返回".into()
-                },
+                copy(self.lang, "details").into(),
+                copy(self.lang, "back").into(),
             ],
             Screen::Details => vec![
-                if self.lang == Lang::En {
-                    "Preview / Dry-run".into()
-                } else {
-                    "预览 / 演练".into()
-                },
-                if self.lang == Lang::En {
-                    "Back".into()
-                } else {
-                    "返回".into()
-                },
+                copy(self.lang, "preview").into(),
+                copy(self.lang, "back").into(),
             ],
             Screen::Doctor => vec![self.app.i18n.t("tui.doctor.back").to_owned()],
             Screen::Settings => vec![
@@ -209,16 +175,8 @@ impl<'a> Wizard<'a> {
             ],
             Screen::UpdateCheck => vec![self.app.i18n.t("tui.update.back").to_owned()],
             Screen::Result => vec![
-                if self.lang == Lang::En {
-                    "Return home".into()
-                } else {
-                    "返回首页".into()
-                },
-                if self.lang == Lang::En {
-                    "Install another app".into()
-                } else {
-                    "继续安装应用".into()
-                },
+                copy(self.lang, "home-return").into(),
+                copy(self.lang, "install-another").into(),
             ],
         }
     }
@@ -287,10 +245,10 @@ impl<'a> Wizard<'a> {
             }
             KeyCode::Enter => match self.screen {
                 Screen::Language => {
-                    self.lang = if self.selected == 0 {
-                        Lang::En
-                    } else {
-                        Lang::Zh
+                    self.lang = match self.selected {
+                        0 => Lang::En,
+                        1 => Lang::Ja,
+                        _ => Lang::Zh,
                     };
                     self.app.i18n.set_lang(self.lang);
                     #[cfg(not(test))]
@@ -397,7 +355,7 @@ impl<'a> Wizard<'a> {
             1 => &["web", "publishing"],
             2 => &["cloud", "media"],
             3 => &["media", "cloud"],
-            4 => &["automation", "ops"],
+            4 => &["self-hosting", "ops"],
             _ => &[],
         };
         self.catalog
@@ -467,52 +425,22 @@ impl<'a> Wizard<'a> {
         };
         let title = if self.screen == Screen::Confirm {
             if let Some(app) = self.app.current_app() {
-                if self.lang == Lang::En {
-                    format!("Install {}?", app.name)
-                } else {
-                    format!("安装{}？", app.name)
-                }
-            } else if self.lang == Lang::En {
-                "Set up this server?".into()
+                copy(self.lang, "install-question").replace("{}", &app.name)
             } else {
-                "准备此服务器？".into()
+                copy(self.lang, "setup-question").into()
             }
         } else {
             match self.screen {
                 Screen::Language => copy(self.lang, "language"),
                 Screen::Home => copy(self.lang, "home"),
                 Screen::Goal => copy(self.lang, "goal"),
-                Screen::Apps => {
-                    if self.lang == Lang::En {
-                        "Choose an app"
-                    } else {
-                        "选择应用"
-                    }
-                }
-                Screen::Confirm => {
-                    if self.lang == Lang::En {
-                        "Install this app?"
-                    } else {
-                        "安装这个应用？"
-                    }
-                }
-                Screen::Details => {
-                    if self.lang == Lang::En {
-                        "Details"
-                    } else {
-                        "详情"
-                    }
-                }
+                Screen::Apps => copy(self.lang, "choose-app"),
+                Screen::Confirm => copy(self.lang, "install-question"),
+                Screen::Details => copy(self.lang, "details-title"),
                 Screen::Doctor => self.app.i18n.t("doctor.overall"),
                 Screen::Settings => self.app.i18n.t("tui.settings.title"),
                 Screen::UpdateCheck => self.app.i18n.t("tui.settings.check_updates"),
-                Screen::Result => {
-                    if self.lang == Lang::En {
-                        "Done"
-                    } else {
-                        "完成"
-                    }
-                }
+                Screen::Result => copy(self.lang, "done"),
             }
             .to_string()
         };
@@ -546,11 +474,7 @@ impl<'a> Wizard<'a> {
                     Line::from(vec![
                         Span::styled("     ▄██▀     ", chevron),
                         Span::styled(
-                            if self.lang == Lang::En {
-                                "Linux server setup"
-                            } else {
-                                "Linux 服务器向导"
-                            },
+                            copy(self.lang, "logo-subtitle"),
                             Style::default().add_modifier(Modifier::DIM),
                         ),
                     ]),
@@ -585,31 +509,13 @@ impl<'a> Wizard<'a> {
                         "{}\n{}\n{} {} MB\n{}\n{}",
                         a.name,
                         summary(self.lang, &a.category),
-                        if self.lang == Lang::En {
-                            "Uses about"
-                        } else {
-                            "预计占用约"
-                        },
+                        copy(self.lang, "uses-about"),
                         a.ram_mib,
-                        if self.lang == Lang::En {
-                            "Nothing else on this server will change."
-                        } else {
-                            "服务器上的其他内容不会改变。"
-                        },
-                        if self.lang == Lang::En {
-                            "You can remove it later from Manage installed apps."
-                        } else {
-                            "之后可在“管理已安装的应用”中移除。"
-                        }
+                        copy(self.lang, "unchanged"),
+                        copy(self.lang, "remove-later")
                     )
                 })
-                .unwrap_or_else(|| {
-                    if self.lang == Lang::En {
-                        "Server preparation will check safety before making changes.".into()
-                    } else {
-                        "服务器准备操作会先检查安全条件。".into()
-                    }
-                }),
+                .unwrap_or_else(|| copy(self.lang, "prep-safety").into()),
             Screen::Details => self
                 .app
                 .current_app()
@@ -674,11 +580,7 @@ impl<'a> Wizard<'a> {
                 .join("\n"),
             _ => {
                 if self.low_resource && self.screen == Screen::Apps {
-                    if self.lang == Lang::En {
-                        "Showing lighter choices first.".into()
-                    } else {
-                        "轻量选项优先显示。".into()
-                    }
+                    copy(self.lang, "light-first").into()
                 } else {
                     String::new()
                 }
@@ -719,17 +621,14 @@ impl<'a> Wizard<'a> {
             &mut state,
         );
         frame.render_widget(
-            Paragraph::new(if self.back_stack.is_empty() {
-                if self.lang == Lang::En {
-                    "↑↓ move · Enter choose · Esc quit"
+            Paragraph::new(copy(
+                self.lang,
+                if self.back_stack.is_empty() {
+                    "footer-quit"
                 } else {
-                    "↑↓ 移动 · Enter 确认 · Esc 退出"
-                }
-            } else if self.lang == Lang::En {
-                "↑↓ move · Enter choose · Esc back"
-            } else {
-                "↑↓ 移动 · Enter 确认 · Esc 返回"
-            })
+                    "footer-back"
+                },
+            ))
             .style(Style::default().add_modifier(Modifier::DIM)),
             footer_row,
         );
@@ -737,51 +636,11 @@ impl<'a> Wizard<'a> {
 }
 
 fn summary(lang: Lang, category: &str) -> &'static str {
-    let zh = lang == Lang::Zh;
-    match category {
-        "networking-access" => {
-            if zh {
-                "从其他设备安全连接到服务器。"
-            } else {
-                "Connect to your server from your other devices."
-            }
-        }
-        "web-sites" | "web-publishing" => {
-            if zh {
-                "轻松搭建网站或博客。"
-            } else {
-                "A simple way to run a website or blog."
-            }
-        }
-        "media-cloud" => {
-            if zh {
-                "在自己的设备上保存并播放内容。"
-            } else {
-                "Keep and enjoy your files on your own devices."
-            }
-        }
-        "automation" | "ops-automation" => {
-            if zh {
-                "让日常任务自动完成。"
-            } else {
-                "Make everyday tasks happen automatically."
-            }
-        }
-        _ => {
-            if zh {
-                "帮助管理你的服务器。"
-            } else {
-                "A helpful addition to your server."
-            }
-        }
-    }
+    I18n::new(lang).t(&format!("wizard.category.{category}"))
 }
 
 fn copy(lang: Lang, key: &str) -> &'static str {
-    COPY.iter()
-        .find(|r| r.0 == key)
-        .map(|r| if lang == Lang::En { r.1 } else { r.2 })
-        .expect("wizard translation key missing")
+    I18n::new(lang).t(&format!("wizard.{key}"))
 }
 
 fn is_low_resource(total_mib: u64) -> bool {
@@ -896,12 +755,31 @@ mod tests {
     }
 
     #[test]
-    fn bilingual_keys_match_and_options_are_bounded() {
-        let english_keys = COPY.iter().map(|x| x.0).collect::<Vec<_>>();
-        let chinese_keys = COPY.iter().map(|x| x.0).collect::<Vec<_>>();
-        assert_eq!(english_keys, chinese_keys);
-        assert_eq!(COPY.iter().filter(|row| row.1.is_empty()).count(), 0);
-        assert_eq!(COPY.iter().filter(|row| row.2.is_empty()).count(), 0);
+    fn trilingual_keys_are_present_and_options_are_bounded() {
+        let keys = [
+            "language",
+            "english",
+            "japanese",
+            "chinese",
+            "home",
+            "install",
+            "manage",
+            "setup",
+            "settings",
+            "goal",
+            "private",
+            "website",
+            "files",
+            "media",
+            "automation",
+            "all",
+        ];
+        for lang in [Lang::En, Lang::Ja, Lang::Zh] {
+            for key in keys {
+                assert_ne!(copy(lang, key), "???");
+                assert!(!copy(lang, key).is_empty());
+            }
+        }
         let c = tuxup_catalog::builtin();
         let mut w = Wizard::new(&c, Lang::En, true);
         w.candidates = c.apps.iter().map(|app| app.id.clone()).collect();
@@ -1138,19 +1016,18 @@ mod tests {
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect::<String>();
-        assert!(compact.contains("通过") && compact.contains("操作系统受支持"));
+        assert!(compact.contains(I18n::new(Lang::Zh).t("doctor.status.pass")));
+        assert!(compact.contains(I18n::new(Lang::Zh).t("doctor.os.pass")));
         assert!(!w.key(KeyCode::Esc));
         assert_eq!(w.screen, Screen::Home);
     }
 
     #[test]
-    fn doctor_home_entry_is_bilingual() {
+    fn doctor_home_entry_is_trilingual() {
         let c = tuxup_catalog::builtin();
-        for (lang, expected) in [
-            (Lang::En, "Check this server (Doctor)"),
-            (Lang::Zh, "主机自检 (Doctor)"),
-        ] {
+        for lang in [Lang::En, Lang::Ja, Lang::Zh] {
             let w = Wizard::new(&c, lang, false);
+            let expected = I18n::new(lang).t("tui.doctor.entry");
             assert!(w.options().iter().any(|option| option == expected));
             assert_ne!(w.app.i18n.t("tui.doctor.entry"), "tui.doctor.entry");
         }
@@ -1186,24 +1063,35 @@ mod tests {
     }
     #[test]
     fn no_beginner_copy_exposes_forbidden_terms() {
-        let mut copy = COPY
-            .iter()
-            .flat_map(|row| [row.1, row.2])
-            .collect::<Vec<_>>();
-        for category in [
-            "networking-access",
-            "web-sites",
-            "media-cloud",
+        let keys = [
+            "language",
+            "english",
+            "japanese",
+            "chinese",
+            "home",
+            "install",
+            "manage",
+            "setup",
+            "settings",
+            "goal",
+            "private",
+            "website",
+            "files",
+            "media",
             "automation",
-            "ops-security",
-        ] {
-            copy.push(summary(Lang::En, category));
-            copy.push(summary(Lang::Zh, category));
+            "all",
+        ];
+        let mut copy = Vec::new();
+        for lang in [Lang::En, Lang::Ja, Lang::Zh] {
+            copy.extend(keys.iter().map(|key| super::copy(lang, key)));
+            for category in ["self-hosting", "networking", "web", "ops"] {
+                copy.push(super::summary(lang, category));
+            }
         }
-        for s in copy {
-            let lower = s.to_lowercase();
+        for text in copy {
+            let lower = text.to_lowercase();
             for term in ["fits", "udp", "requires:", "mib", "41641:41641"] {
-                assert!(!lower.contains(term), "forbidden term {term}: {s}");
+                assert!(!lower.contains(term), "forbidden term {term}: {text}");
             }
         }
     }

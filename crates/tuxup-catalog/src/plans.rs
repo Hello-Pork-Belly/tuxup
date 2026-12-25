@@ -518,7 +518,7 @@ mod m2_tests {
     };
 
     #[test]
-    fn all_five_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
+    fn all_four_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
         let catalog = load_builtin().unwrap();
         assert!(catalog.apps.len() >= 13);
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);

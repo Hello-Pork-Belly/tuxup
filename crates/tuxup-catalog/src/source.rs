@@ -73,14 +73,14 @@ mod tests {
 version = 1
 
 [[categories]]
-id = "web-sites"
+id = "web"
 name = "Web & Sites"
 
 [[apps]]
 id = "demo"
 name = "Demo"
 description = "Demo app"
-category = "web-sites"
+category = "web"
 ram_mib = 128
 supported_os = ["debian-12"]
 ports = [8080]

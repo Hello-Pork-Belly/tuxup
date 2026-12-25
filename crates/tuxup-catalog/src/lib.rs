@@ -39,27 +39,27 @@ mod tests {
     use tuxup_core::{Action, IdempotencyCheck, StepReversibility};
 
     const REQUIRED_APPS: [(&str, &str); 21] = [
-        ("tailscale", "networking-access"),
-        ("wg-easy", "networking-access"),
-        ("cloudflared", "networking-access"),
-        ("wordpress", "web-publishing"),
-        ("vaultwarden", "ops-security"),
-        ("uptime-kuma", "ops-security"),
-        ("beszel", "ops-security"),
-        ("dozzle", "ops-security"),
-        ("n8n", "automation"),
-        ("homepage", "ops-security"),
-        ("headscale", "networking-access"),
-        ("frp", "networking-access"),
-        ("halo", "web-publishing"),
-        ("ghost", "web-publishing"),
-        ("static-site", "web-publishing"),
-        ("plex", "media-cloud"),
-        ("emby", "media-cloud"),
-        ("audiobookshelf", "media-cloud"),
-        ("dockge", "ops-security"),
-        ("navidrome", "media-cloud"),
-        ("filebrowser", "media-cloud"),
+        ("tailscale", "networking"),
+        ("wg-easy", "networking"),
+        ("cloudflared", "networking"),
+        ("wordpress", "web"),
+        ("vaultwarden", "self-hosting"),
+        ("uptime-kuma", "ops"),
+        ("beszel", "ops"),
+        ("dozzle", "ops"),
+        ("n8n", "self-hosting"),
+        ("homepage", "ops"),
+        ("headscale", "networking"),
+        ("frp", "networking"),
+        ("halo", "web"),
+        ("ghost", "web"),
+        ("static-site", "web"),
+        ("plex", "self-hosting"),
+        ("emby", "self-hosting"),
+        ("audiobookshelf", "self-hosting"),
+        ("dockge", "ops"),
+        ("navidrome", "self-hosting"),
+        ("filebrowser", "self-hosting"),
     ];
 
     #[test]
@@ -70,19 +70,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_has_five_categories() {
+    fn builtin_has_four_categories() {
         let catalog = builtin();
         let ids: Vec<&str> = catalog.categories.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "networking-access",
-                "web-publishing",
-                "ops-security",
-                "media-cloud",
-                "automation"
-            ]
-        );
+        assert_eq!(ids, vec!["self-hosting", "networking", "web", "ops"]);
         for category in &catalog.categories {
             assert!(
                 !catalog.apps_in_category(&category.id).is_empty(),
@@ -141,7 +132,7 @@ mod tests {
     fn jellyfin_is_optional_without_hardware_transcoding() {
         let catalog = builtin();
         let jellyfin = catalog.app("jellyfin").expect("jellyfin entry");
-        assert_eq!(jellyfin.category, "media-cloud");
+        assert_eq!(jellyfin.category, "self-hosting");
         assert!(jellyfin.optional);
         assert!(!jellyfin.hardware_transcoding);
     }

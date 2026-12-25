@@ -717,7 +717,7 @@ mod tests {
         assert!(ids.contains(&"navidrome"));
         assert!(ids.contains(&"filebrowser"));
         assert!(!ids.contains(&"immich"));
-        assert_eq!(payload["categories"].as_array().unwrap().len(), 5);
+        assert_eq!(payload["categories"].as_array().unwrap().len(), 4);
         assert!(
             apps.iter().find(|app| app["id"] == "cloudflared").unwrap()["guide_url"].is_string()
         );
@@ -834,7 +834,7 @@ mod tests {
             .as_str()
             .unwrap();
         let catalog: Value = serde_json::from_str(catalog_text).unwrap();
-        assert_eq!(catalog["categories"].as_array().unwrap().len(), 5);
+        assert_eq!(catalog["categories"].as_array().unwrap().len(), 4);
         let apps = catalog["apps"].as_array().unwrap();
         assert!(apps.iter().any(|app| app["guide_url"].is_string()));
         for category in catalog["categories"].as_array().unwrap() {
@@ -927,7 +927,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(catalog["categories"].as_array().unwrap().len(), 5);
+        assert_eq!(catalog["categories"].as_array().unwrap().len(), 4);
         assert!(catalog["apps"]
             .as_array()
             .unwrap()

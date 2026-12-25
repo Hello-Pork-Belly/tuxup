@@ -31,8 +31,8 @@ use tuxup_mcp::ServerContext;
     about = "A beginner-friendly Rust TUI and CLI for safely self-hosting apps on a Linux VPS"
 )]
 struct Cli {
-    /// UI language: en or zh
-    #[arg(long, global = true, value_name = "en|zh")]
+    /// UI language: en, ja, or zh
+    #[arg(long, global = true, value_name = "en|ja|zh")]
     lang: Option<String>,
 
     /// External catalog location: local path or http(s) URL
@@ -310,10 +310,7 @@ fn cmd_self_update<B: tuxup_core::self_update::SelfUpdateBackend>(
         io::stdin()
             .read_line(&mut answer)
             .map_err(|e| e.to_string())?;
-        if !matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "y" | "yes" | "是"
-        ) {
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             return Ok(json!({"current":current,"target":target,"cancelled":true,"writes":false}));
         }
     }
@@ -589,8 +586,7 @@ fn execute_plan(
         return Err(hint_error(
             "confirmation required: pass --yes or --dry-run",
             lang,
-            "Preview with --dry-run or add --yes to confirm.",
-            "请先用 --dry-run 预览，或添加 --yes 确认。",
+            "cli.hint.confirm",
         ));
     }
     let supported: Vec<String> = SUPPORTED_OS_IDS.iter().map(ToString::to_string).collect();
@@ -687,12 +683,7 @@ fn parse_lang(cli: &Cli) -> Result<Lang, String> {
 
 fn permission_hint(original: String, lang: Lang) -> String {
     if original.to_ascii_lowercase().contains("permission denied") {
-        hint_error(
-            &original,
-            lang,
-            "Try `sudo tuxup ...`.",
-            "请尝试使用 `sudo tuxup ...`。",
-        )
+        hint_error(&original, lang, "cli.hint.permission")
     } else {
         original
     }
@@ -702,16 +693,13 @@ fn unknown_app_error(app_id: &str, lang: Lang) -> String {
     hint_error(
         &format!("unknown app `{app_id}`"),
         lang,
-        "Run `tuxup list` to see available apps.",
-        "运行 `tuxup list` 查看可用应用。",
+        "cli.hint.unknown-app",
     )
 }
 
-fn hint_error(original: &str, lang: Lang, english: &str, chinese: &str) -> String {
-    format!(
-        "{original}. {}",
-        if lang == Lang::En { english } else { chinese }
-    )
+fn hint_error(original: &str, lang: Lang, key: &str) -> String {
+    let hint = I18n::new(lang).t(key);
+    format!("{original}. {hint}")
 }
 
 fn load_catalog(cli: &Cli) -> Result<Catalog, String> {
@@ -1304,7 +1292,12 @@ fn cmd_mcp(cli: &Cli) -> Result<(), String> {
 fn cmd_tui(cli: &Cli) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let catalog = load_catalog(cli)?;
-    tui::run(&catalog, lang, cli.advanced, !config::has_saved_lang())
+    tui::run(
+        &catalog,
+        lang,
+        cli.advanced,
+        cli.lang.is_none() && !config::has_saved_lang(),
+    )
 }
 
 fn confirm(i18n: &I18n) -> Result<bool, String> {
@@ -1574,33 +1567,18 @@ mod tests {
         assert_eq!(resolve_lang(Some("en"), Lang::Zh).unwrap(), Lang::En);
         assert_eq!(resolve_lang(None, Lang::Zh).unwrap(), Lang::Zh);
         assert_eq!(resolve_lang(None, Lang::En).unwrap(), Lang::En);
-        for (lang, expected) in [
-            (Lang::En, "Preview with --dry-run or add --yes to confirm."),
-            (Lang::Zh, "请先用 --dry-run 预览，或添加 --yes 确认。"),
-        ] {
-            let message = hint_error(
-                "confirmation required",
-                lang,
-                "Preview with --dry-run or add --yes to confirm.",
-                "请先用 --dry-run 预览，或添加 --yes 确认。",
-            );
+        assert_eq!(resolve_lang(Some("ja"), Lang::Zh).unwrap(), Lang::Ja);
+        for lang in [Lang::En, Lang::Ja, Lang::Zh] {
+            let message = hint_error("confirmation required", lang, "cli.hint.confirm");
             assert!(message.contains("confirmation required"));
-            assert!(message.contains(expected));
+            assert!(message.contains(I18n::new(lang).t("cli.hint.confirm")));
             let unknown = unknown_app_error("missing-id", lang);
             assert!(unknown.contains("unknown app `missing-id`"));
-            assert!(unknown.contains(if lang == Lang::En {
-                "tuxup list"
-            } else {
-                "查看可用应用"
-            }));
+            assert!(unknown.contains("tuxup list"));
             let original = "operation failed: Permission denied";
             let permission = permission_hint(original.into(), lang);
             assert!(permission.contains(original));
-            assert!(permission.contains(if lang == Lang::En {
-                "Try `sudo tuxup ...`."
-            } else {
-                "请尝试使用 `sudo tuxup ...`。"
-            }));
+            assert!(permission.contains("tuxup"));
         }
     }
 
@@ -1699,7 +1677,7 @@ mod tests {
 
     #[test]
     fn doctor_cli_flags_and_localized_strings_are_available() {
-        for lang in ["en", "zh"] {
+        for lang in ["en", "ja", "zh"] {
             let cli = parse(&["--lang", lang, "--json", "doctor"]);
             assert!(matches!(cli.command, Some(Commands::Doctor)));
             assert!(cli.json);
@@ -1794,7 +1772,7 @@ mod tests {
 
     #[test]
     fn parses_info_json_and_language_flags() {
-        for lang in ["en", "zh"] {
+        for lang in ["en", "ja", "zh"] {
             let cli = parse(&["--json", "--lang", lang, "info", "wordpress"]);
             assert!(cli.json);
             assert_eq!(cli.lang.as_deref(), Some(lang));

@@ -8,7 +8,7 @@ Install a current stable Rust toolchain (including `rustfmt` and `clippy`), Git,
 
 - `tuxup-core`: operating-system gate, transaction engine, executor, and persisted state.
 - `tuxup-catalog`: validated application catalog and change-plan builders.
-- `tuxup-i18n`: English and Chinese interface localization.
+- `tuxup-i18n`: English, Japanese, and Chinese interface localization.
 - `tuxup-cli`: command-line interface, guided wizard, and terminal UI.
 - `tuxup-mcp`: read-only stdio MCP server and tool definitions.
 
