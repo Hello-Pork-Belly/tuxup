@@ -859,9 +859,9 @@ fn validate_mode(app: &App, mode: Option<&str>) -> Result<(), String> {
         "docker" => app
             .install_modes
             .contains(&tuxup_catalog::InstallMode::Docker),
-        "host" => app
-            .install_modes
-            .contains(&tuxup_catalog::InstallMode::Host),
+        // Host mode remains disabled until deterministic install, health, and
+        // allowlisted uninstall execution are implemented and tested.
+        "host" => false,
         _ => false,
     };
     if supported {
@@ -891,7 +891,7 @@ fn show_fit(app: &App, lang: Lang) -> Result<(), String> {
             i18n.t("preflight.blocked.advice")
         )),
         tuxup_core::preflight::FitTier::Warning => {
-            println!(
+            let message = format!(
                 "{} | {}: {} MiB | {}: {} MiB | {}: {} MiB | {}: {} MiB | {}",
                 i18n.t("preflight.warning"),
                 i18n.t("preflight.available_memory"),
@@ -904,10 +904,11 @@ fn show_fit(app: &App, lang: Lang) -> Result<(), String> {
                 app.min_disk_mib,
                 i18n.t("preflight.risk")
             );
+            eprintln!("{message}");
             Ok(())
         }
         tuxup_core::preflight::FitTier::Recommended => {
-            println!("{}", i18n.t("preflight.recommended"));
+            eprintln!("{}", i18n.t("preflight.recommended"));
             Ok(())
         }
     }
@@ -1042,9 +1043,7 @@ fn cmd_apply(
     frontload_docker_if_missing(&mut plan, lang, os_override)?;
 
     let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
-    if cli.json {
-        print_json(&change_preview)?;
-    } else {
+    if !cli.json {
         print_preview(&change_preview, &i18n);
     }
     if !dry_run && !cli.yes && !confirm(&i18n)? {
@@ -1079,7 +1078,7 @@ fn cmd_apply(
     }
 
     if cli.json {
-        print_json(&report)?;
+        print_json(&serde_json::json!({ "preview": change_preview, "report": report }))?;
     } else {
         print_apply(&report, &i18n, "cli.apply_header");
     }
@@ -1603,6 +1602,14 @@ mod tests {
         let app = catalog.app("tailscale").unwrap();
         assert!(validate_mode(app, Some("docker")).is_ok());
         assert!(validate_mode(app, Some("host")).is_err());
+    }
+
+    #[test]
+    fn custom_catalog_host_mode_fails_closed() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = catalog.app("tailscale").unwrap().clone();
+        app.install_modes.push(tuxup_catalog::InstallMode::Host);
+        assert!(validate_mode(&app, Some("host")).is_err());
     }
 
     #[test]

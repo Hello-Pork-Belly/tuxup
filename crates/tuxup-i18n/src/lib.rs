@@ -729,9 +729,9 @@ mod tests {
             "self_update.confirm",
             "self_update.updated",
         ] {
-            assert_ne!(en.t(key), "???");
-            assert_ne!(ja.t(key), "???");
-            assert_ne!(zh.t(key), "???");
+            assert_ne!(en.t(key), "Unavailable");
+            assert_ne!(ja.t(key), "Unavailable");
+            assert_ne!(zh.t(key), "Unavailable");
             assert_ne!(en.t(key), ja.t(key));
             assert_ne!(en.t(key), zh.t(key));
         }
@@ -767,9 +767,9 @@ mod tests {
             let en_name = en.category_name(&id);
             let ja_name = ja.category_name(&id);
             let zh_name = zh.category_name(&id);
-            assert_ne!(en_name, "???");
-            assert_ne!(ja_name, "???");
-            assert_ne!(zh_name, "???");
+            assert_ne!(en_name, "Unavailable");
+            assert_ne!(ja_name, "Unavailable");
+            assert_ne!(zh_name, "Unavailable");
             assert!(!en_name.is_empty());
             assert!(!zh_name.is_empty());
             if id != "web" {
@@ -790,7 +790,9 @@ mod tests {
                 continue;
             };
             for lang in [Lang::En, Lang::Ja, Lang::Zh] {
-                assert_ne!(I18n::new(lang).t(key), "???", "{lang:?} {key}");
+                if key != "tui.unavailable" {
+                    assert_ne!(I18n::new(lang).t(key), "Unavailable", "{lang:?} {key}");
+                }
             }
         }
     }

@@ -424,11 +424,17 @@ impl<'a> TuiApp<'a> {
             )
             .map_err(|error| error.to_string())?;
             if !self.docker_ready {
-                let docker = build_docker_install_plan(
-                    &DockerConfig::default(),
-                    tuxup_core::SupportedOs::DebianBookworm,
-                )
-                .map_err(|error| error.to_string())?;
+                let os = match self
+                    .os_override
+                    .map(Ok)
+                    .unwrap_or_else(tuxup_core::detect_current)
+                {
+                    Ok(os) => os,
+                    Err(_) if cfg!(test) => tuxup_core::SupportedOs::DebianBookworm,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let docker = build_docker_install_plan(&DockerConfig::default(), os)
+                    .map_err(|error| error.to_string())?;
                 prepend_docker_steps(&mut plan, docker, self.i18n.t("preflight.docker_first"));
             }
             return Ok(plan);
@@ -674,7 +680,13 @@ impl<'a> TuiApp<'a> {
             })
         };
         drop(live_lock);
-        if !dry_run && matches!(plan.id.as_str(), "docker-install" | "docker-uninstall") {
+        if !dry_run
+            && (matches!(plan.id.as_str(), "docker-install" | "docker-uninstall")
+                || plan
+                    .steps
+                    .iter()
+                    .any(|step| step.id == "docker-install-engine"))
+        {
             self.docker_ready = docker_ready();
         }
         self.result = Some(match result {
@@ -979,7 +991,7 @@ impl<'a> TuiApp<'a> {
                     Style::default().fg(Color::Yellow),
                 )));
                 lines.push(Line::from(self.i18n.t("preflight.continue_back")));
-            } else {
+            } else if !self.uninstall_selected {
                 lines.push(Line::from(Span::styled(
                     self.i18n.t("preflight.recommended"),
                     Style::default().fg(Color::Green),

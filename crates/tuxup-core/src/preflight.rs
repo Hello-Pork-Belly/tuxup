@@ -108,7 +108,19 @@ fn os_release_value(contents: &str, key: &str) -> String {
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once('=')?;
-            (name == key).then(|| value.trim_matches('"').to_string())
+            (name.trim() == key).then(|| {
+                let value = value.trim();
+                value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .or_else(|| {
+                        value
+                            .strip_prefix('\'')
+                            .and_then(|value| value.strip_suffix('\''))
+                    })
+                    .unwrap_or(value)
+                    .to_string()
+            })
         })
         .unwrap_or_default()
 }
@@ -202,6 +214,13 @@ mod tests {
         h.listening_ports.insert(8080);
         assert_eq!(check_fit(&h, 2048, 1024, &[8080]).tier, FitTier::Warning);
     }
+    #[test]
+    fn os_release_values_trim_whitespace_and_both_quote_styles() {
+        let contents = "ID = 'ubuntu'\nVERSION_ID=\"24.04\"\n";
+        assert_eq!(os_release_value(contents, "ID"), "ubuntu");
+        assert_eq!(os_release_value(contents, "VERSION_ID"), "24.04");
+    }
+
     #[test]
     fn supported_release_rules_are_exact() {
         assert!(supported_release("debian", "12"));
