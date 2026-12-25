@@ -599,7 +599,11 @@ impl<'a> TuiApp<'a> {
                     })
                 )),
             ]),
-            Line::from(format!("[EN | 中文 (L)]  ·  [{}]", self.i18n.lang().code())),
+            Line::from(format!(
+                "{}  ·  [{}]",
+                self.i18n.t("tui.languages"),
+                self.i18n.lang().code()
+            )),
         ])
         .block(Block::default().borders(Borders::ALL));
         frame.render_widget(title, rows[0]);
@@ -1110,10 +1114,13 @@ mod tests {
         let count = visible_apps(&catalog, Lang::En).len();
         app.category_index = catalog.categories.len();
         app.handle_key(KeyCode::Char('l'));
+        assert_eq!(app.i18n.lang(), Lang::Ja);
+        assert_eq!(visible_apps(&catalog, Lang::Ja).len(), count);
+        assert!(render(&app).contains("ja"));
+        app.handle_key(KeyCode::Char('l'));
         assert_eq!(app.i18n.lang(), Lang::Zh);
         assert_eq!(visible_apps(&catalog, Lang::Zh).len(), count);
-        assert!(render(&app).contains("zh"));
-        assert!(compact(&render(&app)).contains("系统加固"));
+        assert!(compact(&render(&app)).contains(I18n::new(Lang::Zh).t("tui.core.hardening")));
         app.handle_key(KeyCode::Char('l'));
         assert_eq!(app.i18n.lang(), Lang::En);
         assert_eq!(visible_apps(&catalog, Lang::En).len(), count);
@@ -1152,7 +1159,7 @@ mod tests {
             .join("");
         assert!(screen.contains("Server Setup"));
         assert!(screen.contains("Apps (22)"));
-        assert!(screen.contains("Media & Personal Cloud"));
+        assert!(screen.contains("Self-Hosting"));
         assert!(screen.contains("Safe preview:"));
         assert!(screen.contains("1. Check Docker"));
     }

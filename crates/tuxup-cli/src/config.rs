@@ -86,6 +86,8 @@ mod tests {
     fn round_trip_languages_and_create_directories_atomically() {
         let path = temp_dir("roundtrip").join("nested/tuxup/config.toml");
         assert_eq!(read_lang(&path), Lang::En);
+        write_lang(&path, Lang::Ja).unwrap();
+        assert_eq!(read_lang(&path), Lang::Ja);
         write_lang(&path, Lang::Zh).unwrap();
         assert_eq!(read_lang(&path), Lang::Zh);
         write_lang(&path, Lang::En).unwrap();
