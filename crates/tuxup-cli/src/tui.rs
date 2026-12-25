@@ -54,6 +54,7 @@ struct TuiApp<'a> {
     workflow: Workflow,
     result: Option<String>,
     cached_preview: Option<ChangePreview>,
+    fit_warning: Option<String>,
     deployment_option: Option<String>,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
@@ -64,6 +65,8 @@ struct TuiApp<'a> {
     #[cfg(test)]
     test_state_dir: Option<PathBuf>,
     executor: Box<dyn SystemExecutor>,
+    #[cfg(test)]
+    test_host: tuxup_core::preflight::HostSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +96,7 @@ impl<'a> TuiApp<'a> {
             workflow: Workflow::Browse,
             result: None,
             cached_preview: None,
+            fit_warning: None,
             deployment_option: None,
             uninstall_selected: false,
             os_override: None,
@@ -105,6 +109,15 @@ impl<'a> TuiApp<'a> {
             #[cfg(test)]
             test_state_dir: None,
             executor: Box::new(LocalExecutor::new(false)),
+            #[cfg(test)]
+            test_host: tuxup_core::preflight::HostSnapshot {
+                ram_mib: 8192,
+                swap_mib: 1024,
+                disk_free_mib: 50000,
+                architecture: "x86_64".to_string(),
+                supported_os: true,
+                listening_ports: std::collections::BTreeSet::new(),
+            },
         }
     }
 
@@ -216,6 +229,37 @@ impl<'a> TuiApp<'a> {
             KeyCode::Enter if self.workflow == Workflow::Browse => {
                 self.result = None;
                 self.cached_preview = None;
+                self.fit_warning = None;
+                if let Some(app) = self.current_app().filter(|_| !self.uninstall_selected) {
+                    match self.fit_check(app) {
+                        Ok((report, _host))
+                            if report.tier == tuxup_core::preflight::FitTier::Blocked =>
+                        {
+                            self.result = Some(format!(
+                                "{}: {}",
+                                self.i18n.t("preflight.blocked"),
+                                self.i18n.t("preflight.blocked.advice")
+                            ));
+                            self.workflow = Workflow::Result;
+                            return false;
+                        }
+                        Ok((report, host))
+                            if report.tier == tuxup_core::preflight::FitTier::Warning =>
+                        {
+                            self.fit_warning = Some(format!("{}\n{}: {} MiB RAM + {} MiB swap; {}: {} MiB. {}: {} MiB RAM; {}: {} MiB. {}", self.i18n.t("preflight.warning"), self.i18n.t("preflight.machine"), host.ram_mib, host.swap_mib, self.i18n.t("preflight.free_disk"), host.disk_free_mib, self.i18n.t("preflight.recommended_specs"), app.ram_mib, self.i18n.t("preflight.minimum_disk"), app.min_disk_mib, self.i18n.t("preflight.risk")));
+                        }
+                        Ok(_) => {}
+                        Err(_error) => {
+                            self.result = Some(format!(
+                                "{}: {}",
+                                self.i18n.t("preflight.blocked"),
+                                self.i18n.t("preflight.blocked.advice")
+                            ));
+                            self.workflow = Workflow::Result;
+                            return false;
+                        }
+                    }
+                }
                 match self.selected_plan().and_then(|plan| {
                     let mut executor = MockExecutor::dry_run();
                     preview(&plan, &mut executor).map_err(|error| error.to_string())
@@ -230,6 +274,7 @@ impl<'a> TuiApp<'a> {
             KeyCode::Enter => {
                 self.workflow = Workflow::Browse;
                 self.cached_preview = None;
+                self.fit_warning = None;
             }
             KeyCode::Char('o') if self.current_app().is_some() => {
                 self.deployment_option = Some(
@@ -249,12 +294,27 @@ impl<'a> TuiApp<'a> {
                 self.workflow = Workflow::Browse;
             }
             KeyCode::Char('n') | KeyCode::Esc if self.workflow == Workflow::Confirm => {
-                self.workflow = Workflow::Result;
-                self.result = Some(self.i18n.t("tui.cancelled").to_string());
+                if self.fit_warning.is_some() {
+                    self.workflow = Workflow::Browse;
+                    self.cached_preview = None;
+                    self.fit_warning = None;
+                    self.result = None;
+                } else {
+                    self.workflow = Workflow::Result;
+                    self.result = Some(self.i18n.t("tui.cancelled").to_string());
+                }
             }
             KeyCode::Char('y') if self.workflow == Workflow::Confirm => self.execute(false, false),
-            KeyCode::Char('d') if self.workflow == Workflow::Confirm => self.execute(true, false),
-            KeyCode::Char('r') if self.workflow == Workflow::Confirm => self.execute(false, true),
+            KeyCode::Char('d')
+                if self.workflow == Workflow::Confirm && self.fit_warning.is_none() =>
+            {
+                self.execute(true, false)
+            }
+            KeyCode::Char('r')
+                if self.workflow == Workflow::Confirm && self.fit_warning.is_none() =>
+            {
+                self.execute(false, true)
+            }
             KeyCode::Left | KeyCode::BackTab => self.focus = Focus::Navigation,
             KeyCode::Right | KeyCode::Tab => self.focus = Focus::Apps,
             KeyCode::Down | KeyCode::Char('j') if self.focus == Focus::Navigation => {
@@ -318,20 +378,60 @@ impl<'a> TuiApp<'a> {
         false
     }
 
+    fn fit_check(
+        &self,
+        app: &App,
+    ) -> Result<
+        (
+            tuxup_core::preflight::FitReport,
+            tuxup_core::preflight::HostSnapshot,
+        ),
+        String,
+    > {
+        let host = self.host_snapshot()?;
+        let ports: Vec<u16> = app.ports.iter().map(|port| port.host).collect();
+        let report = tuxup_core::preflight::check_fit(
+            &host,
+            u64::from(app.ram_mib),
+            u64::from(app.min_disk_mib),
+            &ports,
+        );
+        Ok((report, host))
+    }
+
+    #[cfg(test)]
+    fn host_snapshot(&self) -> Result<tuxup_core::preflight::HostSnapshot, String> {
+        Ok(self.test_host.clone())
+    }
+
+    #[cfg(not(test))]
+    fn host_snapshot(&self) -> Result<tuxup_core::preflight::HostSnapshot, String> {
+        tuxup_core::preflight::HostProbe::snapshot(&tuxup_core::preflight::SystemHostProbe)
+    }
+
     fn selected_plan(&self) -> Result<tuxup_core::Plan, String> {
         if let Some(app) = self.current_app() {
             if self.uninstall_selected {
                 return uninstall_plan_for(self.catalog, &app.id)
                     .map_err(|error| error.to_string());
             }
-            return build_compose_plan_with_deployment_option(
+            let mut plan = build_compose_plan_with_deployment_option(
                 app,
                 &[],
                 &[],
                 None,
                 self.deployment_option.as_deref(),
             )
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+            if !self.docker_ready {
+                let docker = build_docker_install_plan(
+                    &DockerConfig::default(),
+                    tuxup_core::SupportedOs::DebianBookworm,
+                )
+                .map_err(|error| error.to_string())?;
+                prepend_docker_steps(&mut plan, docker, self.i18n.t("preflight.docker_first"));
+            }
+            return Ok(plan);
         }
         let view = self
             .category_index
@@ -405,6 +505,22 @@ impl<'a> TuiApp<'a> {
     }
 
     fn execute(&mut self, dry_run: bool, do_rollback: bool) {
+        if let Some(app) = self.current_app().filter(|_| !self.uninstall_selected) {
+            let Ok((fit, _host)) = self.fit_check(app) else {
+                self.result = Some(self.i18n.t("preflight.blocked").to_string());
+                self.workflow = Workflow::Result;
+                return;
+            };
+            if fit.tier == tuxup_core::preflight::FitTier::Blocked {
+                self.result = Some(format!(
+                    "{}: {}",
+                    self.i18n.t("preflight.blocked"),
+                    self.i18n.t("preflight.blocked.advice")
+                ));
+                self.workflow = Workflow::Result;
+                return;
+            }
+        }
         let plan = match self.selected_plan() {
             Ok(plan) => plan,
             Err(error) => {
@@ -857,13 +973,30 @@ impl<'a> TuiApp<'a> {
             Style::default().add_modifier(Modifier::BOLD),
         )));
         if self.workflow == Workflow::Confirm {
-            lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
+            if let Some(warning) = &self.fit_warning {
+                lines.push(Line::from(Span::styled(
+                    warning.clone(),
+                    Style::default().fg(Color::Yellow),
+                )));
+                lines.push(Line::from(self.i18n.t("preflight.continue_back")));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    self.i18n.t("preflight.recommended"),
+                    Style::default().fg(Color::Green),
+                )));
+                lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
+            }
         }
         lines.push(Line::from(format!(
             "{}: {} MiB · {}",
             self.i18n.t("tui.ram"),
             app.ram_mib,
             memory_badge
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            self.i18n.t("deploy.mode"),
+            self.i18n.t("deploy.docker_only")
         )));
         let installed = StateFile::load(&self.state_path)
             .map(|state| state.is_installed(&app.id))
@@ -951,7 +1084,11 @@ impl<'a> TuiApp<'a> {
 
         if let Some(result) = &self.result {
             lines.push(Line::from(""));
-            lines.push(Line::from(result.clone()));
+            let blocked = result.starts_with(self.i18n.t("preflight.blocked"));
+            lines.push(Line::from(Span::styled(
+                result.clone(),
+                Style::default().fg(if blocked { Color::Red } else { Color::Reset }),
+            )));
         }
 
         let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
@@ -966,6 +1103,14 @@ impl Drop for TuiApp<'_> {
             let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+fn prepend_docker_steps(plan: &mut tuxup_core::Plan, mut docker: tuxup_core::Plan, label: &str) {
+    for step in &mut docker.steps {
+        step.description = format!("{label}: {}", step.description);
+    }
+    docker.steps.append(&mut plan.steps);
+    plan.steps = docker.steps;
 }
 
 fn memory_values() -> Option<(u64, u64)> {
@@ -1000,11 +1145,14 @@ fn memory_badge(total: Option<u64>, recommended_mib: u32, lang: Lang) -> &'stati
 }
 
 fn docker_ready() -> bool {
-    std::process::Command::new("docker")
-        .arg("--version")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    [vec!["info"], vec!["compose", "version"]]
+        .iter()
+        .all(|args| {
+            std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
 }
 
 fn ensure_managed(state: &StateFile, app_id: &str) -> Result<(), String> {
@@ -1162,6 +1310,87 @@ mod tests {
         assert!(screen.contains("Self-Hosting"));
         assert!(screen.contains("Safe preview:"));
         assert!(screen.contains("1. Check Docker"));
+    }
+
+    #[test]
+    fn warning_preflight_back_returns_without_applying() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+        select_app(&mut app, "n8n");
+        app.test_host.ram_mib = 256;
+        app.test_host.swap_mib = 0;
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.workflow, Workflow::Confirm);
+        assert!(
+            app.fit_warning.as_deref().unwrap().contains("OOM")
+                || app
+                    .fit_warning
+                    .as_deref()
+                    .unwrap()
+                    .contains("out-of-memory")
+        );
+        assert!(render(&app).contains("Continue: y"));
+        app.handle_key(KeyCode::Char('n'));
+        assert_eq!(app.workflow, Workflow::Browse);
+        assert!(app.cached_preview.is_none());
+        assert!(app.result.is_none());
+    }
+
+    #[test]
+    fn warning_preflight_continue_applies_after_explicit_choice() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+        select_app(&mut app, "n8n");
+        app.test_host.ram_mib = 256;
+        app.test_host.swap_mib = 0;
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.workflow, Workflow::Confirm);
+        app.handle_key(KeyCode::Char('y'));
+        assert_eq!(app.workflow, Workflow::Result);
+        assert!(app
+            .result
+            .as_deref()
+            .is_some_and(|result| result.starts_with("Apply:")));
+    }
+
+    #[test]
+    fn blocked_preflight_never_builds_an_apply_confirmation() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+        select_app(&mut app, "n8n");
+        app.test_host.supported_os = false;
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.workflow, Workflow::Result);
+        assert!(app.cached_preview.is_none());
+        assert!(app.result.as_deref().unwrap().contains("Blocked"));
+        app.handle_key(KeyCode::Char('y'));
+        assert!(!app.result.as_deref().unwrap().starts_with("Apply:"));
+    }
+
+    #[test]
+    fn docker_missing_is_frontloaded_in_the_single_tui_confirmation() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En).with_test_executor(MockExecutor::new());
+        select_app(&mut app, "tailscale");
+        app.docker_ready = false;
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.workflow, Workflow::Confirm);
+        let preview = app.cached_preview.as_ref().unwrap();
+        assert_eq!(preview.steps.first().unwrap().id, "docker-install-engine");
+        assert!(preview
+            .steps
+            .first()
+            .unwrap()
+            .description
+            .contains("Docker will be installed and started"));
+        assert!(
+            preview
+                .steps
+                .iter()
+                .position(|step| step.id == "compose-up-tailscale")
+                .unwrap()
+                > 0
+        );
     }
 
     #[test]

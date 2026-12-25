@@ -527,6 +527,13 @@ impl Serialize for UninstallStep {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMode {
+    Docker,
+    Host,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct App {
     pub id: String,
@@ -540,6 +547,12 @@ pub struct App {
     pub ram_note: Option<String>,
     #[serde(default)]
     pub deployment_options: Vec<String>,
+    #[serde(default = "default_install_modes")]
+    pub install_modes: Vec<InstallMode>,
+    #[serde(default = "default_install_mode")]
+    pub default_mode: InstallMode,
+    #[serde(default = "default_min_disk_mib")]
+    pub min_disk_mib: u32,
     pub supported_os: Vec<String>,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
@@ -561,6 +574,16 @@ pub struct App {
     pub optional: bool,
     #[serde(default)]
     pub hardware_transcoding: bool,
+}
+
+fn default_min_disk_mib() -> u32 {
+    2048
+}
+fn default_install_modes() -> Vec<InstallMode> {
+    vec![InstallMode::Docker]
+}
+fn default_install_mode() -> InstallMode {
+    InstallMode::Docker
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +679,15 @@ impl Catalog {
                     "app `{}` references unknown category `{}`",
                     app.id, app.category
                 ));
+            }
+            if app.install_modes.is_empty() || !app.install_modes.contains(&app.default_mode) {
+                errors.push(format!(
+                    "app `{}` must include its default install mode",
+                    app.id
+                ));
+            }
+            if app.min_disk_mib == 0 {
+                errors.push(format!("app `{}` min_disk_mib must be nonzero", app.id));
             }
             if app
                 .deployment_options
@@ -873,6 +905,9 @@ mod tests {
             ram_mib: 128,
             ram_note: None,
             deployment_options: Vec::new(),
+            install_modes: default_install_modes(),
+            default_mode: InstallMode::Docker,
+            min_disk_mib: 1024,
             supported_os: vec!["debian-12".to_string()],
             ports: vec![PortMapping::new(8080, 8080)],
             volumes: vec!["/tmp/a:/data".to_string()],
@@ -1086,6 +1121,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn host_mode_systemd_uninstall_steps_require_allowlisted_units() {
+        let allowed = UninstallStep::SystemctlDisableNow {
+            unit: "tuxup-sample.service".into(),
+        };
+        assert!(allowed.validate_for_app("sample").is_ok());
+        let injected = UninstallStep::Unsupported {
+            raw: "systemctl disable --now sample.service; rm -rf /".into(),
+        };
+        assert!(injected.validate_for_app("sample").is_err());
+        let option_like = UninstallStep::SystemctlDisableNow {
+            unit: "--all.service".into(),
+        };
+        assert!(option_like.validate_for_app("sample").is_err());
     }
 
     #[test]

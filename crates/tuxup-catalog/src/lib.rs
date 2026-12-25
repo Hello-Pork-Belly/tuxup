@@ -13,8 +13,8 @@ pub use plans::{
     uninstall_plan_for, validate_app_deployment,
 };
 pub use schema::{
-    App, Catalog, Category, Healthcheck, PortMapping, PortProtocol, UninstallEntry, UninstallStep,
-    MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
+    App, Catalog, Category, Healthcheck, InstallMode, PortMapping, PortProtocol, UninstallEntry,
+    UninstallStep, MIN_HOST_RAM_MIB, SUPPORTED_OS_IDS, SYSTEM_DEPENDENCIES,
 };
 pub use source::{load_file, CatalogSource};
 
@@ -80,6 +80,30 @@ mod tests {
                 "category {} must not be empty",
                 category.id
             );
+        }
+    }
+
+    #[test]
+    fn builtins_are_docker_only_until_safe_host_lifecycle_is_declared() {
+        let catalog = builtin();
+        assert_eq!(catalog.apps.len(), 22);
+        for app in &catalog.apps {
+            assert_eq!(app.install_modes, vec![InstallMode::Docker], "{}", app.id);
+            assert_eq!(app.default_mode, InstallMode::Docker, "{}", app.id);
+        }
+        for id in [
+            "tailscale",
+            "cloudflared",
+            "frp",
+            "wordpress",
+            "vaultwarden",
+            "dockge",
+        ] {
+            assert!(!catalog
+                .app(id)
+                .unwrap()
+                .install_modes
+                .contains(&InstallMode::Host));
         }
     }
 

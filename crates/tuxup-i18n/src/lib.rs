@@ -555,6 +555,51 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "tui.settings.check_updates") => "Check for updates",
         (Ja, "tui.settings.check_updates") => "アップデートを確認",
         (Zh, "tui.settings.check_updates") => "检查更新",
+        (En, "preflight.recommended") => "Recommended fit: host resources meet this app's requirements.",
+        (Ja, "preflight.recommended") => "推奨環境です。このアプリの要件を満たしています。",
+        (Zh, "preflight.recommended") => "推荐配置：主机资源满足此应用的要求。",
+        (En, "preflight.warning") => "Warning: the host is below recommended specifications.",
+        (Ja, "preflight.warning") => "警告：ホストの仕様が推奨値を下回っています。",
+        (Zh, "preflight.warning") => "警告：主机配置低于建议规格。",
+        (En, "preflight.blocked") => "Blocked: host requirements are not met",
+        (Ja, "preflight.blocked") => "ブロック：ホスト要件を満たしていません",
+        (Zh, "preflight.blocked") => "已阻止：主机未满足要求",
+        (En, "preflight.docker_first") => "Docker will be installed and started before the app is deployed",
+        (Ja, "preflight.docker_first") => "アプリの展開前にDockerをインストールして起動します",
+        (Zh, "preflight.docker_first") => "将在部署应用前安装并启动 Docker",
+        (En, "preflight.available_memory") => "Available RAM + swap",
+        (Ja, "preflight.available_memory") => "利用可能なRAM＋スワップ",
+        (Zh, "preflight.available_memory") => "可用内存＋交换空间",
+        (En, "preflight.free_disk") => "Free disk",
+        (Ja, "preflight.free_disk") => "空きディスク",
+        (Zh, "preflight.free_disk") => "可用磁盘",
+        (En, "preflight.minimum_disk") => "Required minimum disk",
+        (Ja, "preflight.minimum_disk") => "必要な最小ディスク容量",
+        (Zh, "preflight.minimum_disk") => "最低所需磁盘空间",
+        (En, "preflight.machine") => "This machine",
+        (Ja, "preflight.machine") => "このマシン",
+        (Zh, "preflight.machine") => "当前主机",
+        (En, "preflight.disk") => "Free disk",
+        (Ja, "preflight.disk") => "空きディスク",
+        (Zh, "preflight.disk") => "可用磁盘",
+        (En, "preflight.recommended_specs") => "Recommended",
+        (Ja, "preflight.recommended_specs") => "推奨値",
+        (Zh, "preflight.recommended_specs") => "建议值",
+        (En, "preflight.risk") => "Low memory or disk can cause instability or OOM; a port may already be occupied",
+        (Ja, "preflight.risk") => "メモリやディスク不足により不安定化やメモリ不足が発生し、ポートが使用中の可能性があります",
+        (Zh, "preflight.risk") => "内存或磁盘不足可能导致不稳定或内存耗尽，端口也可能已被占用",
+        (En, "preflight.continue_back") => "Continue: y · Back: n (no changes will be made)",
+        (Ja, "preflight.continue_back") => "続行：y · 戻る：n（変更は行われません）",
+        (Zh, "preflight.continue_back") => "继续：y · 返回：n（不会进行更改）",
+        (En, "preflight.blocked.advice") => "Use a supported Linux release and architecture, or free disk space before retrying.",
+        (Ja, "preflight.blocked.advice") => "対応するLinuxとCPUアーキテクチャを使用するか、空き容量を確保して再試行してください。",
+        (Zh, "preflight.blocked.advice") => "请使用受支持的 Linux 版本和架构，或释放磁盘空间后重试。",
+        (En, "deploy.mode") => "Deployment mode",
+        (Ja, "deploy.mode") => "展開モード",
+        (Zh, "deploy.mode") => "部署模式",
+        (En, "deploy.docker_only") => "Docker only",
+        (Ja, "deploy.docker_only") => "Dockerのみ",
+        (Zh, "deploy.docker_only") => "仅支持 Docker",
         (En, "tui.update.checking") => "Checking for updates...",
         (Ja, "tui.update.checking") => "アップデートを確認中…",
         (Zh, "tui.update.checking") => "正在检查更新……",
@@ -647,7 +692,7 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Ja, "mcp.status_description") => "対応OSとインストール済みアプリを報告します。",
         (Zh, "mcp.status_description") => "报告支持的系统与已安装应用。",
 
-        (_, _) => "未翻訳の表示",
+        (_, _) => "Unavailable",
     }
 }
 
@@ -655,6 +700,13 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
 mod tests {
     use super::*;
     use tuxup_catalog::builtin;
+
+    #[test]
+    fn unknown_key_fallback_is_language_neutral() {
+        for lang in [Lang::En, Lang::Ja, Lang::Zh] {
+            assert_eq!(I18n::new(lang).t("unknown.key"), "Unavailable");
+        }
+    }
 
     #[test]
     fn default_language_is_english() {
