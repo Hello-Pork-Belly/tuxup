@@ -1,0 +1,7 @@
+# Deployment modes
+
+Catalog entries may declare Docker, host, or both installation modes. Existing catalog entries default to Docker for backward compatibility. A host mode is enabled only when the application has deterministic systemd installation, health verification, and allowlisted uninstall steps that participate in the same plan, preview, apply, verify, and rollback transaction.
+
+The current network applications `tailscale`, `cloudflared`, and `frp` are Docker-only. Their entries in `crates/tuxup-catalog/catalog/builtin.toml` declare container images and Docker-based health checks; their uninstall entries remove the managed container and its data. None declares a host binary install step, systemd unit, systemd health check, or matching systemd uninstall step. They therefore do not expose a host mode. Container-oriented applications remain Docker-only as well. The catalog currently enables no host modes; the `host` CLI option is rejected for every built-in application. The allowlist validator accepts only canonical systemd unit actions and rejects shell text and option-like unit names.
+
+All 22 built-in apps now declare a minimum free-disk threshold. Lightweight services use 2 GiB; apps with 512 MiB recommended memory use 4 GiB; apps at or above 1 GiB recommended memory use 8 GiB. Existing RAM recommendations remain the source for the per-app memory comparison; Docker images and persistent app data make disk thresholds tier with application weight.

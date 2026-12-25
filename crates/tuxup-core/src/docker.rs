@@ -78,8 +78,11 @@ pub fn build_docker_install_plan(
                 sudo: true,
             },
             IdempotencyCheck::CommandSucceeds {
-                program: "docker".to_string(),
-                args: vec!["--version".to_string()],
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "docker --version && docker compose version".to_string(),
+                ],
             },
         )
         .with_rollback(Action::Command {
@@ -268,6 +271,11 @@ mod tests {
     fn docker_install_is_idempotent_when_checks_succeed() {
         let cfg = DockerConfig::default();
         let plan = build_docker_install_plan(&cfg, SupportedOs::DebianBookworm).unwrap();
+        let IdempotencyCheck::CommandSucceeds { program, args } = &plan.steps[0].idempotency else {
+            panic!("expected Docker engine and Compose idempotency check");
+        };
+        assert_eq!(program, "sh");
+        assert!(args[1].contains("docker --version && docker compose version"));
         let mut exec = MockExecutor::with_satisfied(["docker-write-daemon-json"]);
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
         let prev = preview(&plan, &mut exec).unwrap();

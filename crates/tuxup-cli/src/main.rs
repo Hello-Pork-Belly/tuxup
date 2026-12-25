@@ -70,6 +70,8 @@ enum Commands {
         app: String,
         #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
         deployment_option: Option<String>,
+        #[arg(long, value_parser = ["docker", "host"])]
+        mode: Option<String>,
     },
     /// Apply the change plan for an application
     Apply {
@@ -77,6 +79,8 @@ enum Commands {
         app: String,
         #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
         deployment_option: Option<String>,
+        #[arg(long, value_parser = ["docker", "host"])]
+        mode: Option<String>,
         /// Show what would happen without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -374,15 +378,24 @@ fn run_with_executor(
         Commands::Plan {
             app,
             deployment_option,
-        } => cmd_plan(&cli, &app, deployment_option.as_deref()),
+            mode,
+        } => cmd_plan(
+            &cli,
+            &app,
+            deployment_option.as_deref(),
+            mode.as_deref(),
+            os_override,
+        ),
         Commands::Apply {
             app,
             deployment_option,
+            mode,
             dry_run,
         } => cmd_apply(
             &cli,
             &app,
             deployment_option.as_deref(),
+            mode.as_deref(),
             dry_run,
             executor,
             state_path,
@@ -782,7 +795,10 @@ fn catalog_json_payload(catalog: &Catalog, lang: Lang, visible: &[&App]) -> Valu
                 "optional": app.optional,
                 "hardware_transcoding": app.hardware_transcoding,
                 "guide_url": app.guide_url,
-                "deployment_options": app.deployment_options
+                "deployment_options": app.deployment_options,
+                "install_modes": app.install_modes,
+                "default_mode": app.default_mode,
+                "min_disk_mib": app.min_disk_mib
             })
         })
         .collect();
@@ -802,6 +818,16 @@ fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
         println!("{} ({})", app.name, app.id);
         println!("{}", app.description);
         println!("{}: {} MiB", i18n.t("cli.ram"), app.ram_mib);
+        println!(
+            "{}: {} MiB",
+            i18n.t("preflight.minimum_disk"),
+            app.min_disk_mib
+        );
+        println!(
+            "{}: {}",
+            i18n.t("deploy.mode"),
+            i18n.t("deploy.docker_only")
+        );
         println!(
             "{}: {}",
             i18n.t("cli.category"),
@@ -824,14 +850,123 @@ fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_plan(cli: &Cli, app_id: &str, deployment_option: Option<&str>) -> Result<(), String> {
+fn validate_mode(app: &App, mode: Option<&str>) -> Result<(), String> {
+    let selected = mode.unwrap_or(match app.default_mode {
+        tuxup_catalog::InstallMode::Docker => "docker",
+        tuxup_catalog::InstallMode::Host => "host",
+    });
+    let supported = match selected {
+        "docker" => app
+            .install_modes
+            .contains(&tuxup_catalog::InstallMode::Docker),
+        // Host mode remains disabled until deterministic install, health, and
+        // allowlisted uninstall execution are implemented and tested.
+        "host" => false,
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} supports Docker only; no safe host install and uninstall path is declared",
+            app.name
+        ))
+    }
+}
+
+fn show_fit(app: &App, lang: Lang) -> Result<(), String> {
+    let host = tuxup_core::preflight::HostProbe::snapshot(&tuxup_core::preflight::SystemHostProbe)?;
+    let ports: Vec<u16> = app.ports.iter().map(|port| port.host).collect();
+    let report = tuxup_core::preflight::check_fit(
+        &host,
+        u64::from(app.ram_mib),
+        u64::from(app.min_disk_mib),
+        &ports,
+    );
+    let i18n = I18n::new(lang);
+    match report.tier {
+        tuxup_core::preflight::FitTier::Blocked => Err(format!(
+            "{}: {}",
+            i18n.t("preflight.blocked"),
+            i18n.t("preflight.blocked.advice")
+        )),
+        tuxup_core::preflight::FitTier::Warning => {
+            let message = format!(
+                "{} | {}: {} MiB | {}: {} MiB | {}: {} MiB | {}: {} MiB | {}",
+                i18n.t("preflight.warning"),
+                i18n.t("preflight.available_memory"),
+                host.ram_mib + host.swap_mib,
+                i18n.t("preflight.recommended_specs"),
+                app.ram_mib,
+                i18n.t("preflight.free_disk"),
+                host.disk_free_mib,
+                i18n.t("preflight.minimum_disk"),
+                app.min_disk_mib,
+                i18n.t("preflight.risk")
+            );
+            eprintln!("{message}");
+            Ok(())
+        }
+        tuxup_core::preflight::FitTier::Recommended => {
+            eprintln!("{}", i18n.t("preflight.recommended"));
+            Ok(())
+        }
+    }
+}
+
+fn frontload_docker_if_missing(
+    plan: &mut Plan,
+    lang: Lang,
+    os_override: Option<SupportedOs>,
+) -> Result<(), String> {
+    let engine_ready = std::process::Command::new("docker")
+        .arg("info")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let compose_ready = std::process::Command::new("docker")
+        .args(["compose", "version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if engine_ready && compose_ready {
+        return Ok(());
+    }
+    let os = match os_override {
+        Some(os) => os,
+        None => detect_current().map_err(|error| error.to_string())?,
+    };
+    let docker = build_docker_install_plan(&DockerConfig::default(), os)
+        .map_err(|error| error.to_string())?;
+    let label = I18n::new(lang).t("preflight.docker_first");
+    prepend_docker_install(plan, docker, label);
+    Ok(())
+}
+
+fn prepend_docker_install(plan: &mut Plan, mut docker: Plan, label: &str) {
+    for step in &mut docker.steps {
+        step.description = format!("{label}: {}", step.description);
+    }
+    docker.steps.append(&mut plan.steps);
+    plan.steps = docker.steps;
+}
+
+fn cmd_plan(
+    cli: &Cli,
+    app_id: &str,
+    deployment_option: Option<&str>,
+    mode: Option<&str>,
+    os_override: Option<SupportedOs>,
+) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     let catalog = load_catalog(cli)?;
     let app = catalog
         .app(app_id)
         .ok_or_else(|| unknown_app_error(app_id, lang))?;
-    let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+    validate_mode(app, mode)?;
+    if os_override.is_none() {
+        show_fit(app, lang)?;
+    }
+    let mut plan = tuxup_catalog::build_compose_plan_with_deployment_option(
         app,
         &[],
         &[],
@@ -839,6 +974,7 @@ fn cmd_plan(cli: &Cli, app_id: &str, deployment_option: Option<&str>) -> Result<
         deployment_option,
     )
     .map_err(|err| err.to_string())?;
+    frontload_docker_if_missing(&mut plan, lang, os_override)?;
 
     let mut executor = LocalExecutor::new(true);
     let change_preview = preview(&plan, &mut executor).map_err(|err| err.to_string())?;
@@ -851,10 +987,12 @@ fn cmd_plan(cli: &Cli, app_id: &str, deployment_option: Option<&str>) -> Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_apply(
     cli: &Cli,
     app_id: &str,
     deployment_option: Option<&str>,
+    mode: Option<&str>,
     dry_run: bool,
     executor: &mut dyn tuxup_core::SystemExecutor,
     state_path: &Path,
@@ -866,6 +1004,10 @@ fn cmd_apply(
     let app = catalog
         .app(app_id)
         .ok_or_else(|| unknown_app_error(app_id, lang))?;
+    validate_mode(app, mode)?;
+    if os_override.is_none() {
+        show_fit(app, lang)?;
+    }
     let gate = gate_for(&catalog, app_id, dry_run, os_override)?;
     gate.check().map_err(|err| err.to_string())?;
 
@@ -890,7 +1032,7 @@ fn cmd_apply(
                 .collect()
         })
         .unwrap_or_default();
-    let plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+    let mut plan = tuxup_catalog::build_compose_plan_with_deployment_option(
         app,
         &installed_apps,
         &[],
@@ -898,18 +1040,15 @@ fn cmd_apply(
         deployment_option,
     )
     .map_err(|err| err.to_string())?;
+    frontload_docker_if_missing(&mut plan, lang, os_override)?;
 
-    if !dry_run {
-        let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
-        if cli.json {
-            print_json(&change_preview)?;
-        } else {
-            print_preview(&change_preview, &i18n);
-        }
-        if !cli.yes && !confirm(&i18n)? {
-            println!("{}", i18n.t("cli.cancelled"));
-            return Ok(());
-        }
+    let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
+    if !cli.json {
+        print_preview(&change_preview, &i18n);
+    }
+    if !dry_run && !cli.yes && !confirm(&i18n)? {
+        println!("{}", i18n.t("cli.cancelled"));
+        return Ok(());
     }
 
     let report = if dry_run {
@@ -939,7 +1078,7 @@ fn cmd_apply(
     }
 
     if cli.json {
-        print_json(&report)?;
+        print_json(&serde_json::json!({ "preview": change_preview, "report": report }))?;
     } else {
         print_apply(&report, &i18n, "cli.apply_header");
     }
@@ -1446,6 +1585,98 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("tuxup").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn docker_only_apps_reject_host_mode_through_cli_routing() {
+        let cli = Cli::try_parse_from(["tuxup", "plan", "tailscale", "--mode", "host"]).unwrap();
+        let error = run_with_executor(
+            cli,
+            &mut MockExecutor::new(),
+            Path::new("/tmp/tuxup-state-test.json"),
+            Some(SupportedOs::DebianBookworm),
+        )
+        .unwrap_err();
+        assert!(error.contains("supports Docker only"));
+        let catalog = tuxup_catalog::builtin();
+        let app = catalog.app("tailscale").unwrap();
+        assert!(validate_mode(app, Some("docker")).is_ok());
+        assert!(validate_mode(app, Some("host")).is_err());
+    }
+
+    #[test]
+    fn custom_catalog_host_mode_fails_closed() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = catalog.app("tailscale").unwrap().clone();
+        app.install_modes.push(tuxup_catalog::InstallMode::Host);
+        assert!(validate_mode(&app, Some("host")).is_err());
+    }
+
+    #[test]
+    fn cli_dry_run_with_docker_frontload_records_no_mutating_calls() {
+        let cli =
+            Cli::try_parse_from(["tuxup", "--json", "apply", "tailscale", "--dry-run"]).unwrap();
+        let mut executor = MockExecutor::new();
+        let state =
+            std::env::temp_dir().join(format!("tuxup-cmd637-dry-run-{}.json", std::process::id()));
+        run_with_executor(
+            cli,
+            &mut executor,
+            &state,
+            Some(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        assert!(
+            executor.calls.iter().all(|call| !call.starts_with("run:")),
+            "dry-run must not perform mutating executor calls: {:?}",
+            executor.calls
+        );
+        let _ = std::fs::remove_file(state);
+    }
+
+    #[test]
+    fn docker_install_is_frontloaded_and_dry_run_has_zero_executor_writes() {
+        let mut app_plan = Plan::new(
+            "sample",
+            "Sample",
+            vec![tuxup_core::Step::new(
+                "deploy-app",
+                "Deploy app",
+                tuxup_core::Action::Command {
+                    program: "docker".into(),
+                    args: vec!["compose".into(), "up".into()],
+                    sudo: false,
+                },
+                tuxup_core::IdempotencyCheck::Always,
+            )],
+        );
+        let docker_plan =
+            build_docker_install_plan(&DockerConfig::default(), SupportedOs::DebianBookworm)
+                .unwrap();
+        prepend_docker_install(&mut app_plan, docker_plan, "Install Docker first");
+        assert_eq!(app_plan.steps.first().unwrap().id, "docker-install-engine");
+        assert_eq!(app_plan.steps.last().unwrap().id, "deploy-app");
+        assert!(app_plan
+            .steps
+            .first()
+            .unwrap()
+            .description
+            .contains("Install Docker first"));
+        let gate = ExecutionGate::new(
+            tuxup_core::OsInfo {
+                id: "debian".into(),
+                version_id: "12".into(),
+                pretty_name: "Debian 12".into(),
+            },
+            vec!["debian-12".into()],
+        );
+        let mut executor = MockExecutor::dry_run();
+        let report = apply(&app_plan, &mut executor, &gate).unwrap();
+        assert_eq!(report.status, ApplyStatus::DryRun);
+        assert!(
+            executor.calls.is_empty(),
+            "dry-run must not invoke the executor"
+        );
     }
 
     #[test]

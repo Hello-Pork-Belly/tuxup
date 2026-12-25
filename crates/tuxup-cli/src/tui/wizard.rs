@@ -31,6 +31,7 @@ struct Wizard<'a> {
     result: String,
     low_resource: bool,
     uninstall: bool,
+    fit_warning: Option<String>,
     back_stack: Vec<Screen>,
     doctor: tuxup_core::doctor::DoctorReport,
     update_backend: Box<dyn tuxup_core::self_update::SelfUpdateBackend + Send>,
@@ -88,6 +89,7 @@ impl<'a> Wizard<'a> {
             result: String::new(),
             low_resource: total.is_some_and(is_low_resource),
             uninstall: false,
+            fit_warning: None,
             back_stack: Vec::new(),
             doctor,
             update_backend,
@@ -160,7 +162,11 @@ impl<'a> Wizard<'a> {
                 })
                 .collect(),
             Screen::Confirm => vec![
-                t("install"),
+                if self.fit_warning.is_some() {
+                    self.app.i18n.t("preflight.continue_back").to_owned()
+                } else {
+                    t("install")
+                },
                 copy(self.lang, "details").into(),
                 copy(self.lang, "back").into(),
             ],
@@ -291,6 +297,47 @@ impl<'a> Wizard<'a> {
                     }
                     if let Some(id) = self.candidates.get(self.selected).cloned() {
                         self.select(&id);
+                        self.fit_warning = None;
+                        if !self.uninstall {
+                            if let Some(app) = self.app.current_app() {
+                                match self.app.fit_check(app) {
+                                    Ok((report, _host))
+                                        if report.tier
+                                            == tuxup_core::preflight::FitTier::Blocked =>
+                                    {
+                                        self.result = format!(
+                                            "{}: {}",
+                                            self.app.i18n.t("preflight.blocked"),
+                                            self.app.i18n.t("preflight.blocked.advice")
+                                        );
+                                        self.navigate(Screen::Result);
+                                        return false;
+                                    }
+                                    Ok((report, host))
+                                        if report.tier
+                                            == tuxup_core::preflight::FitTier::Warning =>
+                                    {
+                                        self.fit_warning = Some(format!(
+                                            "{}: {} MiB RAM + {} MiB swap; {}: {} MiB.",
+                                            self.app.i18n.t("preflight.warning"),
+                                            host.ram_mib,
+                                            host.swap_mib,
+                                            self.app.i18n.t("preflight.free_disk"),
+                                            host.disk_free_mib
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        self.result = format!(
+                                            "{}: {error}",
+                                            self.app.i18n.t("preflight.blocked")
+                                        );
+                                        self.navigate(Screen::Result);
+                                        return false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         self.navigate(Screen::Confirm);
                         self.selected = 0;
                     }
@@ -303,7 +350,10 @@ impl<'a> Wizard<'a> {
                         self.navigate(Screen::Result);
                     }
                     1 => self.navigate(Screen::Details),
-                    _ => self.navigate(Screen::Apps),
+                    _ => {
+                        self.fit_warning = None;
+                        self.navigate(Screen::Apps);
+                    }
                 },
                 Screen::Details => {
                     if self.selected == 0 {
@@ -502,18 +552,30 @@ impl<'a> Wizard<'a> {
         );
         let content = match self.screen {
             Screen::Confirm => self
-                .app
-                .current_app()
-                .map(|a| {
+                .fit_warning
+                .as_ref()
+                .map(|warning| {
                     format!(
-                        "{}\n{}\n{} {} MB\n{}\n{}",
-                        a.name,
-                        summary(self.lang, &a.category),
-                        copy(self.lang, "uses-about"),
-                        a.ram_mib,
-                        copy(self.lang, "unchanged"),
-                        copy(self.lang, "remove-later")
+                        "{}\n{}",
+                        warning,
+                        self.app
+                            .current_app()
+                            .map(|a| a.name.as_str())
+                            .unwrap_or("")
                     )
+                })
+                .or_else(|| {
+                    self.app.current_app().map(|a| {
+                        format!(
+                            "{}\n{}\n{} {} MB\n{}\n{}",
+                            a.name,
+                            summary(self.lang, &a.category),
+                            copy(self.lang, "uses-about"),
+                            a.ram_mib,
+                            copy(self.lang, "unchanged"),
+                            copy(self.lang, "remove-later")
+                        )
+                    })
                 })
                 .unwrap_or_else(|| copy(self.lang, "prep-safety").into()),
             Screen::Details => self
@@ -687,6 +749,24 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| w.draw(frame)).unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn default_wizard_requires_explicit_warning_continue_or_back() {
+        let catalog = tuxup_catalog::builtin();
+        let mut wizard = Wizard::new(&catalog, Lang::En, false);
+        wizard.app.test_host.ram_mib = 0;
+        wizard.app.test_host.swap_mib = 0;
+        wizard.candidates = vec!["tailscale".to_string()];
+        wizard.screen = Screen::Apps;
+        wizard.key(KeyCode::Enter);
+        assert_eq!(wizard.screen, Screen::Confirm);
+        assert!(wizard.fit_warning.is_some());
+        assert!(wizard.options()[0].contains("Continue"));
+        wizard.selected = 2;
+        wizard.key(KeyCode::Enter);
+        assert_eq!(wizard.screen, Screen::Apps);
+        assert!(wizard.fit_warning.is_none());
     }
 
     #[test]
