@@ -149,7 +149,7 @@ fn cloudflare_nginx() -> String {
 fn cloudflare_caddy() -> String {
     let trusted = CLOUDFLARE_CIDRS.join(" ");
     format!(
-        "\n        trusted_proxies static {trusted}\n        client_ip_headers CF-Connecting-IP\n"
+        "\n        trusted_proxies static {trusted}\n        header_up X-Real-IP {{client_ip}}\n        header_up CF-Connecting-IP {{http.request.header.CF-Connecting-IP}}\n"
     )
 }
 
@@ -1296,6 +1296,11 @@ mod tests {
         let cf_trusted = caddy_cf.find("trusted_proxies static").unwrap();
         let cf_reverse_close = caddy_cf[cf_reverse..].find("\n    }").unwrap() + cf_reverse;
         assert!(cf_reverse < cf_trusted && cf_trusted < cf_reverse_close);
+        assert!(caddy_cf.contains("header_up X-Real-IP {client_ip}"));
+        assert!(
+            caddy_cf.contains("header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}")
+        );
+        assert!(!caddy_cf.contains("client_ip_headers"));
         assert!(!caddy_cf.contains("{ servers"));
     }
 
