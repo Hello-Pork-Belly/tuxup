@@ -547,6 +547,8 @@ pub struct App {
     pub ram_note: Option<String>,
     #[serde(default)]
     pub deployment_options: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
     #[serde(default = "default_install_modes")]
     pub install_modes: Vec<InstallMode>,
     #[serde(default = "default_install_mode")]
@@ -905,6 +907,7 @@ mod tests {
             ram_mib: 128,
             ram_note: None,
             deployment_options: Vec::new(),
+            features: Vec::new(),
             install_modes: default_install_modes(),
             default_mode: InstallMode::Docker,
             min_disk_mib: 1024,

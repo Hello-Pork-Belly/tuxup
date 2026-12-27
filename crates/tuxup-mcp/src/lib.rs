@@ -154,7 +154,7 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Application id from the catalog."
                     },
-                    "deployment_option": { "type": "string", "enum": ["lightweight-caddy-nginx", "openlitespeed-lscache"] }
+                    "deployment_option": { "type": "string", "enum": ["lightweight-caddy-nginx"] }
                 },
                 "required": ["app"],
                 "additionalProperties": false
@@ -428,6 +428,8 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                 proxy_dir: PathBuf::from("/etc/caddy"),
                 apps_dir: PathBuf::from("/opt/tuxup"),
                 output_archive: PathBuf::from(output),
+                retention_days: 7,
+                rolling_archive: false,
             };
             let plan = build_backup_plan(&cfg).map_err(|e| ToolError::Tool(e.to_string()))?;
             let mut executor = MockExecutor::dry_run();
@@ -817,7 +819,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tuxup_list_apps","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tuxup_plan","arguments":{"app":"wordpress","deployment_option":"openlitespeed-lscache"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tuxup_plan","arguments":{"app":"wordpress"}}}),
         ];
         let responses: Vec<Value> = requests
             .iter()

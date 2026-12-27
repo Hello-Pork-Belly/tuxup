@@ -14,6 +14,14 @@ pub struct BackupConfig {
     pub proxy_dir: PathBuf,
     pub apps_dir: PathBuf,
     pub output_archive: PathBuf,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    #[serde(default)]
+    pub rolling_archive: bool,
+}
+
+fn default_retention_days() -> u32 {
+    7
 }
 
 fn validate_safe_path(path: &Path, label: &str) -> Result<(), CoreError> {
@@ -34,6 +42,11 @@ impl BackupConfig {
         validate_safe_path(&self.proxy_dir, "proxy_dir")?;
         validate_safe_path(&self.apps_dir, "apps_dir")?;
         validate_safe_path(&self.output_archive, "output_archive")?;
+        if !(1..=365).contains(&self.retention_days) {
+            return Err(CoreError::State(
+                "backup retention must be between 1 and 365 days".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -47,39 +60,97 @@ pub fn build_backup_plan(config: &BackupConfig) -> Result<Plan, CoreError> {
     config.validate()?;
     let archive = config.output_archive.display().to_string();
     let manifest = config.manifest_path().display().to_string();
+    let archive_name = config
+        .output_archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let prune_pattern = if config.rolling_archive {
+        format!(
+            "{}-*.tar.gz*",
+            archive_name
+                .strip_suffix(".tar.gz")
+                .unwrap_or(&archive_name)
+        )
+    } else {
+        format!("{}*", archive_name)
+    };
 
+    let create = if config.rolling_archive {
+        Action::Command {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"set -eu; base="$1"; archive="${base%.tar.gz}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"; tar -czf "$archive" "$2" "$3" "$4"; printf '%s\\n' "$archive" > "$base.latest""#.into(),
+                "_".into(),
+                archive.clone(),
+                config.state_dir.display().to_string(),
+                config.proxy_dir.display().to_string(),
+                config.apps_dir.display().to_string(),
+            ],
+            sudo: true,
+        }
+    } else {
+        Action::Command {
+            program: "tar".into(),
+            args: vec![
+                "-czf".into(),
+                archive.clone(),
+                config.state_dir.display().to_string(),
+                config.proxy_dir.display().to_string(),
+                config.apps_dir.display().to_string(),
+            ],
+            sudo: true,
+        }
+    };
+    let create_rollback = if config.rolling_archive {
+        Action::Command {
+            program: "sh".into(),
+            args: vec!["-c".into(), "set -eu; base=\"$1\"; if [ -f \"$base.latest\" ]; then archive=\"$(cat \"$base.latest\")\"; rm -f -- \"$archive\" \"$archive.sha256\" \"$base.latest\"; fi".into(), "_".into(), archive.clone()],
+            sudo: true,
+        }
+    } else {
+        Action::RemoveFile {
+            path: config.output_archive.clone(),
+        }
+    };
+    let checksum = if config.rolling_archive {
+        r#"set -eu; base="$1"; archive="$(cat "$base.latest")"; sha256sum "$archive" > "$archive.sha256""#.to_string()
+    } else {
+        "sha256sum \"$1\" > \"$2\"".to_string()
+    };
+    let checksum_args = if config.rolling_archive {
+        vec!["-c".into(), checksum, "_".into(), archive.clone()]
+    } else {
+        vec![
+            "-c".into(),
+            checksum,
+            "_".into(),
+            archive.clone(),
+            manifest.clone(),
+        ]
+    };
     let steps = vec![
         Step::new(
             "backup-create-archive",
-            format!("Create tar.gz snapshot at {archive}"),
-            Action::Command {
-                program: "tar".to_string(),
-                args: vec![
-                    "-czf".to_string(),
-                    archive.clone(),
-                    config.state_dir.display().to_string(),
-                    config.proxy_dir.display().to_string(),
-                    config.apps_dir.display().to_string(),
-                ],
-                sudo: true,
-            },
+            format!(
+                "Create {} tar.gz snapshot at {archive}",
+                if config.rolling_archive {
+                    "rolling"
+                } else {
+                    ""
+                }
+            ),
+            create,
             IdempotencyCheck::Always,
         )
-        .with_rollback(Action::RemoveFile {
-            path: config.output_archive.clone(),
-        }),
+        .with_rollback(create_rollback),
         Step::new(
             "backup-write-sha256",
             "Generate SHA-256 checksum manifest",
             Action::Command {
-                program: "sh".to_string(),
-                args: vec![
-                    "-c".to_string(),
-                    "sha256sum \"$1\" > \"$2\"".to_string(),
-                    "_".to_string(),
-                    archive,
-                    manifest.clone(),
-                ],
+                program: "sh".into(),
+                args: checksum_args,
                 sudo: true,
             },
             IdempotencyCheck::Always,
@@ -87,6 +158,36 @@ pub fn build_backup_plan(config: &BackupConfig) -> Result<Plan, CoreError> {
         .with_rollback(Action::RemoveFile {
             path: PathBuf::from(manifest),
         })
+        .with_sudo(true),
+        Step::new(
+            "backup-prune-expired",
+            format!(
+                "Prune rolling backups older than {} days",
+                config.retention_days
+            ),
+            Action::Command {
+                program: "find".to_string(),
+                args: vec![
+                    config
+                        .output_archive
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .display()
+                        .to_string(),
+                    "-maxdepth".to_string(),
+                    "1".to_string(),
+                    "-type".to_string(),
+                    "f".to_string(),
+                    "-name".to_string(),
+                    prune_pattern,
+                    "-mtime".to_string(),
+                    format!("+{}", config.retention_days),
+                    "-delete".to_string(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
         .with_sudo(true),
     ];
 
@@ -644,14 +745,48 @@ esac
     }
 
     #[test]
+    fn rolling_backup_uses_timestamped_archives_and_retention_prune() {
+        let cfg = BackupConfig {
+            state_dir: PathBuf::from("/state"),
+            proxy_dir: PathBuf::from("/proxy"),
+            apps_dir: PathBuf::from("/apps"),
+            output_archive: PathBuf::from("/backups/site.tar.gz"),
+            retention_days: 7,
+            rolling_archive: true,
+        };
+        let plan = build_backup_plan(&cfg).unwrap();
+        let create = &plan.steps[0];
+        assert!(
+            matches!(&create.action, Action::Command { args, .. } if args[1].contains("date -u") && args[1].contains(".latest"))
+        );
+        let prune = &plan.steps[2];
+        assert!(
+            matches!(&prune.action, Action::Command { args, .. } if args.contains(&"site-*.tar.gz*".to_string()) && args.contains(&"+7".to_string()))
+        );
+        assert!(create.rollback.is_some());
+    }
+
+    #[test]
     fn backup_plan_creates_archive_and_manifest_with_structured_args() {
         let cfg = BackupConfig {
             state_dir: PathBuf::from("/var/lib/tuxup"),
             proxy_dir: PathBuf::from("/etc/caddy"),
             apps_dir: PathBuf::from("/opt/tuxup"),
             output_archive: PathBuf::from("/tmp/tuxup-backup.tar.gz"),
+            retention_days: 7,
+            rolling_archive: false,
         };
         let plan = build_backup_plan(&cfg).unwrap();
+        assert_eq!(cfg.retention_days, 7);
+        let prune = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "backup-prune-expired")
+            .unwrap();
+        assert!(prune.description.contains("7 days"));
+        assert!(
+            matches!(&prune.action, Action::Command { program, args, .. } if program == "find" && args.iter().any(|arg| arg == "+7"))
+        );
         let mut exec = MockExecutor::new();
         let gate = ExecutionGate::allow(SupportedOs::DebianBookworm);
         let report = apply(&plan, &mut exec, &gate).unwrap();

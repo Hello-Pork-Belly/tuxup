@@ -9,8 +9,8 @@ pub mod source;
 pub use error::CatalogError;
 pub use plans::{
     build_compose_plan, build_compose_plan_with_deployment_option,
-    build_compose_plan_with_installed, build_plan, build_uninstall_plan, plan_for,
-    uninstall_plan_for, validate_app_deployment,
+    build_compose_plan_with_installed, build_compose_plan_with_wordpress_config, build_plan,
+    build_uninstall_plan, plan_for, uninstall_plan_for, validate_app_deployment,
 };
 pub use schema::{
     App, Catalog, Category, Healthcheck, InstallMode, PortMapping, PortProtocol, UninstallEntry,
@@ -67,6 +67,19 @@ mod tests {
         let catalog = load_builtin().unwrap();
         catalog.validate().unwrap();
         assert_eq!(catalog.version, 1);
+        let wordpress = catalog.app("wordpress").unwrap();
+        assert!(wordpress
+            .features
+            .iter()
+            .any(|feature| feature.contains("zero-bloat")));
+        assert!(wordpress
+            .features
+            .iter()
+            .any(|feature| feature.contains("multisite opt-in")));
+        assert!(wordpress
+            .features
+            .iter()
+            .any(|feature| feature.contains("MU modules")));
     }
 
     #[test]

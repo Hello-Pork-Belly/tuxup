@@ -9,6 +9,79 @@ struct UserConfig {
     lang: Lang,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WordPressUserConfig {
+    pub mailer_provider: Option<String>,
+    pub mailer_endpoint: Option<String>,
+    pub mailer_api_key: Option<String>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    pub smtp_user: Option<String>,
+    pub smtp_password: Option<String>,
+    pub smtp_encryption: Option<String>,
+    pub turnstile_site_key: Option<String>,
+    pub turnstile_secret_key: Option<String>,
+    pub turnstile_verify_endpoint: Option<String>,
+    pub backup_retention_days: u32,
+}
+
+pub fn wordpress_config_path() -> Option<PathBuf> {
+    config_path().and_then(|path| path.parent().map(|parent| parent.join("wordpress.toml")))
+}
+
+pub fn write_wordpress_config(path: &Path, config: &WordPressUserConfig) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let contents = toml::to_string(config)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    use std::io::Write as _;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub fn persist_wordpress_config(
+    path: &Path,
+    config: &WordPressUserConfig,
+    dry_run: bool,
+) -> std::io::Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    write_wordpress_config(path, config)
+}
+
+pub fn read_wordpress_config(path: &Path) -> WordPressUserConfig {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| toml::from_str(&contents).ok())
+        .unwrap_or_default()
+}
+
 pub fn config_path() -> Option<PathBuf> {
     config_path_from(
         std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()),
@@ -109,6 +182,47 @@ mod tests {
             PathBuf::from("/tmp/home-test/.config/tuxup/config.toml")
         );
         assert!(config_path_from(None, None).is_none());
+    }
+
+    #[test]
+    fn wordpress_config_persists_atomically_with_private_permissions() {
+        let path = temp_dir("wordpress").join("nested/wordpress.toml");
+        let config = WordPressUserConfig {
+            mailer_provider: Some("api".into()),
+            mailer_endpoint: Some("https://mailer.invalid/send".into()),
+            mailer_api_key: Some("valid-key_123".into()),
+            turnstile_site_key: Some("site-key".into()),
+            turnstile_secret_key: Some("secret-key".into()),
+            backup_retention_days: 7,
+            ..Default::default()
+        };
+        write_wordpress_config(&path, &config).unwrap();
+        assert_eq!(read_wordpress_config(&path), config);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn wordpress_dry_run_does_not_create_or_modify_config() {
+        let path = temp_dir("wordpress-dry-run").join("wordpress.toml");
+        let config = WordPressUserConfig {
+            mailer_api_key: Some("hidden-value".into()),
+            ..Default::default()
+        };
+        persist_wordpress_config(&path, &config, true).unwrap();
+        assert!(!path.exists());
+        persist_wordpress_config(&path, &config, false).unwrap();
+        let before = fs::read(&path).unwrap();
+        persist_wordpress_config(&path, &WordPressUserConfig::default(), true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

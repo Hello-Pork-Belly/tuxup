@@ -69,19 +69,31 @@ enum Commands {
     Plan {
         /// Application id
         app: String,
-        #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
+        #[arg(long, value_parser = ["lightweight-caddy-nginx"])]
         deployment_option: Option<String>,
         #[arg(long, value_parser = ["docker", "host"])]
         mode: Option<String>,
+        /// Explicitly enable WordPress multisite
+        #[arg(long)]
+        multisite: bool,
+        /// Domain required for WordPress multisite
+        #[arg(long)]
+        domain: Option<String>,
     },
     /// Apply the change plan for an application
     Apply {
         /// Application id
         app: String,
-        #[arg(long, value_parser = ["lightweight-caddy-nginx", "openlitespeed-lscache"])]
+        #[arg(long, value_parser = ["lightweight-caddy-nginx"])]
         deployment_option: Option<String>,
         #[arg(long, value_parser = ["docker", "host"])]
         mode: Option<String>,
+        /// Explicitly enable WordPress multisite
+        #[arg(long)]
+        multisite: bool,
+        /// Domain required for WordPress multisite
+        #[arg(long)]
+        domain: Option<String>,
         /// Show what would happen without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -177,9 +189,26 @@ enum WpAction {
     /// Supply or update the optional mailer API key after installation
     #[command(name = "configure-mailer")]
     Mailer {
-        /// Mailer API key (validated; rendered as configuration)
+        /// Mailer API key
         #[arg(long)]
         api_key: Option<String>,
+        /// Select api or smtp transport
+        #[arg(long, default_value = "api", value_parser = ["api", "smtp"])]
+        provider: String,
+        /// HTTPS endpoint for an API provider
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// SMTP host, when provider is smtp
+        #[arg(long)]
+        smtp_host: Option<String>,
+        #[arg(long)]
+        smtp_port: Option<u16>,
+        #[arg(long)]
+        smtp_user: Option<String>,
+        #[arg(long)]
+        smtp_password: Option<String>,
+        #[arg(long, value_parser = ["tls", "ssl", "none"])]
+        smtp_encryption: Option<String>,
         /// Show the rendered configuration without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -193,6 +222,9 @@ enum WpAction {
         /// Turnstile secret key
         #[arg(long)]
         secret_key: Option<String>,
+        /// HTTPS verification endpoint
+        #[arg(long)]
+        verify_endpoint: Option<String>,
         /// Show the rendered configuration without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -200,6 +232,9 @@ enum WpAction {
     /// Show the local 7-day rolling backup plan for WordPress
     #[command(name = "configure-backup")]
     Backup {
+        /// Retention period in days (1 through 365)
+        #[arg(long, default_value_t = WORDPRESS_BACKUP_RETENTION_DAYS, value_parser = parse_retention_days)]
+        retention_days: u32,
         /// Show the plan without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -210,48 +245,131 @@ fn cmd_wp(cli: &Cli, action: &WpAction) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
     match action {
-        WpAction::Mailer { api_key, dry_run } => {
+        WpAction::Mailer {
+            api_key,
+            provider,
+            endpoint,
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_password,
+            smtp_encryption,
+            dry_run,
+        } => {
+            let path = config::wordpress_config_path()
+                .ok_or_else(|| "cannot resolve user config directory".to_string())?;
+            let mut saved = config::read_wordpress_config(&path);
             let post = WordPressPostConfig {
-                mailer_api_key: api_key.clone(),
+                mailer_api_key: api_key.clone().or(saved.mailer_api_key.clone()),
+                mailer_endpoint: endpoint.clone().or(saved.mailer_endpoint.clone()),
+                mailer_provider: Some(provider.clone()),
+                backup_retention_days: if saved.backup_retention_days == 0 {
+                    WORDPRESS_BACKUP_RETENTION_DAYS
+                } else {
+                    saved.backup_retention_days
+                },
                 ..Default::default()
             };
             post.validate().map_err(|e| e.to_string())?;
-            println!("{}", i18n.t("wp.mailer_prompt"));
-            print!("{}", post.render_env());
-            if *dry_run {
-                println!("dry-run: no changes written");
+            if provider == "api" && post.mailer_endpoint.is_none() {
+                return Err("--endpoint is required for the api provider".into());
             }
+            if provider == "api" && post.mailer_api_key.is_none() {
+                return Err("--api-key is required for the api provider".into());
+            }
+            let effective_smtp_host = smtp_host.as_ref().or(saved.smtp_host.as_ref());
+            if provider == "smtp"
+                && !effective_smtp_host.is_some_and(|host| {
+                    !host.is_empty()
+                        && host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                })
+            {
+                return Err("--smtp-host is required and must contain only letters, digits, dots, or hyphens".into());
+            }
+            saved.mailer_provider = Some(provider.clone());
+            saved.mailer_endpoint = post.mailer_endpoint.clone();
+            saved.mailer_api_key = post.mailer_api_key.clone();
+            saved.smtp_host = smtp_host.clone().or(saved.smtp_host);
+            saved.smtp_port = (*smtp_port).or(saved.smtp_port);
+            saved.smtp_user = smtp_user.clone().or(saved.smtp_user);
+            saved.smtp_password = smtp_password.clone().or(saved.smtp_password);
+            saved.smtp_encryption = smtp_encryption.clone().or(saved.smtp_encryption);
+            config::persist_wordpress_config(&path, &saved, *dry_run).map_err(|e| e.to_string())?;
+            println!(
+                "Mailer settings {} (secret values masked).",
+                if *dry_run {
+                    "validated; dry-run, no changes written"
+                } else {
+                    "saved"
+                }
+            );
+            print!("{}", post.render_env());
             Ok(())
         }
         WpAction::Turnstile {
             site_key,
             secret_key,
+            verify_endpoint,
             dry_run,
         } => {
+            let path = config::wordpress_config_path()
+                .ok_or_else(|| "cannot resolve user config directory".to_string())?;
+            let mut saved = config::read_wordpress_config(&path);
             let post = WordPressPostConfig {
-                turnstile_site_key: site_key.clone(),
-                turnstile_secret_key: secret_key.clone(),
+                turnstile_site_key: site_key.clone().or(saved.turnstile_site_key.clone()),
+                turnstile_secret_key: secret_key.clone().or(saved.turnstile_secret_key.clone()),
+                turnstile_verify_endpoint: verify_endpoint
+                    .clone()
+                    .or(saved.turnstile_verify_endpoint.clone()),
+                backup_retention_days: if saved.backup_retention_days == 0 {
+                    WORDPRESS_BACKUP_RETENTION_DAYS
+                } else {
+                    saved.backup_retention_days
+                },
                 ..Default::default()
             };
             post.validate().map_err(|e| e.to_string())?;
-            println!("{}", i18n.t("wp.turnstile_prompt"));
-            print!("{}", post.render_env());
-            if *dry_run {
-                println!("dry-run: no changes written");
+            if post.turnstile_site_key.is_some() && post.turnstile_verify_endpoint.is_none() {
+                return Err("--verify-endpoint is required when configuring Turnstile".into());
             }
+            saved.turnstile_site_key = post.turnstile_site_key.clone();
+            saved.turnstile_secret_key = post.turnstile_secret_key.clone();
+            saved.turnstile_verify_endpoint = post.turnstile_verify_endpoint.clone();
+            config::persist_wordpress_config(&path, &saved, *dry_run).map_err(|e| e.to_string())?;
+            println!(
+                "Turnstile settings {} (secret values masked).",
+                if *dry_run {
+                    "validated; dry-run, no changes written"
+                } else {
+                    "saved"
+                }
+            );
+            print!("{}", post.render_env());
             Ok(())
         }
-        WpAction::Backup { dry_run } => {
+        WpAction::Backup {
+            retention_days,
+            dry_run,
+        } => {
             let cfg = tuxup_core::wordpress_backup_config(
                 PathBuf::from("/var/lib/tuxup"),
                 PathBuf::from("/var/lib/tuxup/wordpress"),
                 PathBuf::from("/var/backups/tuxup-wordpress.tar.gz"),
             );
+            let mut cfg = cfg;
+            cfg.retention_days = *retention_days;
             cfg.validate().map_err(|e| e.to_string())?;
+            let path = config::wordpress_config_path()
+                .ok_or_else(|| "cannot resolve user config directory".to_string())?;
+            let mut saved = config::read_wordpress_config(&path);
+            saved.backup_retention_days = *retention_days;
+            config::persist_wordpress_config(&path, &saved, *dry_run).map_err(|e| e.to_string())?;
             println!(
                 "{} ({} days)",
                 i18n.t("wp.backup_retention"),
-                WORDPRESS_BACKUP_RETENTION_DAYS
+                retention_days
             );
             println!("archive: {}", cfg.output_archive.display());
             if *dry_run {
@@ -500,23 +618,31 @@ fn run_with_executor(
             app,
             deployment_option,
             mode,
+            multisite,
+            domain,
         } => cmd_plan(
             &cli,
             &app,
             deployment_option.as_deref(),
             mode.as_deref(),
+            multisite,
+            domain.as_deref(),
             os_override,
         ),
         Commands::Apply {
             app,
             deployment_option,
             mode,
+            multisite,
+            domain,
             dry_run,
         } => cmd_apply(
             &cli,
             &app,
             deployment_option.as_deref(),
             mode.as_deref(),
+            multisite,
+            domain.as_deref(),
             dry_run,
             executor,
             state_path,
@@ -692,6 +818,8 @@ fn run_with_executor(
                 proxy_dir: PathBuf::from("/etc/caddy"),
                 apps_dir: PathBuf::from("/opt/tuxup"),
                 output_archive: output,
+                retention_days: 7,
+                rolling_archive: false,
             };
             let plan = build_backup_plan(&cfg).map_err(|e| e.to_string())?;
             execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
@@ -936,6 +1064,7 @@ fn catalog_json_payload(catalog: &Catalog, lang: Lang, visible: &[&App]) -> Valu
                 "hardware_transcoding": app.hardware_transcoding,
                 "guide_url": app.guide_url,
                 "deployment_options": app.deployment_options,
+                "features": app.features,
                 "install_modes": app.install_modes,
                 "default_mode": app.default_mode,
                 "min_disk_mib": app.min_disk_mib
@@ -1089,11 +1218,25 @@ fn prepend_docker_install(plan: &mut Plan, mut docker: Plan, label: &str) {
     plan.steps = docker.steps;
 }
 
+fn wordpress_install_config(multisite: bool, domain: Option<&str>) -> tuxup_core::WordPressConfig {
+    let saved_retention = config::wordpress_config_path()
+        .map(|path| config::read_wordpress_config(&path).backup_retention_days)
+        .filter(|days| (1..=365).contains(days))
+        .unwrap_or(WORDPRESS_BACKUP_RETENTION_DAYS);
+    tuxup_core::WordPressConfig {
+        multisite,
+        domain: domain.map(str::to_string),
+        backup_retention_days: saved_retention,
+    }
+}
+
 fn cmd_plan(
     cli: &Cli,
     app_id: &str,
     deployment_option: Option<&str>,
     mode: Option<&str>,
+    multisite: bool,
+    domain: Option<&str>,
     os_override: Option<SupportedOs>,
 ) -> Result<(), String> {
     let lang = parse_lang(cli)?;
@@ -1106,12 +1249,19 @@ fn cmd_plan(
     if os_override.is_none() {
         show_fit(app, lang)?;
     }
-    let mut plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+    if multisite && (app_id != "wordpress" || domain.is_none()) {
+        return Err("--multisite requires the wordpress app and --domain".into());
+    }
+    if multisite {
+        println!("{}", i18n.t("wp.multisite_hint"));
+    }
+    let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
         app,
         &[],
         &[],
         None,
         deployment_option,
+        &wordpress_install_config(multisite, domain),
     )
     .map_err(|err| err.to_string())?;
     frontload_docker_if_missing(&mut plan, lang, os_override)?;
@@ -1133,6 +1283,8 @@ fn cmd_apply(
     app_id: &str,
     deployment_option: Option<&str>,
     mode: Option<&str>,
+    multisite: bool,
+    domain: Option<&str>,
     dry_run: bool,
     executor: &mut dyn tuxup_core::SystemExecutor,
     state_path: &Path,
@@ -1172,12 +1324,19 @@ fn cmd_apply(
                 .collect()
         })
         .unwrap_or_default();
-    let mut plan = tuxup_catalog::build_compose_plan_with_deployment_option(
+    if multisite && (app_id != "wordpress" || domain.is_none()) {
+        return Err("--multisite requires the wordpress app and --domain".into());
+    }
+    if multisite {
+        println!("{}", i18n.t("wp.multisite_hint"));
+    }
+    let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
         app,
         &installed_apps,
         &[],
         None,
         deployment_option,
+        &wordpress_install_config(multisite, domain),
     )
     .map_err(|err| err.to_string())?;
     frontload_docker_if_missing(&mut plan, lang, os_override)?;
@@ -1378,6 +1537,16 @@ fn status_json_payload(
             "engine": state.proxy_engine.map(|engine| format!("{engine:?}").to_ascii_lowercase())
         }
     })
+}
+
+fn parse_retention_days(value: &str) -> Result<u32, String> {
+    let days = value
+        .parse::<u32>()
+        .map_err(|_| "retention must be an integer between 1 and 365".to_string())?;
+    if !(1..=365).contains(&days) {
+        return Err("retention must be between 1 and 365 days".into());
+    }
+    Ok(days)
 }
 
 fn parse_log_tail(value: &str) -> Result<usize, String> {
@@ -2119,26 +2288,76 @@ mod tests {
     }
 
     #[test]
-    fn parses_wordpress_deployment_option_for_plan_and_apply() {
+    fn parses_wordpress_multisite_opt_in_for_plan_and_apply() {
         let plan = parse(&[
             "plan",
             "wordpress",
-            "--deployment-option",
-            "openlitespeed-lscache",
+            "--multisite",
+            "--domain",
+            "site.example",
         ]);
         assert!(
-            matches!(plan.command, Some(Commands::Plan { deployment_option: Some(option), .. }) if option == "openlitespeed-lscache")
+            matches!(plan.command, Some(Commands::Plan { multisite: true, domain: Some(domain), .. }) if domain == "site.example")
         );
         let apply = parse(&[
             "apply",
             "wordpress",
-            "--deployment-option",
-            "lightweight-caddy-nginx",
+            "--multisite",
+            "--domain",
+            "site.example",
             "--dry-run",
         ]);
+        assert!(matches!(
+            apply.command,
+            Some(Commands::Apply {
+                multisite: true,
+                dry_run: true,
+                ..
+            })
+        ));
+        let missing_domain = parse(&["plan", "wordpress", "--multisite"]);
+        assert!(matches!(
+            missing_domain.command,
+            Some(Commands::Plan {
+                multisite: true,
+                domain: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn maintenance_commands_parse_and_bound_retention() {
+        let mailer = parse(&[
+            "wp",
+            "configure-mailer",
+            "--provider",
+            "smtp",
+            "--smtp-host",
+            "mail.example",
+        ]);
         assert!(
-            matches!(apply.command, Some(Commands::Apply { deployment_option: Some(option), dry_run: true, .. }) if option == "lightweight-caddy-nginx")
+            matches!(mailer.command, Some(Commands::Wp { action: WpAction::Mailer { provider, .. } }) if provider == "smtp")
         );
+        let turnstile = parse(&[
+            "wp",
+            "configure-turnstile",
+            "--site-key",
+            "public123",
+            "--secret-key",
+            "secret123",
+            "--dry-run",
+        ]);
+        assert!(matches!(
+            turnstile.command,
+            Some(Commands::Wp {
+                action: WpAction::Turnstile { dry_run: true, .. }
+            })
+        ));
+        assert!(parse_retention_days("7").is_ok());
+        assert!(parse_retention_days("0").is_err());
+        assert!(parse_retention_days("366").is_err());
+        assert!(parse_retention_days("7d").is_err());
     }
 
     #[test]
@@ -2263,8 +2482,9 @@ mod tests {
             vec![
                 "plan".into(),
                 "wordpress".into(),
-                "--deployment-option".into(),
-                "openlitespeed-lscache".into(),
+                "--multisite".into(),
+                "--domain".into(),
+                "site.example.invalid".into(),
             ],
             vec![
                 "apply".into(),
@@ -2385,8 +2605,9 @@ mod tests {
             &[
                 "plan",
                 "wordpress",
-                "--deployment-option",
-                "openlitespeed-lscache",
+                "--multisite",
+                "--domain",
+                "site.example",
             ],
             &["--yes", "apply", "wordpress", "--dry-run"],
             &["status"],

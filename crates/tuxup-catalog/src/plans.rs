@@ -306,6 +306,24 @@ pub fn build_compose_plan_with_deployment_option(
     proxy_site: Option<&tuxup_core::ProxySiteConfig>,
     deployment_option: Option<&str>,
 ) -> Result<Plan, CatalogError> {
+    build_compose_plan_with_wordpress_config(
+        app,
+        installed,
+        env_overrides,
+        proxy_site,
+        deployment_option,
+        &tuxup_core::WordPressConfig::default(),
+    )
+}
+
+pub fn build_compose_plan_with_wordpress_config(
+    app: &App,
+    installed: &[&App],
+    env_overrides: &[(String, String)],
+    proxy_site: Option<&tuxup_core::ProxySiteConfig>,
+    deployment_option: Option<&str>,
+    wordpress_config: &tuxup_core::WordPressConfig,
+) -> Result<Plan, CatalogError> {
     validate_app_deployment(app, installed, env_overrides)?;
     for (k, v) in env_overrides {
         if v.contains(['\n', '\r', '\0']) {
@@ -317,9 +335,7 @@ pub fn build_compose_plan_with_deployment_option(
     let compose_dir = std::path::PathBuf::from(format!("/opt/tuxup/apps/{}", app.id));
     let compose_file = compose_dir.join("docker-compose.yml");
     let selected_option = deployment_option.unwrap_or("lightweight-caddy-nginx");
-    if app.id == "wordpress"
-        && !["lightweight-caddy-nginx", "openlitespeed-lscache"].contains(&selected_option)
-    {
+    if app.id == "wordpress" && selected_option != "lightweight-caddy-nginx" {
         return Err(CatalogError::Validation(vec![format!(
             "unsupported WordPress deployment option `{selected_option}`"
         )]));
@@ -330,13 +346,12 @@ pub fn build_compose_plan_with_deployment_option(
             app.id
         )]));
     }
-    let mut compose = if app.id == "wordpress" && selected_option == "openlitespeed-lscache" {
-        format!("services:\n  wordpress:\n    image: wordpress:php8.3-apache\n    container_name: wordpress\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: wordpress\n    mem_limit: {}m\n    environment:\n      WORDPRESS_DB_HOST: mariadb\n      WORDPRESS_DB_NAME: wordpress\n      WORDPRESS_DB_USER: wordpress\n      WORDPRESS_DB_PASSWORD: ${{WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}}\n      WORDPRESS_CONFIG_EXTRA: \"define('WP_CACHE', true);\"\n      LSCACHE_ENABLED: \"true\"\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    depends_on:\n      - mariadb\n  mariadb:\n    image: mariadb:11\n    restart: unless-stopped\n    mem_limit: 512m\n    environment:\n      MARIADB_DATABASE: wordpress\n      MARIADB_USER: wordpress\n      MARIADB_PASSWORD: ${{WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}}\n      MARIADB_ROOT_PASSWORD: ${{MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}}\n    volumes:\n      - /var/lib/tuxup/wordpress/db:/var/lib/mysql\n  openlitespeed:\n    image: litespeedtech/openlitespeed:latest\n    container_name: wordpress-openlitespeed\n    restart: unless-stopped\n    mem_limit: 512m\n    ports:\n      - \"8080:80\"\n    environment:\n      WORDPRESS_UPSTREAM: wordpress:80\n      LSCache: enabled\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/vhosts/localhost/html\n  lscache-setup:\n    image: wordpress:cli\n    mem_limit: 64m\n    depends_on:\n      - wordpress\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    entrypoint: [\"sh\", \"-c\"]\n    command: [\"until wp core is-installed --path=/var/www/html --allow-root; do sleep 5; done; wp plugin install litespeed-cache --activate --path=/var/www/html --allow-root\"]\n", app.ram_mib)
+    let custom_wordpress_stack = app.id == "wordpress";
+    let mut compose = if custom_wordpress_stack {
+        tuxup_core::render_compose_services(wordpress_config)
     } else {
         format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
     };
-    let custom_wordpress_stack =
-        app.id == "wordpress" && selected_option == "openlitespeed-lscache";
     if !custom_wordpress_stack {
         compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
     }
@@ -359,10 +374,7 @@ pub fn build_compose_plan_with_deployment_option(
                 let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
                 additions.push_str(&format!("      {k}: \"{escaped}\"\n"));
             }
-            compose = compose.replace(
-                "      LSCACHE_ENABLED: \"true\"\n",
-                &format!("      LSCACHE_ENABLED: \"true\"\n{additions}"),
-            );
+            compose = compose.replace("    volumes:\n", &format!("{additions}    volumes:\n"));
         } else {
             compose.push_str("    environment:\n");
             for (k, v) in env_overrides {
@@ -427,6 +439,81 @@ pub fn build_compose_plan_with_deployment_option(
         })
         .with_sudo(app.sudo),
     ];
+    if app.id == "wordpress" {
+        let root = "/var/lib/tuxup/wordpress/html";
+        let mut setup = vec![Step::new(
+            "wordpress-preset-directory",
+            "Create WordPress preset directories",
+            Action::Command {
+                program: "install".into(),
+                args: vec![
+                    "-d".into(),
+                    "-m".into(),
+                    "0755".into(),
+                    root.into(),
+                    format!("{root}/{0}", tuxup_core::MU_PLUGIN_DIR),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_sudo(true)];
+        setup.push(
+            Step::new(
+                "wordpress-write-config-additions",
+                "Write secure WordPress configuration additions",
+                Action::WriteFile {
+                    path: std::path::PathBuf::from(format!("{root}/wp-config-tuxup.php")),
+                    contents: tuxup_core::render_wp_config_defines(wordpress_config),
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_rollback(Action::RemoveFile {
+                path: std::path::PathBuf::from(format!("{root}/wp-config-tuxup.php")),
+            })
+            .with_sudo(true),
+        );
+        for (name, contents) in tuxup_core::mu_plugin_templates() {
+            setup.push(
+                Step::new(
+                    format!("wordpress-write-mu-{}", name.trim_end_matches(".php")),
+                    format!("Write WordPress MU module {name}"),
+                    Action::WriteFile {
+                        path: std::path::PathBuf::from(format!(
+                            "{root}/{}/{name}",
+                            tuxup_core::MU_PLUGIN_DIR
+                        )),
+                        contents: contents.to_string(),
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_rollback(Action::RemoveFile {
+                    path: std::path::PathBuf::from(format!(
+                        "{root}/{}/{name}",
+                        tuxup_core::MU_PLUGIN_DIR
+                    )),
+                })
+                .with_sudo(true),
+            );
+        }
+        setup.push(Step::new(
+            "wordpress-generate-db-secrets",
+            "Create private database credentials without prompting during install",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"set -eu; dir="$1"; env_file="$dir/.env"; if [ ! -f "$env_file" ]; then umask 077; printf 'WORDPRESS_DB_PASSWORD=%s\nMYSQL_ROOT_PASSWORD=%s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$env_file"; fi"#.into(),
+                    "_".into(),
+                    compose_dir.display().to_string(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        ).with_sudo(true));
+        let insert_at = steps.len();
+        steps.splice(insert_at..insert_at, setup);
+    }
     if let Some(step) = volume_owner_step(app) {
         steps.push(step);
     }
@@ -460,6 +547,94 @@ pub fn build_compose_plan_with_deployment_option(
         })
         .with_sudo(app.sudo),
     );
+    if app.id == "wordpress" {
+        let unit_dir = std::path::PathBuf::from("/etc/systemd/system");
+        for (id, name, contents) in [
+            (
+                "wordpress-cron-service",
+                "tuxup-wp-cron.service",
+                tuxup_core::render_systemd_service("/opt/tuxup/apps/wordpress"),
+            ),
+            (
+                "wordpress-cron-timer",
+                "tuxup-wp-cron.timer",
+                tuxup_core::render_systemd_timer(),
+            ),
+        ] {
+            steps.push(
+                Step::new(
+                    id,
+                    format!("Install {name}"),
+                    Action::WriteFile {
+                        path: unit_dir.join(name),
+                        contents,
+                    },
+                    IdempotencyCheck::Always,
+                )
+                .with_rollback(Action::RemoveFile {
+                    path: unit_dir.join(name),
+                })
+                .with_sudo(true),
+            );
+        }
+        steps.push(
+            Step::new(
+                "wordpress-enable-cron-timer",
+                "Reload systemd units",
+                Action::Command {
+                    program: "systemctl".into(),
+                    args: vec!["daemon-reload".into()],
+                    sudo: true,
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true),
+        );
+        steps.push(
+            Step::new(
+                "wordpress-start-cron-timer",
+                "Start the WordPress systemd cron timer",
+                Action::Command {
+                    program: "systemctl".into(),
+                    args: vec![
+                        "enable".into(),
+                        "--now".into(),
+                        "tuxup-wp-cron.timer".into(),
+                    ],
+                    sudo: true,
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true),
+        );
+        steps.push(
+            Step::new(
+                "wordpress-config-mode",
+                "Restrict wp-config.php permissions",
+                Action::Command {
+                    program: "chmod".into(),
+                    args: vec![
+                        tuxup_core::WP_CONFIG_MODE.into(),
+                        "/var/lib/tuxup/wordpress/html/wp-config.php".into(),
+                    ],
+                    sudo: true,
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_sudo(true),
+        );
+        let mut backup = tuxup_core::wordpress_backup_config(
+            "/var/lib/tuxup".into(),
+            "/var/lib/tuxup/wordpress".into(),
+            "/var/backups/tuxup-wordpress.tar.gz".into(),
+        );
+        backup.retention_days = wordpress_config.backup_retention_days;
+        steps.extend(
+            tuxup_core::build_backup_plan(&backup)
+                .map_err(|e| CatalogError::Validation(vec![e.to_string()]))?
+                .steps,
+        );
+    }
 
     if let Some(healthcheck) = &app.healthcheck {
         let probe = IdempotencyCheck::CommandSucceeds {
@@ -488,6 +663,21 @@ pub fn build_compose_plan_with_deployment_option(
         let mut proxy_plan = tuxup_core::build_proxy_site_plan(site)
             .map_err(|e| CatalogError::Validation(vec![e.to_string()]))?;
         steps.append(&mut proxy_plan.steps);
+    }
+    if app.id == "wordpress" {
+        if let Some(domain) = wordpress_config.domain.as_deref() {
+            let profile_plan =
+                tuxup_core::build_proxy_engine_plan(&tuxup_core::ProxyEngineConfig {
+                    engine: tuxup_core::ProxyEngine::Nginx,
+                    ssl: tuxup_core::SslMode::HttpOnly,
+                    domain: Some(domain.to_string()),
+                    upstream: Some("localhost:8080".into()),
+                    profile: tuxup_core::ProxyProfile::WordPressHardened,
+                    ..Default::default()
+                })
+                .map_err(|e| CatalogError::Validation(vec![e.to_string()]))?;
+            steps.extend(profile_plan.steps);
+        }
     }
 
     steps.push(
@@ -609,48 +799,98 @@ mod m2_tests {
     }
 
     #[test]
-    fn wordpress_deployment_options_generate_distinct_compose_stacks() {
-        let app = load_builtin().unwrap();
-        let wordpress = app.app("wordpress").unwrap();
-        let default =
-            build_compose_plan_with_deployment_option(wordpress, &[], &[], None, None).unwrap();
-        let ols = build_compose_plan_with_deployment_option(
+    fn wordpress_install_plan_contains_zero_bloat_preset_artifacts() {
+        let catalog = load_builtin().unwrap();
+        let wordpress = catalog.app("wordpress").unwrap();
+        let default = build_compose_plan_with_wordpress_config(
             wordpress,
             &[],
-            &[("CUSTOM_SETTING".into(), "enabled".into())],
+            &[],
             None,
-            Some("openlitespeed-lscache"),
+            None,
+            &tuxup_core::WordPressConfig::default(),
         )
         .unwrap();
-        let content = |plan: &Plan| {
+        let find_file = |plan: &Plan, suffix: &str| {
             plan.steps
                 .iter()
                 .find_map(|step| match &step.action {
-                    Action::WriteFile { contents, .. } => Some(contents.clone()),
+                    Action::WriteFile { path, contents }
+                        if path.to_string_lossy().ends_with(suffix) =>
+                    {
+                        Some(contents.clone())
+                    }
                     _ => None,
                 })
-                .unwrap()
+                .unwrap_or_default()
         };
-        assert!(content(&default).contains("image: wordpress:latest"));
-        assert!(!content(&default).contains("openlitespeed:"));
-        assert!(content(&ols).contains("image: litespeedtech/openlitespeed:latest"));
-        assert!(content(&ols).contains("LSCACHE_ENABLED: \"true\""));
-        let ols_compose = content(&ols);
-        let wordpress_service = ols_compose.split("  mariadb:").next().unwrap();
-        assert!(wordpress_service.contains("CUSTOM_SETTING: \"enabled\""));
-        assert!(
-            content(&ols).contains("lscache-setup:\n    image: wordpress:cli\n    mem_limit: 64m")
+        let compose = find_file(&default, "docker-compose.yml");
+        assert!(compose.contains("image: mariadb:11") && compose.contains("image: redis:7-alpine"));
+        for limit in [
+            "mem_limit: 512m",
+            "mem_limit: 256m",
+            "mem_limit: 128m",
+            "innodb-buffer-pool-size=128M",
+        ] {
+            assert!(compose.contains(limit));
+        }
+        let wp_config = find_file(&default, "wp-config-tuxup.php");
+        assert!(wp_config.contains("DISALLOW_FILE_EDIT") && wp_config.contains("DISABLE_WP_CRON"));
+        assert!(default
+            .steps
+            .iter()
+            .any(|step| step.id == "wordpress-config-mode"));
+        for name in [
+            "loader.php",
+            "cache-purge.php",
+            "comment-guard.php",
+            "mailer.php",
+        ] {
+            assert!(default
+                .steps
+                .iter()
+                .any(|step| step.id
+                    == format!("wordpress-write-mu-{}", name.trim_end_matches(".php"))));
+        }
+        assert!(default
+            .steps
+            .iter()
+            .any(|step| step.id == "wordpress-cron-timer"));
+        assert!(default
+            .steps
+            .iter()
+            .any(|step| step.id == "backup-prune-expired"));
+        let multisite = build_compose_plan_with_wordpress_config(
+            wordpress,
+            &[],
+            &[],
+            None,
+            None,
+            &tuxup_core::WordPressConfig {
+                multisite: true,
+                domain: Some("site.example".into()),
+                backup_retention_days: 14,
+            },
+        )
+        .unwrap();
+        assert!(find_file(&multisite, "wp-config-tuxup.php").contains("DOMAIN_CURRENT_SITE"));
+        assert!(multisite.steps.iter().any(|step| match &step.action {
+            Action::WriteFile { path, contents } =>
+                path.to_string_lossy().contains("site.example.conf")
+                    && contents.contains("location = /xmlrpc.php"),
+            _ => false,
+        }));
+        assert!(multisite.steps.iter().any(|step| matches!(&step.action, Action::Command { program, args, .. } if program == "find" && args.iter().any(|arg| arg == "+14"))));
+        assert_ne!(
+            find_file(&default, "wp-config-tuxup.php"),
+            find_file(&multisite, "wp-config-tuxup.php")
         );
-        assert!(content(&ols).contains("image: mariadb:11"));
-        assert!(content(&ols).contains("${WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}"));
-        assert!(content(&ols).contains("${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}"));
-        assert_ne!(content(&default), content(&ols));
         assert!(build_compose_plan_with_deployment_option(
             wordpress,
             &[],
             &[],
             None,
-            Some("bogus")
+            Some("openlitespeed-lscache")
         )
         .is_err());
     }

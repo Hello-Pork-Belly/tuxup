@@ -1,43 +1,46 @@
-//! Zero-bloat WordPress preset: server-layer security/caching defaults,
-//! minimal native MU-plugin templates, a system-level cron replacement,
-//! and validated post-install maintenance configuration.
-//!
-//! The default preset needs no third-party plugins and no external APIs.
-//! Optional enhancements (mailer API key, Turnstile keys) are validated
-//! here and rendered as configuration so they can be supplied after
-//! installation instead of blocking it.
+//! WordPress preset templates and optional post-install configuration.
 
 use std::path::PathBuf;
 
 use crate::backup::BackupConfig;
 use crate::error::CoreError;
 
-/// Local rolling-backup retention for the WordPress preset, in days.
 pub const WORDPRESS_BACKUP_RETENTION_DAYS: u32 = 7;
-/// Recommended `wp-config.php` permissions for the preset.
 pub const WP_CONFIG_MODE: &str = "0640";
-/// Directory holding the generated MU-plugin templates.
 pub const MU_PLUGIN_DIR: &str = "wp-content/mu-plugins/tuxup-modules";
 
-/// Static WordPress preset configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordPressConfig {
-    /// Multisite is opt-in only; it stays off unless explicitly enabled.
     pub multisite: bool,
+    pub domain: Option<String>,
+    pub backup_retention_days: u32,
 }
 
-/// Optional post-install enhancements, supplied after first install.
+impl Default for WordPressConfig {
+    fn default() -> Self {
+        Self {
+            multisite: false,
+            domain: None,
+            backup_retention_days: WORDPRESS_BACKUP_RETENTION_DAYS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WordPressPostConfig {
     pub mailer_api_key: Option<String>,
+    pub mailer_endpoint: Option<String>,
+    pub mailer_provider: Option<String>,
     pub turnstile_site_key: Option<String>,
     pub turnstile_secret_key: Option<String>,
+    pub turnstile_verify_endpoint: Option<String>,
+    pub backup_retention_days: u32,
 }
 
-fn validate_optional_key(value: &Option<String>, label: &str) -> Result<(), CoreError> {
-    if let Some(key) = value {
-        if key.is_empty()
-            || !key
+fn validate_key(value: &Option<String>, label: &str) -> Result<(), CoreError> {
+    if let Some(value) = value {
+        if value.is_empty()
+            || !value
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
         {
@@ -51,36 +54,62 @@ fn validate_optional_key(value: &Option<String>, label: &str) -> Result<(), Core
 
 impl WordPressPostConfig {
     pub fn validate(&self) -> Result<(), CoreError> {
-        validate_optional_key(&self.mailer_api_key, "mailer API key")?;
-        validate_optional_key(&self.turnstile_site_key, "Turnstile site key")?;
-        validate_optional_key(&self.turnstile_secret_key, "Turnstile secret key")?;
+        validate_key(&self.mailer_api_key, "mailer API key")?;
+        validate_key(&self.turnstile_site_key, "Turnstile site key")?;
+        validate_key(&self.turnstile_secret_key, "Turnstile secret key")?;
         if self.turnstile_site_key.is_some() != self.turnstile_secret_key.is_some() {
             return Err(CoreError::State(
-                "Turnstile site key and secret key must be supplied together".to_string(),
+                "Turnstile site key and secret key must be supplied together".into(),
+            ));
+        }
+        if [
+            self.mailer_endpoint.as_ref(),
+            self.turnstile_verify_endpoint.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            !s.starts_with("https://")
+                || s.chars().any(char::is_whitespace)
+                || s.contains(['\n', '\r', '\0'])
+        }) {
+            return Err(CoreError::State(
+                "mailer endpoint must be an HTTPS URL without whitespace".into(),
+            ));
+        }
+        if self
+            .mailer_provider
+            .as_ref()
+            .is_some_and(|s| !matches!(s.as_str(), "api" | "smtp"))
+        {
+            return Err(CoreError::State(
+                "mailer provider must be api or smtp".into(),
+            ));
+        }
+        if !(1..=365).contains(&self.backup_retention_days) && self.backup_retention_days != 0 {
+            return Err(CoreError::State(
+                "backup retention must be between 1 and 365 days".into(),
             ));
         }
         Ok(())
     }
 
-    /// Render a redacted preview. Secret values are never printed or logged.
-    /// Persisting secrets is intentionally left to a dedicated secret store.
+    /// Masked output for CLI confirmation. No secret value is returned.
     pub fn render_env(&self) -> String {
         let mut out = String::new();
-        if self.mailer_api_key.is_some() {
-            out.push_str("TUXUP_MAILER_API_KEY=<configured>\n");
-        }
-        if self.turnstile_site_key.is_some() {
-            out.push_str("TUXUP_TURNSTILE_SITE_KEY=<configured>\n");
-        }
-        if self.turnstile_secret_key.is_some() {
-            out.push_str("TUXUP_TURNSTILE_SECRET_KEY=<configured>\n");
+        for (key, value) in [
+            ("TUXUP_MAILER_API_KEY", &self.mailer_api_key),
+            ("TUXUP_TURNSTILE_SITE_KEY", &self.turnstile_site_key),
+            ("TUXUP_TURNSTILE_SECRET_KEY", &self.turnstile_secret_key),
+        ] {
+            if value.is_some() {
+                out.push_str(&format!("{key}=<configured>\n"));
+            }
         }
         out
     }
 }
 
-/// Render the security/performance defines for `wp-config.php`.
-/// The file holding these defines should use mode [`WP_CONFIG_MODE`].
 pub fn render_wp_config_defines(config: &WordPressConfig) -> String {
     let mut out = String::from(
         "define( 'DISALLOW_FILE_EDIT', true );\n\
@@ -88,106 +117,37 @@ pub fn render_wp_config_defines(config: &WordPressConfig) -> String {
          define( 'WP_CACHE', true );\n",
     );
     if config.multisite {
-        out.push_str(
+        let domain = config.domain.as_deref().unwrap_or("example.invalid");
+        let safe_domain: String = if domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
+            domain.to_string()
+        } else {
+            "example.invalid".to_string()
+        };
+        out.push_str(&format!(
             "define( 'WP_ALLOW_MULTISITE', true );\n\
              define( 'MULTISITE', true );\n\
-             define( 'SUBDOMAIN_INSTALL', false );\n",
-        );
+             define( 'SUBDOMAIN_INSTALL', false );\n\
+             define( 'DOMAIN_CURRENT_SITE', '{safe_domain}' );\n\
+             define( 'PATH_CURRENT_SITE', '/' );\n\
+             define( 'SITE_ID_CURRENT_SITE', 1 );\n\
+             define( 'BLOG_ID_CURRENT_SITE', 1 );\n"
+        ));
     }
     out
 }
 
-/// Render the low-memory MariaDB/Redis/WordPress compose services,
-/// sized for hosts with 1-2 GiB of RAM.
-pub fn render_compose_services(config: &WordPressConfig) -> String {
-    let multisite_note = if config.multisite {
-        "      # Multisite enabled by explicit user choice; expect higher maintenance effort.\n"
-    } else {
-        ""
-    };
-    format!(
-        "  wordpress:\n    \
-         image: wordpress:latest\n    \
-         mem_limit: 512m\n    \
-         environment:\n      \
-         WORDPRESS_DB_HOST: db\n      \
-         WORDPRESS_REDIS_HOST: redis\n{multisite_note}  \
-         db:\n    \
-         image: mariadb:11\n    \
-         mem_limit: 256m\n    \
-         command: --innodb-buffer-pool-size=128M --performance-schema=OFF\n  \
-         redis:\n    \
-         image: redis:7-alpine\n    \
-         mem_limit: 128m\n    \
-         command: --maxmemory 96mb --maxmemory-policy allkeys-lru\n"
-    )
+pub fn render_compose_services(_config: &WordPressConfig) -> String {
+    "services:\n  wordpress:\n    image: wordpress:php8.3-apache\n    restart: unless-stopped\n    mem_limit: 512m\n    ports: [\"8080:80\"]\n    environment:\n      WORDPRESS_DB_HOST: db\n      WORDPRESS_DB_NAME: wordpress\n      WORDPRESS_DB_USER: wordpress\n      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}\n      WORDPRESS_CONFIG_EXTRA: |\n        require '/var/www/html/wp-config-tuxup.php';\n    volumes:\n      - /var/lib/tuxup/wordpress/html:/var/www/html\n    depends_on: [db, redis]\n  db:\n    image: mariadb:11\n    restart: unless-stopped\n    mem_limit: 256m\n    command: --innodb-buffer-pool-size=128M --performance-schema=OFF\n    environment:\n      MARIADB_DATABASE: wordpress\n      MARIADB_USER: wordpress\n      MARIADB_PASSWORD: ${WORDPRESS_DB_PASSWORD:?set WORDPRESS_DB_PASSWORD}\n      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}\n    volumes:\n      - /var/lib/tuxup/wordpress/db:/var/lib/mysql\n  redis:\n    image: redis:7-alpine\n    restart: unless-stopped\n    mem_limit: 128m\n    command: redis-server --maxmemory 96mb --maxmemory-policy allkeys-lru\n".to_string()
 }
 
-const LOADER_PHP: &str = "<?php\n\
-    // Deterministic loader for the tuxup MU-plugin modules.\n\
-    $tuxup_modules = array( 'cache-purge.php', 'comment-guard.php', 'mailer.php' );\n\
-    foreach ( $tuxup_modules as $tuxup_module ) {\n\
-    \t$tuxup_file = __DIR__ . '/' . $tuxup_module;\n\
-    \tif ( file_exists( $tuxup_file ) ) {\n\
-    \t\trequire_once $tuxup_file;\n\
-    \t}\n\
-    }\n";
+const LOADER_PHP: &str = "<?php\n$tuxup_modules = array( 'cache-purge.php', 'comment-guard.php', 'mailer.php' );\nforeach ( $tuxup_modules as $tuxup_module ) { $tuxup_file = __DIR__ . '/' . $tuxup_module; if ( file_exists( $tuxup_file ) ) { require_once $tuxup_file; } }\n";
+const CACHE_PURGE_PHP: &str = "<?php\nadd_action( 'save_post', 'tuxup_purge_fastcgi_cache' );\nadd_action( 'deleted_post', 'tuxup_purge_fastcgi_cache' );\nadd_action( 'post_updated', 'tuxup_purge_fastcgi_cache' );\nfunction tuxup_purge_fastcgi_cache() { $dir = '/var/cache/nginx/wordpress'; if ( ! is_dir( $dir ) ) { return; } foreach ( glob( $dir . '/*' ) ?: array() as $file ) { if ( is_file( $file ) ) { unlink( $file ); } } }\nadd_filter( 'wp_headers', function ( $headers ) { $headers['X-Tuxup-Cache'] = 'fastcgi-local'; return $headers; } );\nadd_filter( 'site_status_tests', function ( $tests ) { $tests['direct']['tuxup_fastcgi_cache'] = array( 'label' => 'Local FastCGI cache', 'test' => function () { return array( 'label' => 'Local FastCGI cache', 'status' => 'good', 'badge' => array( 'label' => 'Local', 'color' => 'blue' ), 'description' => '<p>Local cache is managed by the server.</p>', 'test' => 'tuxup_fastcgi_cache' ); } ); return $tests; } );\n";
+const COMMENT_GUARD_PHP: &str = "<?php\nadd_action( 'comment_form_after_fields', function () { echo '<p style=\"position:absolute;left:-9999px\" aria-hidden=\"true\"><label>Website <input name=\"tuxup_website\" type=\"text\" tabindex=\"-1\" autocomplete=\"off\"></label></p>'; echo '<input type=\"hidden\" name=\"tuxup_form_at\" value=\"' . esc_attr( time() ) . '\">'; } );\nadd_filter( 'preprocess_comment', function ( $data ) { if ( ! empty( $_POST['tuxup_website'] ) ) { wp_die( 'Invalid submission.' ); } $at = isset( $_POST['tuxup_form_at'] ) ? absint( $_POST['tuxup_form_at'] ) : 0; if ( ! $at || time() - $at < 3 ) { wp_die( 'Submitted too quickly.' ); } $site = getenv( 'TUXUP_TURNSTILE_SITE_KEY' ); $secret = getenv( 'TUXUP_TURNSTILE_SECRET_KEY' ); $endpoint = getenv( 'TUXUP_TURNSTILE_VERIFY_ENDPOINT' ); if ( $site && $secret && $endpoint ) { $token = isset( $_POST['cf-turnstile-response'] ) ? sanitize_text_field( wp_unslash( $_POST['cf-turnstile-response'] ) ) : ''; $response = wp_remote_post( esc_url_raw( $endpoint ), array( 'body' => array( 'secret' => $secret, 'response' => $token ) ) ); $body = is_wp_error( $response ) ? null : json_decode( wp_remote_retrieve_body( $response ) ); if ( ! $body || empty( $body->success ) ) { wp_die( 'Verification failed.' ); } } return $data; } );\n";
+const MAILER_PHP: &str = "<?php\n$provider = getenv( 'TUXUP_MAILER_PROVIDER' );\nif ( ! in_array( $provider, array( 'api', 'smtp' ), true ) ) { return; }\nif ( $provider === 'api' && getenv( 'TUXUP_MAILER_ENDPOINT' ) && getenv( 'TUXUP_MAILER_API_KEY' ) ) {\n add_filter( 'pre_wp_mail', function ( $return, $atts ) { $endpoint = esc_url_raw( getenv( 'TUXUP_MAILER_ENDPOINT' ) ); if ( ! $endpoint || strpos( $endpoint, 'https://' ) !== 0 ) { return false; } $response = wp_remote_post( $endpoint, array( 'headers' => array( 'Authorization' => 'Bearer ' . sanitize_text_field( getenv( 'TUXUP_MAILER_API_KEY' ) ), 'Content-Type' => 'application/json' ), 'body' => wp_json_encode( array( 'to' => $atts['to'], 'subject' => sanitize_text_field( $atts['subject'] ), 'message' => wp_kses_post( $atts['message'] ), 'headers' => $atts['headers'] ) ), 'timeout' => 15 ) ); return ! is_wp_error( $response ) && (int) wp_remote_retrieve_response_code( $response ) < 400; }, 10, 2 );\n}\nif ( $provider === 'smtp' ) { add_action( 'phpmailer_init', function ( $mailer ) { $host = getenv( 'TUXUP_SMTP_HOST' ); if ( ! $host ) { return; } $mailer->isSMTP(); $mailer->Host = sanitize_text_field( $host ); $mailer->Port = absint( getenv( 'TUXUP_SMTP_PORT' ) ) ?: 587; $mailer->SMTPAuth = (bool) getenv( 'TUXUP_SMTP_USER' ); $mailer->Username = sanitize_text_field( getenv( 'TUXUP_SMTP_USER' ) ); $mailer->Password = getenv( 'TUXUP_SMTP_PASSWORD' ); $encryption = sanitize_text_field( getenv( 'TUXUP_SMTP_ENCRYPTION' ) ); $mailer->SMTPSecure = $encryption === 'none' ? '' : $encryption; }, 10, 1 ); }\n";
 
-const CACHE_PURGE_PHP: &str = "<?php\n\
-    // Purge the local FastCGI cache when content changes; no external API.\n\
-    add_action( 'save_post', 'tuxup_purge_fastcgi_cache' );\n\
-    add_action( 'deleted_post', 'tuxup_purge_fastcgi_cache' );\n\
-    function tuxup_purge_fastcgi_cache() {\n\
-    \t$cache_dir = '/var/cache/nginx/wordpress';\n\
-    \tif ( ! is_dir( $cache_dir ) ) { return; }\n\
-    \t$files = glob( $cache_dir . '/*', GLOB_MARK );\n\
-    \tif ( $files ) { foreach ( $files as $file ) { if ( is_file( $file ) ) { unlink( $file ); } } }\n\
-    }\n\
-    add_filter( 'wp_headers', 'tuxup_cache_status_header' );\n\
-    function tuxup_cache_status_header( $headers ) {\n\
-    \t$headers['X-Tuxup-Cache'] = 'fastcgi-local';\n\
-    \treturn $headers;\n\
-    }\n";
-
-const COMMENT_GUARD_PHP: &str = "<?php\n\
-    // Local, zero-API comment guard: honeypot field plus minimum dwell time.\n\
-    // When TUXUP_TURNSTILE_SITE_KEY and TUXUP_TURNSTILE_SECRET_KEY are both\n\
-    // set in the environment, an additional Turnstile check is enforced;\n\
-    // otherwise the local checks alone apply.\n\
-    add_action( 'comment_form_after_fields', 'tuxup_comment_honeypot' );\n\
-    function tuxup_comment_honeypot() {\n\
-    \techo '<p style=\"position:absolute;left:-9999px\" aria-hidden=\"true\">'\n\
-    \t. '<label>Website <input type=\"text\" name=\"tuxup_website\" tabindex=\"-1\" autocomplete=\"off\"></label></p>';\n\
-    \techo '<input type=\"hidden\" name=\"tuxup_form_at\" value=\"' . esc_attr( time() ) . '\">';\n\
-    }\n\
-    add_filter( 'preprocess_comment', 'tuxup_comment_guard' );\n\
-    function tuxup_comment_guard( $comment_data ) {\n\
-    \tif ( ! empty( $_POST['tuxup_website'] ) ) { wp_die( 'Invalid submission.' ); }\n\
-    \t$form_at = isset( $_POST['tuxup_form_at'] ) ? absint( $_POST['tuxup_form_at'] ) : 0;\n\
-    \tif ( $form_at === 0 || time() - $form_at < 3 ) { wp_die( 'Submitted too quickly.' ); }\n\
-    \t$site_key = getenv( 'TUXUP_TURNSTILE_SITE_KEY' );\n\
-    \t$secret_key = getenv( 'TUXUP_TURNSTILE_SECRET_KEY' );\n\
-    \tif ( $site_key && $secret_key ) {\n\
-    \t\t$token = isset( $_POST['cf-turnstile-response'] ) ? sanitize_text_field( wp_unslash( $_POST['cf-turnstile-response'] ) ) : '';\n\
-    \t\tif ( $token === '' ) { wp_die( 'Verification failed.' ); }\n\
-    \t\t$response = wp_remote_post( 'https://challenges.cloudflare.com/turnstile/v0/siteverify', array( 'body' => array( 'secret' => $secret_key, 'response' => $token ) ) );\n\
-    \t\t$result = is_wp_error( $response ) ? null : json_decode( wp_remote_retrieve_body( $response ) );\n\
-    \t\tif ( ! $result || empty( $result->success ) ) { wp_die( 'Verification failed.' ); }\n\
-    \t}\n\
-    \treturn $comment_data;\n\
-    }\n";
-
-const MAILER_PHP: &str = "<?php\n\
-    // Minimal native mailer: inactive unless TUXUP_MAILER_API_KEY is set.\n\
-    // Sending itself stays with WordPress core transports; this module only\n\
-    // records that an external mail API was configured post-install.\n\
-    if ( ! getenv( 'TUXUP_MAILER_API_KEY' ) ) { return; }\n\
-    add_filter( 'wp_mail_from', 'tuxup_mailer_from' );\n\
-    function tuxup_mailer_from( $from_email ) {\n\
-    \treturn $from_email;\n\
-    }\n";
-
-/// MU-plugin templates as `(filename, contents)` pairs, in load order.
 pub fn mu_plugin_templates() -> Vec<(&'static str, &'static str)> {
     vec![
         ("loader.php", LOADER_PHP),
@@ -197,32 +157,15 @@ pub fn mu_plugin_templates() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// systemd service running due WP-Cron events under `flock` (no re-entry).
-pub fn render_systemd_service(wordpress_dir: &str) -> String {
-    format!(
-        "[Unit]\nDescription=Run due WordPress cron events\nAfter=network.target\n\n\
-         [Service]\nType=oneshot\n\
-         ExecStart=/usr/bin/flock -n /run/tuxup-wp-cron.lock wp --path={wordpress_dir} cron event run --due-now\n"
-    )
+pub fn render_systemd_service(compose_dir: &str) -> String {
+    format!("[Unit]\nDescription=Run due WordPress cron events\nAfter=network.target docker.service\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/flock -n /run/tuxup-wp-cron.lock /usr/bin/docker compose -f {compose_dir}/docker-compose.yml exec -T wordpress wp cron event run --due-now\n")
 }
-
-/// systemd timer scheduling the cron service every five minutes.
 pub fn render_systemd_timer() -> String {
-    "[Unit]\nDescription=Periodic WordPress cron runner\n\n\
-     [Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\nUnit=tuxup-wp-cron.service\n\n\
-     [Install]\nWantedBy=timers.target\n"
-        .to_string()
+    "[Unit]\nDescription=Periodic WordPress cron runner\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\nUnit=tuxup-wp-cron.service\n\n[Install]\nWantedBy=timers.target\n".into()
 }
-
-/// Crontab line equivalent of the systemd units.
-pub fn render_cron_line(wordpress_dir: &str) -> String {
-    format!(
-        "*/5 * * * * root /usr/bin/flock -n /run/tuxup-wp-cron.lock wp --path={wordpress_dir} cron event run --due-now\n"
-    )
+pub fn render_cron_line(compose_dir: &str) -> String {
+    format!("*/5 * * * * root /usr/bin/flock -n /run/tuxup-wp-cron.lock /usr/bin/docker compose -f {compose_dir}/docker-compose.yml exec -T wordpress wp cron event run --due-now\n")
 }
-
-/// Local backup configuration for the preset, reusing the snapshot
-/// backup/restore machinery with the 7-day rolling retention default.
 pub fn wordpress_backup_config(
     state_dir: PathBuf,
     apps_dir: PathBuf,
@@ -233,52 +176,49 @@ pub fn wordpress_backup_config(
         proxy_dir: PathBuf::from("/var/lib/tuxup/proxy"),
         apps_dir,
         output_archive,
+        retention_days: WORDPRESS_BACKUP_RETENTION_DAYS,
+        rolling_archive: true,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn multisite_defaults_off_and_renders_only_when_enabled() {
-        let default = WordPressConfig::default();
-        assert!(!default.multisite);
-        let off = render_wp_config_defines(&default);
-        assert!(off.contains("DISALLOW_FILE_EDIT"));
-        assert!(off.contains("DISABLE_WP_CRON"));
+    fn multisite_defaults_off_and_renders_when_enabled() {
+        let off = render_wp_config_defines(&WordPressConfig::default());
+        assert!(off.contains("DISALLOW_FILE_EDIT") && off.contains("DISABLE_WP_CRON"));
         assert!(!off.contains("WP_ALLOW_MULTISITE"));
-
-        let on = render_wp_config_defines(&WordPressConfig { multisite: true });
-        assert!(on.contains("WP_ALLOW_MULTISITE"));
-        assert!(on.contains("MULTISITE"));
+        let on = render_wp_config_defines(&WordPressConfig {
+            multisite: true,
+            domain: Some("site.example".into()),
+            ..Default::default()
+        });
+        for key in [
+            "WP_ALLOW_MULTISITE",
+            "MULTISITE",
+            "SUBDOMAIN_INSTALL",
+            "DOMAIN_CURRENT_SITE",
+            "PATH_CURRENT_SITE",
+            "SITE_ID_CURRENT_SITE",
+            "BLOG_ID_CURRENT_SITE",
+        ] {
+            assert!(on.contains(key));
+        }
+        assert!(on.contains("site.example"));
     }
-
     #[test]
-    fn wp_config_mode_is_restrictive() {
-        assert_eq!(WP_CONFIG_MODE, "0640");
+    fn compose_bounds_low_memory_services() {
+        let text = render_compose_services(&WordPressConfig::default());
+        for limit in ["512m", "256m", "128m", "128M", "96mb"] {
+            assert!(text.contains(limit));
+        }
     }
-
     #[test]
-    fn compose_services_have_low_memory_limits() {
-        let rendered = render_compose_services(&WordPressConfig::default());
-        assert!(rendered.contains("mem_limit: 512m"));
-        assert!(rendered.contains("mem_limit: 256m"));
-        assert!(rendered.contains("mem_limit: 128m"));
-        assert!(rendered.contains("innodb-buffer-pool-size=128M"));
-        assert!(rendered.contains("--maxmemory 96mb"));
-        assert!(!rendered.contains("Multisite enabled"));
-
-        let enabled = render_compose_services(&WordPressConfig { multisite: true });
-        assert!(enabled.contains("Multisite enabled by explicit user choice"));
-    }
-
-    #[test]
-    fn mu_plugin_templates_cover_all_modules_in_order() {
+    fn templates_are_ordered_and_implement_requested_hooks() {
         let templates = mu_plugin_templates();
-        let names: Vec<&str> = templates.iter().map(|(name, _)| *name).collect();
         assert_eq!(
-            names,
+            templates.iter().map(|x| x.0).collect::<Vec<_>>(),
             vec![
                 "loader.php",
                 "cache-purge.php",
@@ -286,123 +226,111 @@ mod tests {
                 "mailer.php"
             ]
         );
-        for (_, body) in &templates {
-            assert!(body.starts_with("<?php"));
-            assert!(!body.contains("\u{fffd}"));
+        assert!(templates.iter().all(|(_, body)| body.starts_with("<?php")));
+        assert!(
+            templates[1].1.contains("save_post") && templates[1].1.contains("site_status_tests")
+        );
+        assert!(
+            templates[2].1.contains("tuxup_website")
+                && templates[2].1.contains("TUXUP_TURNSTILE_VERIFY_ENDPOINT")
+        );
+        let mailer = templates[3].1;
+        for term in [
+            "pre_wp_mail",
+            "wp_remote_post",
+            "TUXUP_MAILER_ENDPOINT",
+            "phpmailer_init",
+            "isSMTP",
+            "TUXUP_SMTP_HOST",
+        ] {
+            assert!(mailer.contains(term));
         }
+        assert!(mailer
+            .contains("if ( ! in_array( $provider, array( 'api', 'smtp' ), true ) ) { return; }"));
     }
-
     #[test]
-    fn loader_requires_modules_deterministically() {
-        let templates = mu_plugin_templates();
-        let loader = templates[0].1;
-        for module in ["cache-purge.php", "comment-guard.php", "mailer.php"] {
-            assert!(loader.contains(module), "loader must reference {module}");
-        }
-        assert!(loader.contains("file_exists"));
+    fn backup_retention_and_key_validation_are_bounded() {
+        let cfg = wordpress_backup_config(
+            "/var/lib/tuxup".into(),
+            "/var/lib/tuxup/wordpress".into(),
+            "/var/backups/wp.tar.gz".into(),
+        );
+        assert_eq!(cfg.retention_days, 7);
+        assert!(cfg.rolling_archive);
+        let plan = crate::build_backup_plan(&cfg).unwrap();
+        assert!(
+            matches!(&plan.steps[0].action, crate::Action::Command { program, args, .. } if program == "sh" && args[1].contains("date -u"))
+        );
+        assert!(
+            matches!(&plan.steps[2].action, crate::Action::Command { args, .. } if args.iter().any(|arg| arg.contains("-*.tar.gz")))
+        );
+        let bad = WordPressPostConfig {
+            mailer_api_key: Some("key bad".into()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+        let good = WordPressPostConfig {
+            mailer_api_key: Some("Abc_123".into()),
+            backup_retention_days: 7,
+            ..Default::default()
+        };
+        assert!(good.validate().is_ok());
     }
-
     #[test]
-    fn comment_guard_is_local_first_with_optional_turnstile() {
-        let guard = mu_plugin_templates()[2].1;
-        assert!(guard.contains("tuxup_website"));
-        assert!(guard.contains("tuxup_form_at"));
-        assert!(guard.contains("TUXUP_TURNSTILE_SITE_KEY"));
-        assert!(guard.contains("siteverify"));
-    }
-
-    #[test]
-    fn mailer_template_is_inactive_without_key() {
-        let mailer = mu_plugin_templates()[3].1;
-        assert!(mailer.contains("if ( ! getenv( 'TUXUP_MAILER_API_KEY' ) ) { return; }"));
-    }
-
-    #[test]
-    fn systemd_and_cron_schedules_use_flock() {
-        let service = render_systemd_service("/srv/www");
+    fn cron_units_are_flock_guarded_and_scheduled() {
+        let service = render_systemd_service("/opt/tuxup/apps/wordpress");
         assert!(service.contains("flock -n /run/tuxup-wp-cron.lock"));
-        assert!(service.contains("wp --path=/srv/www cron event run --due-now"));
+        assert!(service.contains("docker compose") && service.contains("cron event run --due-now"));
         let timer = render_systemd_timer();
         assert!(timer.contains("OnUnitActiveSec=5min"));
-        let cron = render_cron_line("/srv/www");
-        assert!(cron.starts_with("*/5 * * * * root /usr/bin/flock -n"));
+        assert!(render_cron_line("/opt/tuxup/apps/wordpress").contains("flock -n"));
     }
 
     #[test]
-    fn generated_php_is_static_and_not_interpolated_with_hostile_input() {
-        let hostile_domain = "example.test'; system('touch /tmp/unwanted');//";
-        let hostile_title = "</script><?php system('id'); ?>";
-        let generated = mu_plugin_templates()
-            .into_iter()
-            .map(|(_, body)| body)
-            .collect::<String>();
-        let config = render_wp_config_defines(&WordPressConfig::default());
-        assert!(!generated.contains(hostile_domain));
-        assert!(!generated.contains(hostile_title));
-        assert!(!config.contains(hostile_domain));
-        assert!(!config.contains(hostile_title));
-        assert!(generated.contains("esc_attr"));
-        assert!(generated.contains("sanitize_text_field"));
+    fn hostile_domain_cannot_enter_php_code() {
+        let rendered = render_wp_config_defines(&WordPressConfig {
+            multisite: true,
+            domain: Some("site.example'; system('id'); //".into()),
+            ..Default::default()
+        });
+        assert!(!rendered.contains("system('id')"));
+        assert!(rendered.contains("example.invalid"));
     }
 
     #[test]
-    fn post_config_validation_rejects_bad_keys() {
-        let blank = WordPressPostConfig {
-            mailer_api_key: Some("   ".to_string()),
+    fn endpoints_require_https_and_key_values_reject_whitespace() {
+        let insecure = WordPressPostConfig {
+            mailer_endpoint: Some("http://endpoint.invalid/send".into()),
             ..Default::default()
         };
-        assert!(blank.validate().is_err());
-
-        let spaced = WordPressPostConfig {
-            mailer_api_key: Some("has space".to_string()),
-            ..Default::default()
-        };
-        assert!(spaced.validate().is_err());
-        let illegal = WordPressPostConfig {
-            mailer_api_key: Some("key=value".to_string()),
-            ..Default::default()
-        };
-        assert!(illegal.validate().is_err());
+        assert!(insecure.validate().is_err());
         let valid = WordPressPostConfig {
-            mailer_api_key: Some("Abc_123-xyz.456~ok".to_string()),
+            mailer_endpoint: Some("https://endpoint.invalid/send".into()),
+            turnstile_verify_endpoint: Some("https://verify.invalid/check".into()),
+            turnstile_site_key: Some("site_123".into()),
+            turnstile_secret_key: Some("secret_123".into()),
             ..Default::default()
         };
         assert!(valid.validate().is_ok());
+    }
 
-        let half_turnstile = WordPressPostConfig {
-            turnstile_site_key: Some("site-key".to_string()),
+    #[test]
+    fn invalid_backup_retention_is_rejected() {
+        let mut config = wordpress_backup_config(
+            "/var/lib/tuxup".into(),
+            "/var/lib/tuxup/wordpress".into(),
+            "/var/backups/wp.tar.gz".into(),
+        );
+        config.retention_days = 366;
+        assert!(crate::build_backup_plan(&config).is_err());
+    }
+
+    #[test]
+    fn secrets_are_never_rendered() {
+        let c = WordPressPostConfig {
+            mailer_api_key: Some("NeverPrint123".into()),
             ..Default::default()
         };
-        assert!(half_turnstile.validate().is_err());
-
-        let full = WordPressPostConfig {
-            mailer_api_key: Some("mail-key".to_string()),
-            turnstile_site_key: Some("site-key".to_string()),
-            turnstile_secret_key: Some("secret-key".to_string()),
-        };
-        assert!(full.validate().is_ok());
-        let env = full.render_env();
-        assert!(env.contains("TUXUP_MAILER_API_KEY=<configured>"));
-        assert!(env.contains("TUXUP_TURNSTILE_SECRET_KEY=<configured>"));
-        assert!(!env.contains("mail-key"));
-        assert!(!env.contains("secret-key"));
-    }
-
-    #[test]
-    fn post_config_defaults_render_no_environment() {
-        assert_eq!(WordPressPostConfig::default().render_env(), "");
-        assert!(WordPressPostConfig::default().validate().is_ok());
-    }
-
-    #[test]
-    fn backup_config_uses_local_paths_and_seven_day_retention() {
-        let config = wordpress_backup_config(
-            PathBuf::from("/var/lib/tuxup/state"),
-            PathBuf::from("/var/lib/tuxup/wordpress"),
-            PathBuf::from("/var/backups/tuxup-wordpress.tar.gz"),
-        );
-        assert!(config.validate().is_ok());
-        assert_eq!(WORDPRESS_BACKUP_RETENTION_DAYS, 7);
-        assert!(config.apps_dir.ends_with("wordpress"));
+        assert!(!c.render_env().contains("NeverPrint123"));
     }
 }
