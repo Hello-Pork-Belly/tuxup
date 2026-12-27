@@ -1293,7 +1293,9 @@ mod tests {
         assert!(media_open < flush && flush < media_close);
         assert!(caddy_media.find("header {").unwrap() < media_reverse);
         let cf_reverse = caddy_cf.find("reverse_proxy").unwrap();
-        assert!(caddy_cf.find("trusted_proxies static").unwrap() > cf_reverse);
+        let cf_trusted = caddy_cf.find("trusted_proxies static").unwrap();
+        let cf_reverse_close = caddy_cf[cf_reverse..].find("\n    }").unwrap() + cf_reverse;
+        assert!(cf_reverse < cf_trusted && cf_trusted < cf_reverse_close);
         assert!(!caddy_cf.contains("{ servers"));
     }
 
