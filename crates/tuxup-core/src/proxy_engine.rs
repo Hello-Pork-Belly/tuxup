@@ -131,7 +131,7 @@ fn profile_nginx(profile: ProxyProfile) -> String {
 fn profile_caddy(profile: ProxyProfile) -> (String, String) {
     match profile {
         ProxyProfile::Standard => (String::new(), String::new()),
-        ProxyProfile::MediaStreaming => (String::new(), "\n        flush_interval -1\n        header_up Upgrade {http.request.header.Upgrade}\n        header_up Connection {http.request.header.Connection}\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
+        ProxyProfile::MediaStreaming => ("\n    header {\n        +Connection {http.request.header.Connection}\n        +Upgrade {http.request.header.Upgrade}\n    }\n".into(), "\n        flush_interval -1\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
         // Caddy has no built-in request rate-limit handler; only Nginx emits the wp-login zone.
         ProxyProfile::WordPressHardened => ("\n    @uploads_php path_regexp uploads_php ^/uploads/.*\\.php$\n    respond @uploads_php 403\n    @xmlrpc path /xmlrpc.php\n    respond @xmlrpc 403\n    @static path *.css *.js *.jpg *.jpeg *.png *.gif *.ico *.webp\n    header @static Cache-Control \"public, max-age=2592000\"\n".into(), String::new()),
     }
@@ -1291,6 +1291,7 @@ mod tests {
         let media_close = caddy_media[media_open..].find("    }").unwrap() + media_open;
         let flush = caddy_media.find("flush_interval -1").unwrap();
         assert!(media_open < flush && flush < media_close);
+        assert!(caddy_media.find("header {").unwrap() < media_reverse);
         let cf_reverse = caddy_cf.find("reverse_proxy").unwrap();
         assert!(caddy_cf.find("trusted_proxies static").unwrap() > cf_reverse);
         assert!(!caddy_cf.contains("{ servers"));
