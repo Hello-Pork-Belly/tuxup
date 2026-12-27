@@ -9,8 +9,9 @@ pub mod source;
 pub use error::CatalogError;
 pub use plans::{
     build_compose_plan, build_compose_plan_with_deployment_option,
-    build_compose_plan_with_installed, build_compose_plan_with_wordpress_config, build_plan,
-    build_uninstall_plan, plan_for, uninstall_plan_for, validate_app_deployment,
+    build_compose_plan_with_installed, build_compose_plan_with_media_proxy,
+    build_compose_plan_with_wordpress_config, build_plan, build_uninstall_plan, plan_for,
+    uninstall_plan_for, validate_app_deployment,
 };
 pub use schema::{
     App, Catalog, Category, Healthcheck, InstallMode, PortMapping, PortProtocol, UninstallEntry,
@@ -172,6 +173,26 @@ mod tests {
         assert_eq!(jellyfin.category, "self-hosting");
         assert!(jellyfin.optional);
         assert!(!jellyfin.hardware_transcoding);
+        assert_eq!(jellyfin.ram_mib, 512);
+        assert!(jellyfin.ram_note.as_deref().is_some_and(|note| {
+            note.contains("150–300 MiB")
+                && note.contains("transcoding")
+                && note.contains("subtitle")
+        }));
+        let plan =
+            build_compose_plan_with_deployment_option(jellyfin, &[], &[], None, None).unwrap();
+        assert!(plan.steps.iter().any(|step| match &step.action {
+            tuxup_core::Action::WriteFile { path, contents } => {
+                path.to_string_lossy().ends_with("docker-compose.yml")
+                    && contents.contains("MALLOC_TRIM_THRESHOLD_")
+                    && contents.contains("mem_limit: 512m")
+            }
+            _ => false,
+        }));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|step| step.id == "jellyfin-known-proxies-config"));
     }
 
     #[test]

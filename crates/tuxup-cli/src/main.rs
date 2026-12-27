@@ -79,6 +79,18 @@ enum Commands {
         /// Domain required for WordPress multisite
         #[arg(long)]
         domain: Option<String>,
+        /// Add a Jellyfin media-streaming proxy for this domain
+        #[arg(long)]
+        proxy_domain: Option<String>,
+        /// Select 1 for Let's Encrypt, 2 for an origin certificate, or 3 for HTTP only
+        #[arg(long, default_value = "1", value_parser = ["1", "2", "3"])]
+        proxy_choice: String,
+        #[arg(long)]
+        proxy_email: Option<String>,
+        #[arg(long)]
+        proxy_cert_path: Option<PathBuf>,
+        #[arg(long)]
+        proxy_key_path: Option<PathBuf>,
     },
     /// Apply the change plan for an application
     Apply {
@@ -94,6 +106,18 @@ enum Commands {
         /// Domain required for WordPress multisite
         #[arg(long)]
         domain: Option<String>,
+        /// Add a Jellyfin media-streaming proxy for this domain
+        #[arg(long)]
+        proxy_domain: Option<String>,
+        /// Select 1 for Let's Encrypt, 2 for an origin certificate, or 3 for HTTP only
+        #[arg(long, default_value = "1", value_parser = ["1", "2", "3"])]
+        proxy_choice: String,
+        #[arg(long)]
+        proxy_email: Option<String>,
+        #[arg(long)]
+        proxy_cert_path: Option<PathBuf>,
+        #[arg(long)]
+        proxy_key_path: Option<PathBuf>,
         /// Show what would happen without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -239,6 +263,65 @@ enum WpAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+struct MediaProxyOptions {
+    domain: Option<String>,
+    choice: String,
+    email: Option<String>,
+    certificate_path: Option<PathBuf>,
+    private_key_path: Option<PathBuf>,
+}
+
+fn build_app_plan(
+    app: &tuxup_catalog::App,
+    installed: &[&tuxup_catalog::App],
+    deployment_option: Option<&str>,
+    multisite: bool,
+    domain: Option<&str>,
+    media_proxy: &MediaProxyOptions,
+) -> Result<Plan, String> {
+    if let Some(proxy_domain) = media_proxy.domain.as_deref() {
+        if app.id != "jellyfin" {
+            return Err("media proxy options are only supported for Jellyfin".into());
+        }
+        let ssl = match media_proxy.choice.as_str() {
+            "1" => SslMode::LetsEncrypt,
+            "2" => SslMode::CloudflareOriginCert,
+            "3" => SslMode::HttpOnly,
+            _ => return Err("proxy choice must be 1, 2, or 3".into()),
+        };
+        if ssl == SslMode::CloudflareOriginCert
+            && (media_proxy.certificate_path.is_none() || media_proxy.private_key_path.is_none())
+        {
+            return Err("choice 2 requires --proxy-cert-path and --proxy-key-path".into());
+        }
+        return tuxup_catalog::build_compose_plan_with_media_proxy(
+            app,
+            installed,
+            &[],
+            &ProxyEngineConfig {
+                ssl,
+                certificate_path: media_proxy.certificate_path.clone(),
+                private_key_path: media_proxy.private_key_path.clone(),
+                domain: Some(proxy_domain.to_string()),
+                email: media_proxy.email.clone(),
+                engine: ProxyEngine::Caddy,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| error.to_string());
+    }
+    tuxup_catalog::build_compose_plan_with_wordpress_config(
+        app,
+        installed,
+        &[],
+        None,
+        deployment_option,
+        &wordpress_install_config(multisite, domain),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn cmd_wp(cli: &Cli, action: &WpAction) -> Result<(), String> {
@@ -620,6 +703,11 @@ fn run_with_executor(
             mode,
             multisite,
             domain,
+            proxy_domain,
+            proxy_choice,
+            proxy_email,
+            proxy_cert_path,
+            proxy_key_path,
         } => cmd_plan(
             &cli,
             &app,
@@ -627,6 +715,13 @@ fn run_with_executor(
             mode.as_deref(),
             multisite,
             domain.as_deref(),
+            MediaProxyOptions {
+                domain: proxy_domain,
+                choice: proxy_choice,
+                email: proxy_email,
+                certificate_path: proxy_cert_path,
+                private_key_path: proxy_key_path,
+            },
             os_override,
         ),
         Commands::Apply {
@@ -635,6 +730,11 @@ fn run_with_executor(
             mode,
             multisite,
             domain,
+            proxy_domain,
+            proxy_choice,
+            proxy_email,
+            proxy_cert_path,
+            proxy_key_path,
             dry_run,
         } => cmd_apply(
             &cli,
@@ -643,6 +743,13 @@ fn run_with_executor(
             mode.as_deref(),
             multisite,
             domain.as_deref(),
+            MediaProxyOptions {
+                domain: proxy_domain,
+                choice: proxy_choice,
+                email: proxy_email,
+                certificate_path: proxy_cert_path,
+                private_key_path: proxy_key_path,
+            },
             dry_run,
             executor,
             state_path,
@@ -1230,6 +1337,7 @@ fn wordpress_install_config(multisite: bool, domain: Option<&str>) -> tuxup_core
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_plan(
     cli: &Cli,
     app_id: &str,
@@ -1237,6 +1345,7 @@ fn cmd_plan(
     mode: Option<&str>,
     multisite: bool,
     domain: Option<&str>,
+    media_proxy: MediaProxyOptions,
     os_override: Option<SupportedOs>,
 ) -> Result<(), String> {
     let lang = parse_lang(cli)?;
@@ -1249,21 +1358,16 @@ fn cmd_plan(
     if os_override.is_none() {
         show_fit(app, lang)?;
     }
+    if app_id == "jellyfin" && !cli.json {
+        println!("{}", i18n.t("jellyfin.direct_play_warning"));
+    }
     if multisite && (app_id != "wordpress" || domain.is_none()) {
         return Err("--multisite requires the wordpress app and --domain".into());
     }
     if multisite {
         println!("{}", i18n.t("wp.multisite_hint"));
     }
-    let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
-        app,
-        &[],
-        &[],
-        None,
-        deployment_option,
-        &wordpress_install_config(multisite, domain),
-    )
-    .map_err(|err| err.to_string())?;
+    let mut plan = build_app_plan(app, &[], deployment_option, multisite, domain, &media_proxy)?;
     frontload_docker_if_missing(&mut plan, lang, os_override)?;
 
     let mut executor = LocalExecutor::new(true);
@@ -1285,6 +1389,7 @@ fn cmd_apply(
     mode: Option<&str>,
     multisite: bool,
     domain: Option<&str>,
+    media_proxy: MediaProxyOptions,
     dry_run: bool,
     executor: &mut dyn tuxup_core::SystemExecutor,
     state_path: &Path,
@@ -1299,6 +1404,9 @@ fn cmd_apply(
     validate_mode(app, mode)?;
     if os_override.is_none() {
         show_fit(app, lang)?;
+    }
+    if app_id == "jellyfin" && !cli.json {
+        println!("{}", i18n.t("jellyfin.direct_play_warning"));
     }
     let gate = gate_for(&catalog, app_id, dry_run, os_override)?;
     gate.check().map_err(|err| err.to_string())?;
@@ -1330,15 +1438,14 @@ fn cmd_apply(
     if multisite {
         println!("{}", i18n.t("wp.multisite_hint"));
     }
-    let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
+    let mut plan = build_app_plan(
         app,
         &installed_apps,
-        &[],
-        None,
         deployment_option,
-        &wordpress_install_config(multisite, domain),
-    )
-    .map_err(|err| err.to_string())?;
+        multisite,
+        domain,
+        &media_proxy,
+    )?;
     frontload_docker_if_missing(&mut plan, lang, os_override)?;
 
     let change_preview = preview(&plan, executor).map_err(|err| err.to_string())?;
@@ -1944,6 +2051,25 @@ mod tests {
     }
 
     #[test]
+    fn jellyfin_dry_run_keeps_host_unmodified() {
+        let cli =
+            Cli::try_parse_from(["tuxup", "--json", "apply", "jellyfin", "--dry-run"]).unwrap();
+        let mut executor = MockExecutor::new();
+        let state =
+            std::env::temp_dir().join(format!("tuxup-jellyfin-dry-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&state);
+        run_with_executor(
+            cli,
+            &mut executor,
+            &state,
+            Some(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        assert!(executor.calls.iter().all(|call| !call.starts_with("run:")));
+        assert!(!state.exists());
+    }
+
+    #[test]
     fn docker_install_is_frontloaded_and_dry_run_has_zero_executor_writes() {
         let mut app_plan = Plan::new(
             "sample",
@@ -2324,6 +2450,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn jellyfin_plan_accepts_media_proxy_choice() {
+        let cli = parse(&[
+            "plan",
+            "jellyfin",
+            "--proxy-domain",
+            "media.example",
+            "--proxy-choice",
+            "3",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Plan { proxy_domain: Some(domain), proxy_choice, .. })
+                if domain == "media.example" && proxy_choice == "3"
+        ));
+        let options = MediaProxyOptions {
+            domain: Some("media.example".into()),
+            choice: "3".into(),
+            ..Default::default()
+        };
+        let catalog = tuxup_catalog::builtin();
+        let plan = build_app_plan(
+            catalog.app("jellyfin").unwrap(),
+            &[],
+            None,
+            false,
+            None,
+            &options,
+        )
+        .unwrap();
+        assert!(plan.steps.iter().any(|step| step.id == "proxy-site-write"));
     }
 
     #[test]

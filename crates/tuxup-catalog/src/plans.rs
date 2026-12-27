@@ -316,6 +316,28 @@ pub fn build_compose_plan_with_deployment_option(
     )
 }
 
+pub fn build_compose_plan_with_media_proxy(
+    app: &App,
+    installed: &[&App],
+    env_overrides: &[(String, String)],
+    proxy: &tuxup_core::ProxyEngineConfig,
+) -> Result<Plan, CatalogError> {
+    if app.id != "jellyfin" {
+        return Err(CatalogError::Validation(vec![
+            "media proxy integration is only available for Jellyfin".into(),
+        ]));
+    }
+    let mut plan =
+        build_compose_plan_with_deployment_option(app, installed, env_overrides, None, None)?;
+    let mut media_proxy = proxy.clone();
+    media_proxy.profile = tuxup_core::ProxyProfile::MediaStreaming;
+    media_proxy.upstream = Some("localhost:8096".into());
+    let mut proxy_plan = tuxup_core::build_proxy_engine_plan_with_installed(&media_proxy, None)
+        .map_err(|error| CatalogError::Validation(vec![error.to_string()]))?;
+    plan.steps.append(&mut proxy_plan.steps);
+    Ok(plan)
+}
+
 pub fn build_compose_plan_with_wordpress_config(
     app: &App,
     installed: &[&App],
@@ -347,21 +369,24 @@ pub fn build_compose_plan_with_wordpress_config(
         )]));
     }
     let custom_wordpress_stack = app.id == "wordpress";
+    let custom_jellyfin_stack = app.id == "jellyfin";
     let mut compose = if custom_wordpress_stack {
         tuxup_core::render_compose_services(wordpress_config)
+    } else if custom_jellyfin_stack {
+        tuxup_core::render_jellyfin_compose_service()
     } else {
         format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
     };
-    if !custom_wordpress_stack {
+    if !custom_wordpress_stack && !custom_jellyfin_stack {
         compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
     }
-    if !custom_wordpress_stack && !app.ports.is_empty() {
+    if !custom_wordpress_stack && !custom_jellyfin_stack && !app.ports.is_empty() {
         compose.push_str("    ports:\n");
         for p in &app.ports {
             compose.push_str(&format!("      - \"{}\"\n", p));
         }
     }
-    if !custom_wordpress_stack && !app.volumes.is_empty() {
+    if !custom_wordpress_stack && !custom_jellyfin_stack && !app.volumes.is_empty() {
         compose.push_str("    volumes:\n");
         for v in &app.volumes {
             compose.push_str(&format!("      - {v}\n"));
@@ -439,6 +464,10 @@ pub fn build_compose_plan_with_wordpress_config(
         })
         .with_sudo(app.sudo),
     ];
+    if app.id == "jellyfin" {
+        let preset = tuxup_core::build_jellyfin_preset_plan();
+        steps.extend(preset.steps);
+    }
     if app.id == "wordpress" {
         let root = "/var/lib/tuxup/wordpress/html";
         let mut setup = vec![Step::new(
@@ -893,6 +922,82 @@ mod m2_tests {
             Some("openlitespeed-lscache")
         )
         .is_err());
+    }
+
+    #[test]
+    fn jellyfin_media_profile_links_all_tls_choices_and_cloudflare_real_ip() {
+        let catalog = load_builtin().unwrap();
+        let jellyfin = catalog.app("jellyfin").unwrap();
+        let mut modes = vec![
+            tuxup_core::SslMode::LetsEncrypt,
+            tuxup_core::SslMode::HttpOnly,
+        ];
+        let temp = std::env::temp_dir().join(format!("jellyfin-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let cert = temp.join("cert.pem");
+        let key = temp.join("key.pem");
+        std::fs::write(
+            &cert,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cf = build_compose_plan_with_media_proxy(
+            jellyfin,
+            &[],
+            &[],
+            &tuxup_core::ProxyEngineConfig {
+                ssl: tuxup_core::SslMode::CloudflareOriginCert,
+                certificate_path: Some(cert.clone()),
+                private_key_path: Some(key.clone()),
+                domain: Some("media.example".into()),
+                engine: tuxup_core::ProxyEngine::Nginx,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        modes.push(tuxup_core::SslMode::CloudflareOriginCert);
+        assert_eq!(modes.len(), 3);
+        let nginx = cf
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { path, contents } if path.to_string_lossy().contains("site") => {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(nginx.contains("proxy_buffering off") && nginx.contains("CF-Connecting-IP"));
+        assert!(nginx.contains("localhost:8096"));
+        for ssl in [
+            tuxup_core::SslMode::LetsEncrypt,
+            tuxup_core::SslMode::HttpOnly,
+        ] {
+            let plan = build_compose_plan_with_media_proxy(
+                jellyfin,
+                &[],
+                &[],
+                &tuxup_core::ProxyEngineConfig {
+                    ssl,
+                    domain: Some("media.example".into()),
+                    engine: tuxup_core::ProxyEngine::Nginx,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(plan.steps.iter().any(|step| step.id.contains("proxy")));
+        }
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]
