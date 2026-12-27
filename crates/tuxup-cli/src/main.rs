@@ -20,6 +20,7 @@ use tuxup_core::{
     preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig, ExecutionGate,
     HardenConfig, LocalExecutor, MockExecutor, Plan, ProxyEngine, ProxyEngineConfig, ProxyProfile,
     ProxySiteConfig, SslMode, StateFile, StateLock, StepReversibility, SupportedOs, SystemExecutor,
+    WordPressPostConfig, WORDPRESS_BACKUP_RETENTION_DAYS,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 use tuxup_mcp::ServerContext;
@@ -160,10 +161,105 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Post-install WordPress maintenance (mailer, Turnstile, local backup)
+    Wp {
+        #[command(subcommand)]
+        action: WpAction,
+    },
     /// Run the read-only stdio MCP server
     Mcp,
     /// Launch the interactive TUI
     Tui,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum WpAction {
+    /// Supply or update the optional mailer API key after installation
+    #[command(name = "configure-mailer")]
+    Mailer {
+        /// Mailer API key (validated; rendered as configuration)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Show the rendered configuration without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Supply or update the optional Turnstile keys after installation
+    #[command(name = "configure-turnstile")]
+    Turnstile {
+        /// Turnstile site key
+        #[arg(long)]
+        site_key: Option<String>,
+        /// Turnstile secret key
+        #[arg(long)]
+        secret_key: Option<String>,
+        /// Show the rendered configuration without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the local 7-day rolling backup plan for WordPress
+    #[command(name = "configure-backup")]
+    Backup {
+        /// Show the plan without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn cmd_wp(cli: &Cli, action: &WpAction) -> Result<(), String> {
+    let lang = parse_lang(cli)?;
+    let i18n = I18n::new(lang);
+    match action {
+        WpAction::Mailer { api_key, dry_run } => {
+            let post = WordPressPostConfig {
+                mailer_api_key: api_key.clone(),
+                ..Default::default()
+            };
+            post.validate().map_err(|e| e.to_string())?;
+            println!("{}", i18n.t("wp.mailer_prompt"));
+            print!("{}", post.render_env());
+            if *dry_run {
+                println!("dry-run: no changes written");
+            }
+            Ok(())
+        }
+        WpAction::Turnstile {
+            site_key,
+            secret_key,
+            dry_run,
+        } => {
+            let post = WordPressPostConfig {
+                turnstile_site_key: site_key.clone(),
+                turnstile_secret_key: secret_key.clone(),
+                ..Default::default()
+            };
+            post.validate().map_err(|e| e.to_string())?;
+            println!("{}", i18n.t("wp.turnstile_prompt"));
+            print!("{}", post.render_env());
+            if *dry_run {
+                println!("dry-run: no changes written");
+            }
+            Ok(())
+        }
+        WpAction::Backup { dry_run } => {
+            let cfg = tuxup_core::wordpress_backup_config(
+                PathBuf::from("/var/lib/tuxup"),
+                PathBuf::from("/var/lib/tuxup/wordpress"),
+                PathBuf::from("/var/backups/tuxup-wordpress.tar.gz"),
+            );
+            cfg.validate().map_err(|e| e.to_string())?;
+            println!(
+                "{} ({} days)",
+                i18n.t("wp.backup_retention"),
+                WORDPRESS_BACKUP_RETENTION_DAYS
+            );
+            println!("archive: {}", cfg.output_archive.display());
+            if *dry_run {
+                println!("dry-run: no changes written");
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -609,6 +705,7 @@ fn run_with_executor(
             let plan = build_restore_plan(&archive, &sha256, &target).map_err(|e| e.to_string())?;
             execute_plan(&cli, &plan, dry_run, executor, state_path, os_override)
         }
+        Commands::Wp { action } => cmd_wp(&cli, &action),
         Commands::Mcp => cmd_mcp(&cli),
         Commands::Tui => cmd_tui(&cli),
     }

@@ -734,6 +734,18 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "proxy.profile.media") => "Media Streaming",
         (Ja, "proxy.profile.media") => "メディアストリーミング",
         (Zh, "proxy.profile.media") => "媒体流播放",
+        (En, "wp.multisite_hint") => "Multisite is off by default. Enable it explicitly only if you accept the extra maintenance effort.",
+        (Ja, "wp.multisite_hint") => "マルチサイトは既定でオフです。追加のメンテナンスを受け入れる場合のみ明示的に有効化してください。",
+        (Zh, "wp.multisite_hint") => "多站点默认关闭。仅在接受额外维护负担时才显式启用。",
+        (En, "wp.mailer_prompt") => "Optional mailer API key (leave empty to keep the local default):",
+        (Ja, "wp.mailer_prompt") => "任意のメール API キー（空欄の場合はローカル既定を維持）:",
+        (Zh, "wp.mailer_prompt") => "可选邮件 API 密钥（留空则保持本地默认）：",
+        (En, "wp.turnstile_prompt") => "Optional Turnstile keys (leave empty for local-only comment protection):",
+        (Ja, "wp.turnstile_prompt") => "任意の Turnstile キー（空欄の場合はローカルのみのコメント保護）:",
+        (Zh, "wp.turnstile_prompt") => "可选 Turnstile 密钥（留空则仅启用本地评论保护）：",
+        (En, "wp.backup_retention") => "Local backups roll over after 7 days; no backup plugin required.",
+        (Ja, "wp.backup_retention") => "ローカルバックアップは7日でローテーションします。バックアッププラグインは不要です。",
+        (Zh, "wp.backup_retention") => "本地备份每 7 天滚动保留；无需备份插件。",
         (_, _) => "Unavailable",
     }
 }
@@ -760,6 +772,10 @@ mod tests {
             "proxy.profile.wordpress",
             "proxy.profile.media",
             "ssl.http-only",
+            "wp.multisite_hint",
+            "wp.mailer_prompt",
+            "wp.turnstile_prompt",
+            "wp.backup_retention",
         ] {
             let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
             assert!(values
