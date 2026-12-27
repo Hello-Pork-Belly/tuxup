@@ -696,6 +696,18 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Zh, "mcp.status_description") => "报告支持的系统与已安装应用。",
 
         (En, "proxy.tls.prompt") => "Choose TLS: 1. Let's Encrypt (Auto, 0 API) / 2. Cloudflare Origin Certificate / 3. Skip SSL (HTTP only)",
+        (En, "proxy.tls.cert_path") => "Certificate file",
+        (Ja, "proxy.tls.cert_path") => "証明書ファイル",
+        (Zh, "proxy.tls.cert_path") => "证书文件",
+        (En, "proxy.tls.key_path") => "Private key file",
+        (Ja, "proxy.tls.key_path") => "秘密鍵ファイル",
+        (Zh, "proxy.tls.key_path") => "私钥文件",
+        (En, "proxy.tls.enter_cert_path") => "Type the certificate path and press Enter",
+        (Ja, "proxy.tls.enter_cert_path") => "証明書のパスを入力して Enter を押してください",
+        (Zh, "proxy.tls.enter_cert_path") => "输入证书路径后按 Enter",
+        (En, "proxy.tls.enter_key_path") => "Type the private key path and press Enter",
+        (Ja, "proxy.tls.enter_key_path") => "秘密鍵のパスを入力して Enter を押してください",
+        (Zh, "proxy.tls.enter_key_path") => "输入私钥路径后按 Enter",
         (Ja, "proxy.tls.prompt") => "TLSを選択：1. Let's Encrypt（自動、API不要） / 2. Cloudflare Origin Certificate / 3. SSLをスキップ（HTTPのみ）",
         (Zh, "proxy.tls.prompt") => "选择 TLS：1. Let's Encrypt（自动，无需 API） / 2. Cloudflare Origin Certificate / 3. 跳过 SSL（仅 HTTP）",
         (En, "proxy.tls.cert_error") => "The certificate PEM is invalid. Check its exact BEGIN/END markers and base64 body.",
@@ -735,6 +747,10 @@ mod tests {
     fn proxy_keys_have_complete_locale_parity() {
         for key in [
             "proxy.tls.prompt",
+            "proxy.tls.cert_path",
+            "proxy.tls.key_path",
+            "proxy.tls.enter_cert_path",
+            "proxy.tls.enter_key_path",
             "proxy.tls.cert_error",
             "proxy.tls.key_error",
             "proxy.tls.swapped_error",
@@ -743,6 +759,7 @@ mod tests {
             "proxy.profile.standard",
             "proxy.profile.wordpress",
             "proxy.profile.media",
+            "ssl.http-only",
         ] {
             let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
             assert!(values

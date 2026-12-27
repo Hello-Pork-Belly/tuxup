@@ -128,11 +128,12 @@ fn profile_nginx(profile: ProxyProfile) -> String {
     }
 }
 
-fn profile_caddy(profile: ProxyProfile) -> String {
+fn profile_caddy(profile: ProxyProfile) -> (String, String) {
     match profile {
-        ProxyProfile::Standard => String::new(),
-        ProxyProfile::MediaStreaming => "\n    transport http {\n        versions 1.1\n        read_timeout 1h\n        write_timeout 1h\n    }\n".into(),
-        ProxyProfile::WordPressHardened => "\n    @uploads_php path_regexp uploads_php ^/uploads/.*\\.php$\n    respond @uploads_php 403\n    @xmlrpc path /xmlrpc.php\n    respond @xmlrpc 403\n    @wp_login path /wp-login.php\n    rate_limit @wp_login {\n        zone wp_login\n        events 5\n        window 1m\n    }\n    @static path *.css *.js *.jpg *.jpeg *.png *.gif *.ico *.webp\n    header @static Cache-Control \"public, max-age=2592000\"\n".into(),
+        ProxyProfile::Standard => (String::new(), String::new()),
+        ProxyProfile::MediaStreaming => (String::new(), "\n        flush_interval -1\n        header_up Upgrade {http.request.header.Upgrade}\n        header_up Connection {http.request.header.Connection}\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
+        // Caddy has no built-in request rate-limit handler; only Nginx emits the wp-login zone.
+        ProxyProfile::WordPressHardened => ("\n    @uploads_php path_regexp uploads_php ^/uploads/.*\\.php$\n    respond @uploads_php 403\n    @xmlrpc path /xmlrpc.php\n    respond @xmlrpc 403\n    @static path *.css *.js *.jpg *.jpeg *.png *.gif *.ico *.webp\n    header @static Cache-Control \"public, max-age=2592000\"\n".into(), String::new()),
     }
 }
 
@@ -147,7 +148,9 @@ fn cloudflare_nginx() -> String {
 
 fn cloudflare_caddy() -> String {
     let trusted = CLOUDFLARE_CIDRS.join(" ");
-    format!("{{\n    servers {{\n        trusted_proxies static {trusted}\n        client_ip_headers CF-Connecting-IP\n    }}\n}}\n")
+    format!(
+        "\n        trusted_proxies static {trusted}\n        client_ip_headers CF-Connecting-IP\n"
+    )
 }
 
 fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) -> String {
@@ -155,10 +158,10 @@ fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) 
     match config.engine {
         ProxyEngine::Caddy => {
             let tls = if cf { format!("    tls {} {}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
-            let profile = profile_caddy(config.profile);
+            let (site_profile, reverse_profile) = profile_caddy(config.profile);
             let real_ip = if cf { cloudflare_caddy() } else { String::new() };
             let site_address = if config.ssl == SslMode::HttpOnly { format!("http://{domain}") } else { domain.to_string() };
-            format!("{real_ip}{site_address} {{\n{tls}    reverse_proxy {upstream} {{{profile}    }}\n}}\n")
+            format!("{site_address} {{\n{tls}{site_profile}    reverse_proxy {upstream} {{{real_ip}{reverse_profile}    }}\n}}\n")
         }
         ProxyEngine::Nginx => {
             let tls = if cf { format!("    listen 443 ssl;\n    ssl_certificate {};\n    ssl_certificate_key {};\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
@@ -1260,6 +1263,37 @@ mod tests {
         assert!(media.contains("Upgrade $http_upgrade"));
         assert!(media.contains("3600s"));
         assert!(!media.contains("xmlrpc.php"));
+        let caddy_wp = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                profile: ProxyProfile::WordPressHardened,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        let caddy_reverse = caddy_wp.find("reverse_proxy").unwrap();
+        let caddy_uploads = caddy_wp.find("@uploads_php").unwrap();
+        assert!(caddy_uploads < caddy_reverse);
+        assert!(caddy_wp.find("respond @uploads_php 403").unwrap() < caddy_reverse);
+        assert!(!caddy_wp.contains("rate_limit"));
+        let caddy_media = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                profile: ProxyProfile::MediaStreaming,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        let media_reverse = caddy_media.find("reverse_proxy").unwrap();
+        let media_open = caddy_media[media_reverse..].find('{').unwrap() + media_reverse;
+        let media_close = caddy_media[media_open..].find("    }").unwrap() + media_open;
+        let flush = caddy_media.find("flush_interval -1").unwrap();
+        assert!(media_open < flush && flush < media_close);
+        let cf_reverse = caddy_cf.find("reverse_proxy").unwrap();
+        assert!(caddy_cf.find("trusted_proxies static").unwrap() > cf_reverse);
+        assert!(!caddy_cf.contains("{ servers"));
     }
 
     #[test]
@@ -1301,6 +1335,76 @@ mod tests {
             "-----BEGIN CERTIFICATE-----",
             "-----END CERTIFICATE-----"
         ));
+    }
+
+    #[test]
+    fn typed_pem_validation_reports_certificate_key_swapped_and_permission_errors() {
+        let root = std::env::temp_dir().join(format!("tuxup-pem-typed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        let cert = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        let key = "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n";
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let set_key_mode = |mode| {
+            #[cfg(unix)]
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(mode)).unwrap();
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+        std::fs::write(&cert_path, "broken").unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        set_key_mode(0o600);
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Certificate)
+        );
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, "broken").unwrap();
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::PrivateKey)
+        );
+        std::fs::write(&cert_path, key).unwrap();
+        std::fs::write(&key_path, cert).unwrap();
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Swapped)
+        );
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        set_key_mode(0o644);
+        #[cfg(unix)]
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Permissions)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn profile_plan_failure_rolls_back_site_write() {
+        let plan = build_proxy_engine_plan(&ProxyEngineConfig {
+            engine: ProxyEngine::Nginx,
+            profile: ProxyProfile::MediaStreaming,
+            domain: Some("site.example.invalid".into()),
+            upstream: Some("localhost:8080".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut executor = MockExecutor::new().fail_on("proxy-engine-preflight");
+        let report = apply(
+            &plan,
+            &mut executor,
+            &ExecutionGate::allow(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert!(executor
+            .rolled_back
+            .iter()
+            .any(|id| id == "proxy-site-write"));
     }
 
     #[test]

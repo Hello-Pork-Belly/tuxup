@@ -50,6 +50,9 @@ struct TuiApp<'a> {
     focus: Focus,
     search: Option<String>,
     search_editing: bool,
+    cf_cert_path: String,
+    cf_key_path: String,
+    cf_path_input: Option<CfPathField>,
     help_open: bool,
     workflow: Workflow,
     result: Option<String>,
@@ -67,6 +70,12 @@ struct TuiApp<'a> {
     executor: Box<dyn SystemExecutor>,
     #[cfg(test)]
     test_host: tuxup_core::preflight::HostSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfPathField {
+    Certificate,
+    PrivateKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +101,9 @@ impl<'a> TuiApp<'a> {
             focus: Focus::Navigation,
             search: None,
             search_editing: false,
+            cf_cert_path: String::new(),
+            cf_key_path: String::new(),
+            cf_path_input: None,
             help_open: false,
             workflow: Workflow::Browse,
             result: None,
@@ -174,7 +186,48 @@ impl<'a> TuiApp<'a> {
         self.current_apps().get(self.app_index).copied()
     }
 
+    fn is_tls_view(&self) -> bool {
+        self.category_index == self.catalog.categories.len() + 3
+    }
+
+    fn begin_cf_path_input(&mut self) {
+        self.cf_path_input = Some(if self.cf_cert_path.is_empty() {
+            CfPathField::Certificate
+        } else if self.cf_key_path.is_empty() {
+            CfPathField::PrivateKey
+        } else {
+            return;
+        });
+        self.cached_preview = None;
+    }
+
     fn handle_key(&mut self, code: KeyCode) -> bool {
+        if let Some(field) = self.cf_path_input {
+            match code {
+                KeyCode::Esc => self.cf_path_input = None,
+                KeyCode::Enter => {
+                    self.cf_path_input = match field {
+                        CfPathField::Certificate => Some(CfPathField::PrivateKey),
+                        CfPathField::PrivateKey => None,
+                    };
+                }
+                KeyCode::Backspace => match field {
+                    CfPathField::Certificate => {
+                        self.cf_cert_path.pop();
+                    }
+                    CfPathField::PrivateKey => {
+                        self.cf_key_path.pop();
+                    }
+                },
+                KeyCode::Char(ch) if !ch.is_control() => match field {
+                    CfPathField::Certificate => self.cf_cert_path.push(ch),
+                    CfPathField::PrivateKey => self.cf_key_path.push(ch),
+                },
+                _ => {}
+            }
+            self.cached_preview = None;
+            return false;
+        }
         if self.help_open {
             if matches!(code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.help_open = false;
@@ -219,6 +272,17 @@ impl<'a> TuiApp<'a> {
                 self.focus = Focus::Apps;
                 self.app_index = 0;
             }
+            KeyCode::Char('1' | '2' | '3') if self.is_tls_view() => {
+                self.app_index = match code {
+                    KeyCode::Char('1') => 0,
+                    KeyCode::Char('2') => 1,
+                    _ => 2,
+                };
+                self.cached_preview = None;
+                if self.app_index == 1 {
+                    self.begin_cf_path_input();
+                }
+            }
             KeyCode::Char('q') => return true,
             KeyCode::Esc if self.workflow == Workflow::Browse => return true,
             KeyCode::Char('l') => {
@@ -227,6 +291,13 @@ impl<'a> TuiApp<'a> {
                 crate::config::save_lang(self.i18n.lang());
             }
             KeyCode::Enter if self.workflow == Workflow::Browse => {
+                if self.is_tls_view()
+                    && self.app_index == 1
+                    && (self.cf_cert_path.is_empty() || self.cf_key_path.is_empty())
+                {
+                    self.begin_cf_path_input();
+                    return false;
+                }
                 self.result = None;
                 self.cached_preview = None;
                 self.fit_warning = None;
@@ -477,10 +548,12 @@ impl<'a> TuiApp<'a> {
                     &ProxyEngineConfig {
                         engine: ProxyEngine::Caddy,
                         ssl,
-                        certificate_path: (ssl == SslMode::CloudflareOrigin)
-                            .then(|| "/etc/tuxup/origin.crt".into()),
-                        private_key_path: (ssl == SslMode::CloudflareOrigin)
-                            .then(|| "/etc/tuxup/origin.key".into()),
+                        certificate_path: (ssl == SslMode::CloudflareOriginCert
+                            && !self.cf_cert_path.is_empty())
+                        .then(|| PathBuf::from(&self.cf_cert_path)),
+                        private_key_path: (ssl == SslMode::CloudflareOriginCert
+                            && !self.cf_key_path.is_empty())
+                        .then(|| PathBuf::from(&self.cf_key_path)),
                         domain: Some("site.example.invalid".to_string()),
                         email: Some("operator@example.invalid".to_string()),
                         upstream: Some("localhost:8080".to_string()),
@@ -938,6 +1011,24 @@ impl<'a> TuiApp<'a> {
                 )));
             } else if view == 3 {
                 lines.push(Line::from(self.i18n.t("proxy.tls.prompt")));
+                if self.app_index == 1 {
+                    lines.push(Line::from(format!(
+                        "{}: {}",
+                        self.i18n.t("proxy.tls.cert_path"),
+                        self.cf_cert_path
+                    )));
+                    lines.push(Line::from(format!(
+                        "{}: {}",
+                        self.i18n.t("proxy.tls.key_path"),
+                        self.cf_key_path
+                    )));
+                    if let Some(field) = self.cf_path_input {
+                        lines.push(Line::from(self.i18n.t(match field {
+                            CfPathField::Certificate => "proxy.tls.enter_cert_path",
+                            CfPathField::PrivateKey => "proxy.tls.enter_key_path",
+                        })));
+                    }
+                }
                 let ssl = match self.app_index % 3 {
                     1 => "ssl.cloudflare-origin",
                     2 => "ssl.http-only",
@@ -1535,6 +1626,30 @@ mod tests {
         app.handle_key(KeyCode::Char('d'));
         assert_eq!(app.workflow, Workflow::Result);
         assert!(app.result.as_deref().unwrap().contains("Dry-run apply"));
+    }
+
+    #[test]
+    fn cf_origin_tls_choice_collects_certificate_and_key_paths() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        app.category_index = catalog.categories.len() + 3;
+        app.handle_key(KeyCode::Char('2'));
+        assert_eq!(app.app_index, 1);
+        assert_eq!(app.cf_path_input, Some(CfPathField::Certificate));
+        for ch in "/tmp/cert.pem".chars() {
+            app.handle_key(KeyCode::Char(ch));
+        }
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.cf_path_input, Some(CfPathField::PrivateKey));
+        for ch in "/tmp/key.pem".chars() {
+            app.handle_key(KeyCode::Char(ch));
+        }
+        app.handle_key(KeyCode::Enter);
+        assert_eq!(app.cf_cert_path, "/tmp/cert.pem");
+        assert_eq!(app.cf_key_path, "/tmp/key.pem");
+        assert_eq!(app.cf_path_input, None);
+        app.handle_key(KeyCode::Char('3'));
+        assert_eq!(app.app_index, 2);
     }
 
     #[test]

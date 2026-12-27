@@ -374,6 +374,22 @@ fn run(cli: Cli) -> Result<(), String> {
     run_with_executor(cli, &mut executor, &StateFile::default_path(), None)
 }
 
+fn localized_proxy_error(error: tuxup_core::CoreError, i18n: &I18n) -> String {
+    let message = error.to_string();
+    for key in [
+        "proxy.tls.cert_error",
+        "proxy.tls.key_error",
+        "proxy.tls.swapped_error",
+        "proxy.tls.read_error",
+        "proxy.tls.permissions_error",
+    ] {
+        if message.contains(key) {
+            return i18n.t(key).to_string();
+        }
+    }
+    message
+}
+
 fn run_with_executor(
     cli: Cli,
     executor: &mut dyn tuxup_core::SystemExecutor,
@@ -489,6 +505,7 @@ fn run_with_executor(
                 key_path,
                 dry_run,
             } => {
+                let proxy_i18n = I18n::new(parse_lang(&cli)?);
                 let engine = match proxy.as_str() {
                     "nginx" => ProxyEngine::Nginx,
                     "ols" => ProxyEngine::Ols,
@@ -531,7 +548,7 @@ fn run_with_executor(
                     },
                     installed_engine,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| localized_proxy_error(e, &proxy_i18n))?;
                 if ssl_mode == SslMode::LetsEncrypt
                     && engine == ProxyEngine::Caddy
                     && profile == ProxyProfile::Standard
@@ -2035,6 +2052,17 @@ mod tests {
             assert_eq!(cli.lang.as_deref(), Some(lang));
             assert!(matches!(cli.command, Some(Commands::Info { app }) if app == "wordpress"));
         }
+    }
+
+    #[test]
+    fn proxy_pem_errors_are_localized_instead_of_exposing_translation_keys() {
+        let i18n = I18n::new(Lang::En);
+        let message = localized_proxy_error(
+            tuxup_core::CoreError::State("proxy.tls.cert_error".into()),
+            &i18n,
+        );
+        assert_ne!(message, "proxy.tls.cert_error");
+        assert!(message.contains("certificate PEM is invalid"));
     }
 
     #[test]
