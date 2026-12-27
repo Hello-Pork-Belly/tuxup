@@ -13,7 +13,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use tuxup_catalog::{build_compose_plan_with_deployment_option, uninstall_plan_for, App, Catalog};
+use tuxup_catalog::{uninstall_plan_for, App, Catalog};
 use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_harden_plan,
     build_proxy_engine_plan_with_installed, build_restore_plan, preview, rollback, ApplyStatus,
@@ -59,6 +59,7 @@ struct TuiApp<'a> {
     cached_preview: Option<ChangePreview>,
     fit_warning: Option<String>,
     deployment_option: Option<String>,
+    multisite_enabled: bool,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
     host_os: String,
@@ -110,6 +111,7 @@ impl<'a> TuiApp<'a> {
             cached_preview: None,
             fit_warning: None,
             deployment_option: None,
+            multisite_enabled: false,
             uninstall_selected: false,
             os_override: None,
             host_os: tuxup_core::detect_current()
@@ -347,15 +349,8 @@ impl<'a> TuiApp<'a> {
                 self.cached_preview = None;
                 self.fit_warning = None;
             }
-            KeyCode::Char('o') if self.current_app().is_some() => {
-                self.deployment_option = Some(
-                    if self.deployment_option.as_deref() == Some("openlitespeed-lscache") {
-                        "lightweight-caddy-nginx"
-                    } else {
-                        "openlitespeed-lscache"
-                    }
-                    .to_string(),
-                );
+            KeyCode::Char('m') if self.current_app().is_some_and(|app| app.id == "wordpress") => {
+                self.multisite_enabled = !self.multisite_enabled;
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
@@ -488,12 +483,16 @@ impl<'a> TuiApp<'a> {
                 return uninstall_plan_for(self.catalog, &app.id)
                     .map_err(|error| error.to_string());
             }
-            let mut plan = build_compose_plan_with_deployment_option(
+            let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
                 app,
                 &[],
                 &[],
                 None,
                 self.deployment_option.as_deref(),
+                &tuxup_core::WordPressConfig {
+                    multisite: self.multisite_enabled,
+                    ..Default::default()
+                },
             )
             .map_err(|error| error.to_string())?;
             if !self.docker_ready {
@@ -570,6 +569,8 @@ impl<'a> TuiApp<'a> {
                         proxy_dir: "/etc/caddy".into(),
                         apps_dir: "/opt/tuxup".into(),
                         output_archive: "/var/backups/tuxup-snapshot.tar.gz".into(),
+                        retention_days: 7,
+                        rolling_archive: false,
                     })
                     .map_err(|error| error.to_string())
                 } else {
@@ -1155,6 +1156,17 @@ impl<'a> TuiApp<'a> {
                 app.deployment_options.join(" · ")
             )));
         }
+        if app.id == "wordpress" {
+            lines.push(Line::from(
+                "Press m to toggle optional multisite (default off).",
+            ));
+            if self.multisite_enabled {
+                lines.push(Line::from(Span::styled(
+                    self.i18n.t("wp.multisite_hint"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
         if let Some(url) = &app.guide_url {
             lines.push(Line::from(format!(
                 "{}: {url}",
@@ -1719,7 +1731,7 @@ mod tests {
             KeyCode::Char('k'),
             KeyCode::Down,
             KeyCode::Up,
-            KeyCode::Char('o'),
+            KeyCode::Char('m'),
             KeyCode::Char('u'),
         ] {
             app.handle_key(KeyCode::Enter);
@@ -1734,6 +1746,28 @@ mod tests {
         app.handle_key(KeyCode::Char('j'));
         assert_eq!(app.workflow, Workflow::Browse);
         assert!(app.cached_preview.is_none());
+    }
+
+    #[test]
+    fn wordpress_multisite_toggle_is_explicit_and_updates_preview() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        select_app(&mut app, "wordpress");
+        let default_plan = app.selected_plan().unwrap();
+        assert!(!default_plan.steps.iter().any(|step| match &step.action {
+            tuxup_core::Action::WriteFile { contents, .. } =>
+                contents.contains("WP_ALLOW_MULTISITE"),
+            _ => false,
+        }));
+        app.handle_key(KeyCode::Char('m'));
+        assert!(app.multisite_enabled);
+        let enabled_plan = app.selected_plan().unwrap();
+        assert!(enabled_plan.steps.iter().any(|step| match &step.action {
+            tuxup_core::Action::WriteFile { contents, .. } =>
+                contents.contains("WP_ALLOW_MULTISITE"),
+            _ => false,
+        }));
+        assert!(render(&app).contains("maintenance effort"));
     }
 
     #[test]
