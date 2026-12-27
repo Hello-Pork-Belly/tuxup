@@ -15,10 +15,30 @@ pub enum ProxyEngine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
-pub enum SslMode {
+pub enum TlsMode {
     #[default]
-    Acme,
-    CloudflareOrigin,
+    #[serde(alias = "acme")]
+    LetsEncrypt,
+    #[serde(alias = "cloudflare-origin")]
+    CloudflareOriginCert,
+    HttpOnly,
+}
+
+#[allow(non_upper_case_globals)]
+impl TlsMode {
+    pub const Acme: Self = Self::LetsEncrypt;
+    pub const CloudflareOrigin: Self = Self::CloudflareOriginCert;
+}
+
+pub type SslMode = TlsMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyProfile {
+    #[default]
+    Standard,
+    WordPressHardened,
+    MediaStreaming,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +62,8 @@ pub struct ProxyEngineConfig {
     pub upstream: Option<String>,
     #[serde(default)]
     pub guide_url: Option<String>,
+    #[serde(default)]
+    pub profile: ProxyProfile,
 }
 
 impl Default for ProxyEngineConfig {
@@ -55,6 +77,7 @@ impl Default for ProxyEngineConfig {
             email: None,
             upstream: None,
             guide_url: None,
+            profile: ProxyProfile::Standard,
         }
     }
 }
@@ -72,20 +95,85 @@ pub fn ensure_engine_compatible(
     Ok(())
 }
 
+pub const CLOUDFLARE_CIDRS: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+fn profile_nginx(profile: ProxyProfile) -> String {
+    match profile {
+        ProxyProfile::Standard => String::new(),
+        ProxyProfile::MediaStreaming => "\n    proxy_buffering off;\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n    proxy_send_timeout 3600s;\n".into(),
+        ProxyProfile::WordPressHardened => "\n    location ~* /uploads/.*\\.php$ { return 403; }\n    location = /xmlrpc.php { return 403; }\n    location = /wp-login.php { limit_req zone=wp_login burst=5 nodelay; }\n    location ~* \\.(css|js|jpg|jpeg|png|gif|ico|webp)$ { expires 30d; }\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n        fastcgi_cache wordpress;\n        fastcgi_cache_valid 200 60m;\n        fastcgi_cache_bypass $skip_cache;\n        fastcgi_no_cache $skip_cache;\n    }\n    set $skip_cache 0;\n    if ($request_method = POST) { set $skip_cache 1; }\n    if ($query_string != \"\") { set $skip_cache 1; }\n".into(),
+    }
+}
+
+fn profile_caddy(profile: ProxyProfile) -> (String, String) {
+    match profile {
+        ProxyProfile::Standard => (String::new(), String::new()),
+        ProxyProfile::MediaStreaming => ("\n    header {\n        +Connection {http.request.header.Connection}\n        +Upgrade {http.request.header.Upgrade}\n    }\n".into(), "\n        flush_interval -1\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
+        // Caddy has no built-in request rate-limit handler; only Nginx emits the wp-login zone.
+        ProxyProfile::WordPressHardened => ("\n    @uploads_php path_regexp uploads_php ^/uploads/.*\\.php$\n    respond @uploads_php 403\n    @xmlrpc path /xmlrpc.php\n    respond @xmlrpc 403\n    @static path *.css *.js *.jpg *.jpeg *.png *.gif *.ico *.webp\n    header @static Cache-Control \"public, max-age=2592000\"\n".into(), String::new()),
+    }
+}
+
+fn cloudflare_nginx() -> String {
+    let mut out =
+        String::from("\n    real_ip_header CF-Connecting-IP;\n    real_ip_recursive on;\n");
+    for cidr in CLOUDFLARE_CIDRS {
+        out.push_str(&format!("    set_real_ip_from {cidr};\n"));
+    }
+    out
+}
+
+fn cloudflare_caddy() -> String {
+    let trusted = CLOUDFLARE_CIDRS.join(" ");
+    format!(
+        "\n        trusted_proxies static {trusted}\n        header_up X-Real-IP {{client_ip}}\n        header_up CF-Connecting-IP {{http.request.header.CF-Connecting-IP}}\n"
+    )
+}
+
 fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) -> String {
+    let cf = config.ssl == SslMode::CloudflareOrigin;
     match config.engine {
-        ProxyEngine::Caddy => match config.ssl {
-            SslMode::Acme => format!("{domain} {{\n    reverse_proxy {upstream}\n}}\n"),
-            SslMode::CloudflareOrigin => format!("{domain} {{\n    tls {} {}\n    reverse_proxy {upstream}\n}}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()),
-        },
-        ProxyEngine::Nginx => {
-            if config.ssl == SslMode::Acme {
-                format!("server {{\n    listen 80;\n    server_name {domain};\n    location /.well-known/acme-challenge/ {{ root /var/www/html; }}\n    location / {{ proxy_pass http://{upstream}; }}\n}}\n")
-            } else {
-                format!("server {{\n    listen 80;\n    listen 443 ssl;\n    server_name {domain};\n    ssl_certificate {};\n    ssl_certificate_key {};\n    location / {{ proxy_pass http://{upstream}; }}\n}}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display())
-            }
+        ProxyEngine::Caddy => {
+            let tls = if cf { format!("    tls {} {}\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
+            let (site_profile, reverse_profile) = profile_caddy(config.profile);
+            let real_ip = if cf { cloudflare_caddy() } else { String::new() };
+            let site_address = if config.ssl == SslMode::HttpOnly { format!("http://{domain}") } else { domain.to_string() };
+            format!("{site_address} {{\n{tls}{site_profile}    reverse_proxy {upstream} {{{real_ip}{reverse_profile}    }}\n}}\n")
         }
-        ProxyEngine::Ols => format!("docRoot /var/www/{domain}/html\nindex {{ index.php, index.html }}\ncontext / {{\n  type proxy\n  handler {domain}\n  addDefaultCharset off\n}}\nextprocessor {domain} {{\n  type proxy\n  address http://{upstream}\n  maxConns 100\n  pcKeepAliveTimeout 60\n}}\n{}", if config.ssl == SslMode::CloudflareOrigin { format!("vhssl {{\n  keyFile {}\n  certFile {}\n  certChain 1\n}}\n", config.private_key_path.as_ref().unwrap().display(), config.certificate_path.as_ref().unwrap().display()) } else { String::new() }),
+        ProxyEngine::Nginx => {
+            let tls = if cf { format!("    listen 443 ssl;\n    ssl_certificate {};\n    ssl_certificate_key {};\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
+            let real_ip = if cf { cloudflare_nginx() } else { String::new() };
+            let acme = if !cf { "    location /.well-known/acme-challenge/ { root /var/www/html; }\n" } else { "" };
+            let profile = profile_nginx(config.profile);
+            let limit_zone = if config.profile == ProxyProfile::WordPressHardened { "limit_req_zone $binary_remote_addr zone=wp_login:10m rate=5r/m;\nfastcgi_cache_path /var/cache/nginx/wordpress levels=1:2 keys_zone=wordpress:10m inactive=60m;\n" } else { "" };
+            let proxy_bits = if config.profile == ProxyProfile::MediaStreaming { profile.clone() } else { String::new() };
+            let wp_bits = if config.profile == ProxyProfile::WordPressHardened { profile } else { String::new() };
+            format!("{limit_zone}server {{\n    listen 80;\n{tls}    server_name {domain};\n{acme}{real_ip}    location / {{\n        proxy_pass http://{upstream};{proxy_bits}    }}\n{wp_bits}}}\n")
+        }
+        ProxyEngine::Ols => format!("docRoot /var/www/{domain}/html\nindex {{ index.php, index.html }}\ncontext / {{\n  type proxy\n  handler {domain}\n  addDefaultCharset off\n}}\nextprocessor {domain} {{\n  type proxy\n  address http://{upstream}\n  maxConns 100\n  pcKeepAliveTimeout 60\n}}\n{}", if cf { format!("vhssl {{\n  keyFile {}\n  certFile {}\n  certChain 1\n}}\n", config.private_key_path.as_ref().unwrap().display(), config.certificate_path.as_ref().unwrap().display()) } else { String::new() }),
     }
 }
 
@@ -94,67 +182,137 @@ fn validate_https_url(url: &str) -> bool {
 }
 
 fn pem_block_is_well_formed(contents: &str, begin: &str, end: &str) -> bool {
-    let Some((_, rest)) = contents.split_once(begin) else {
+    if contents
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+    {
+        return false;
+    }
+    let input = contents.trim();
+    let Some(rest) = input.strip_prefix(begin) else {
         return false;
     };
-    let Some((body, _)) = rest.split_once(end) else {
+    let Some(body) = rest.strip_suffix(end) else {
         return false;
     };
     let body = body.trim();
-    !body.is_empty()
-        && body.lines().all(|line| {
-            line.trim()
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-        })
+    if body.is_empty() || body.contains("-----BEGIN") || body.contains("-----END") {
+        return false;
+    }
+    let compact: String = body.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+    if compact.is_empty() || compact.len() % 4 != 0 || !compact.is_ascii() {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2
+        || bytes[..bytes.len() - padding]
+            .iter()
+            .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'/'))
+    {
+        return false;
+    }
+    let value = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    if (padding == 2 && value(bytes[bytes.len() - 3]) & 0x0f != 0)
+        || (padding == 1 && value(bytes[bytes.len() - 2]) & 0x03 != 0)
+    {
+        return false;
+    }
+    !bytes[bytes.len() - padding..].iter().any(|b| *b != b'=')
 }
 
-pub fn validate_cloudflare_pem(cert_path: &Path, key_path: &Path) -> Result<(), CoreError> {
-    let cert = std::fs::read_to_string(cert_path)
-        .map_err(|e| CoreError::State(format!("read certificate: {e}")))?;
-    let key = std::fs::read_to_string(key_path)
-        .map_err(|e| CoreError::State(format!("read private key: {e}")))?;
-    if !pem_block_is_well_formed(
-        &cert,
-        "-----BEGIN CERTIFICATE-----",
-        "-----END CERTIFICATE-----",
-    ) {
-        return Err(CoreError::State("certificate must be PEM encoded".into()));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PemValidationError {
+    Certificate,
+    PrivateKey,
+    Swapped,
+    Io(String),
+    Permissions,
+}
+
+impl PemValidationError {
+    pub fn i18n_key(&self) -> &'static str {
+        match self {
+            Self::Certificate => "proxy.tls.cert_error",
+            Self::PrivateKey => "proxy.tls.key_error",
+            Self::Swapped => "proxy.tls.swapped_error",
+            Self::Io(_) => "proxy.tls.read_error",
+            Self::Permissions => "proxy.tls.permissions_error",
+        }
     }
-    let key_is_well_formed = [
+}
+
+pub fn validate_cloudflare_pem_typed(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(), PemValidationError> {
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| PemValidationError::Io(format!("certificate: {e}")))?;
+    let key = std::fs::read_to_string(key_path)
+        .map_err(|e| PemValidationError::Io(format!("private key: {e}")))?;
+    let cert_begin = "-----BEGIN CERTIFICATE-----";
+    let cert_end = "-----END CERTIFICATE-----";
+    let key_markers = [
+        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
         (
-            concat!("-----BEGIN ", "PRIVATE KEY-----"),
-            "-----END PRIVATE KEY-----",
-        ),
-        (
-            concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
+            "-----BEGIN RSA PRIVATE KEY-----",
             "-----END RSA PRIVATE KEY-----",
         ),
         (
-            concat!("-----BEGIN EC ", "PRIVATE KEY-----"),
+            "-----BEGIN EC PRIVATE KEY-----",
             "-----END EC PRIVATE KEY-----",
         ),
-    ]
-    .iter()
-    .any(|(begin, end)| pem_block_is_well_formed(&key, begin, end));
-    if !key_is_well_formed {
-        return Err(CoreError::State("private key must be PEM encoded".into()));
+    ];
+    let cert_ok = pem_block_is_well_formed(&cert, cert_begin, cert_end);
+    let key_ok = key_markers
+        .iter()
+        .any(|(begin, end)| pem_block_is_well_formed(&key, begin, end));
+    if !cert_ok
+        && (cert.contains("PRIVATE KEY") || cert.contains("BEGIN RSA") || cert.contains("BEGIN EC"))
+    {
+        return Err(PemValidationError::Swapped);
+    }
+    if !key_ok && key.contains("BEGIN CERTIFICATE") {
+        return Err(PemValidationError::Swapped);
+    }
+    if !cert_ok {
+        return Err(PemValidationError::Certificate);
+    }
+    if !key_ok {
+        return Err(PemValidationError::PrivateKey);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(key_path)
-            .map_err(|e| CoreError::State(format!("read private key permissions: {e}")))?
+            .map_err(|e| PemValidationError::Io(format!("private key permissions: {e}")))?
             .permissions()
             .mode()
             & 0o777;
         if mode & !0o600 != 0 {
-            return Err(CoreError::State(
-                "private key permissions must be 0600 or more restrictive".into(),
-            ));
+            return Err(PemValidationError::Permissions);
         }
     }
     Ok(())
+}
+
+pub fn validate_cloudflare_pem(cert_path: &Path, key_path: &Path) -> Result<(), CoreError> {
+    validate_cloudflare_pem_typed(cert_path, key_path).map_err(|error| {
+        let key = error.i18n_key();
+        CoreError::State(match error {
+            PemValidationError::Io(detail) => format!("{key}: {detail}"),
+            _ => key.into(),
+        })
+    })
 }
 
 /// Build a fail-closed engine installation plan. The marker is durable state
@@ -390,7 +548,33 @@ pub fn build_proxy_engine_plan_with_installed(
             sudo: true,
         }),
     );
-    if config.ssl == SslMode::CloudflareOrigin {
+    if config.ssl == SslMode::CloudflareOriginCert {
+        let cert = config
+            .certificate_path
+            .as_ref()
+            .expect("validated certificate path");
+        steps.push(
+            Step::new(
+                "proxy-certificate-mode",
+                "Set certificate mode 0644 and root ownership",
+                Action::Command {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "chown root:root \"$1\" && chmod 0644 \"$1\"".into(),
+                        "_".into(),
+                        cert.display().to_string(),
+                    ],
+                    sudo: true,
+                },
+                IdempotencyCheck::Always,
+            )
+            .with_rollback(Action::Command {
+                program: "true".into(),
+                args: vec![],
+                sudo: false,
+            }),
+        );
         let key = config
             .private_key_path
             .as_ref()
@@ -400,8 +584,13 @@ pub fn build_proxy_engine_plan_with_installed(
                 "proxy-private-key-mode",
                 "Enforce private key mode 0600",
                 Action::Command {
-                    program: "chmod".into(),
-                    args: vec!["0600".into(), key.display().to_string()],
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "chown root:root \"$1\" && chmod 0600 \"$1\"".into(),
+                        "_".into(),
+                        key.display().to_string(),
+                    ],
                     sudo: true,
                 },
                 IdempotencyCheck::Always,
@@ -413,7 +602,10 @@ pub fn build_proxy_engine_plan_with_installed(
             }),
         );
     }
-    if engine != ProxyEngine::Caddy || config.ssl == SslMode::CloudflareOrigin {
+    if engine != ProxyEngine::Caddy
+        || config.ssl != SslMode::LetsEncrypt
+        || config.profile != ProxyProfile::Standard
+    {
         if let (Some(domain), Some(upstream)) = (&config.domain, &config.upstream) {
             if domain.is_empty()
                 || !domain
@@ -970,6 +1162,257 @@ mod tests {
         assert!(ols.steps.iter().any(|step| step.id == "ols-httpd-register"));
         assert!(ols.steps.iter().any(|step| matches!(&step.action, Action::Command { program, args, .. } if program.ends_with("lswsctrl") && args.iter().any(|arg| arg == "configtest"))));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tls_and_profile_defaults_are_backward_compatible() {
+        assert_eq!(ProxyEngineConfig::default().ssl, TlsMode::LetsEncrypt);
+        assert_eq!(ProxyEngineConfig::default().profile, ProxyProfile::Standard);
+        let legacy: ProxyEngineConfig =
+            serde_json::from_str(r#"{"engine":"caddy","ssl":"acme"}"#).unwrap();
+        assert_eq!(legacy.ssl, TlsMode::LetsEncrypt);
+        assert_eq!(legacy.profile, ProxyProfile::Standard);
+    }
+
+    #[test]
+    fn proxy_tls_and_profiles_render_required_directives() {
+        let base = ProxyEngineConfig {
+            engine: ProxyEngine::Nginx,
+            domain: Some("site.example.invalid".into()),
+            upstream: Some("localhost:8080".into()),
+            ..Default::default()
+        };
+        let standard = render_engine_site(&base, "site.example.invalid", "localhost:8080");
+        assert!(standard.contains("listen 80"));
+        assert!(!standard.contains("ssl_certificate"));
+        assert!(!standard.contains("CF-Connecting-IP"));
+        let cf = render_engine_site(
+            &ProxyEngineConfig {
+                ssl: SslMode::CloudflareOriginCert,
+                certificate_path: Some("/etc/example/cert.pem".into()),
+                private_key_path: Some("/etc/example/key.pem".into()),
+                ..base.clone()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(cf.contains("ssl_certificate"));
+        assert!(cf.contains("real_ip_header CF-Connecting-IP"));
+        for cidr in CLOUDFLARE_CIDRS {
+            assert!(cf.contains(cidr));
+        }
+        let http = render_engine_site(
+            &ProxyEngineConfig {
+                ssl: SslMode::HttpOnly,
+                ..base.clone()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(!http.contains("ssl_certificate"));
+        assert!(!http.contains("listen 443"));
+        let caddy_cf = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                ssl: SslMode::CloudflareOriginCert,
+                certificate_path: Some("/etc/example/cert.pem".into()),
+                private_key_path: Some("/etc/example/key.pem".into()),
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(caddy_cf.contains("CF-Connecting-IP"));
+        assert!(caddy_cf.contains("trusted_proxies static"));
+        for cidr in CLOUDFLARE_CIDRS {
+            assert!(caddy_cf.contains(cidr));
+        }
+        let caddy_http = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                ssl: SslMode::HttpOnly,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(!caddy_http.contains("tls "));
+        assert!(caddy_http.starts_with("http://site.example.invalid"));
+        assert!(!caddy_http.contains("CF-Connecting-IP"));
+        let wp = render_engine_site(
+            &ProxyEngineConfig {
+                profile: ProxyProfile::WordPressHardened,
+                ..base.clone()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(wp.contains("uploads/.*\\.php$"));
+        assert!(wp.contains("xmlrpc.php"));
+        assert!(wp.contains("wp_login"));
+        assert!(wp.contains("fastcgi_cache"));
+        let media = render_engine_site(
+            &ProxyEngineConfig {
+                profile: ProxyProfile::MediaStreaming,
+                ..base
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        assert!(media.contains("proxy_buffering off"));
+        assert!(media.contains("Upgrade $http_upgrade"));
+        assert!(media.contains("3600s"));
+        assert!(!media.contains("xmlrpc.php"));
+        let caddy_wp = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                profile: ProxyProfile::WordPressHardened,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        let caddy_reverse = caddy_wp.find("reverse_proxy").unwrap();
+        let caddy_uploads = caddy_wp.find("@uploads_php").unwrap();
+        assert!(caddy_uploads < caddy_reverse);
+        assert!(caddy_wp.find("respond @uploads_php 403").unwrap() < caddy_reverse);
+        assert!(!caddy_wp.contains("rate_limit"));
+        let caddy_media = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                profile: ProxyProfile::MediaStreaming,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:8080",
+        );
+        let media_reverse = caddy_media.find("reverse_proxy").unwrap();
+        let media_open = caddy_media[media_reverse..].find('{').unwrap() + media_reverse;
+        let media_close = caddy_media[media_open..].find("    }").unwrap() + media_open;
+        let flush = caddy_media.find("flush_interval -1").unwrap();
+        assert!(media_open < flush && flush < media_close);
+        assert!(caddy_media.find("header {").unwrap() < media_reverse);
+        let cf_reverse = caddy_cf.find("reverse_proxy").unwrap();
+        let cf_trusted = caddy_cf.find("trusted_proxies static").unwrap();
+        let cf_reverse_close = caddy_cf[cf_reverse..].find("\n    }").unwrap() + cf_reverse;
+        assert!(cf_reverse < cf_trusted && cf_trusted < cf_reverse_close);
+        assert!(caddy_cf.contains("header_up X-Real-IP {client_ip}"));
+        assert!(
+            caddy_cf.contains("header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}")
+        );
+        assert!(!caddy_cf.contains("client_ip_headers"));
+        assert!(!caddy_cf.contains("{ servers"));
+    }
+
+    #[test]
+    fn strict_pem_validation_rejects_malformed_and_accepts_all_supported_keys() {
+        let cert = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        for kind in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+            assert!(pem_block_is_well_formed(
+                cert,
+                "-----BEGIN CERTIFICATE-----",
+                "-----END CERTIFICATE-----"
+            ));
+            let key = format!("-----BEGIN {kind}-----\nYWJj\n-----END {kind}-----\n");
+            assert!(pem_block_is_well_formed(
+                &key,
+                &format!("-----BEGIN {kind}-----"),
+                &format!("-----END {kind}-----")
+            ));
+        }
+        for bad in [
+            "-----BEGIN CERTIFICATE-----\nYWJj",
+            "YWJj\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nYWJ!\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nYWJ=\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nYWJj\0\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nY	WJj\n-----END CERTIFICATE-----",
+        ] {
+            assert!(
+                !pem_block_is_well_formed(
+                    bad,
+                    "-----BEGIN CERTIFICATE-----",
+                    "-----END CERTIFICATE-----"
+                ),
+                "accepted malformed PEM: {bad:?}"
+            );
+        }
+        assert!(!pem_block_is_well_formed(
+            "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----",
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----"
+        ));
+    }
+
+    #[test]
+    fn typed_pem_validation_reports_certificate_key_swapped_and_permission_errors() {
+        let root = std::env::temp_dir().join(format!("tuxup-pem-typed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        let cert = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        let key = "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n";
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let set_key_mode = |mode| {
+            #[cfg(unix)]
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(mode)).unwrap();
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+        std::fs::write(&cert_path, "broken").unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        set_key_mode(0o600);
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Certificate)
+        );
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, "broken").unwrap();
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::PrivateKey)
+        );
+        std::fs::write(&cert_path, key).unwrap();
+        std::fs::write(&key_path, cert).unwrap();
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Swapped)
+        );
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        set_key_mode(0o644);
+        #[cfg(unix)]
+        assert_eq!(
+            validate_cloudflare_pem_typed(&cert_path, &key_path),
+            Err(PemValidationError::Permissions)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn profile_plan_failure_rolls_back_site_write() {
+        let plan = build_proxy_engine_plan(&ProxyEngineConfig {
+            engine: ProxyEngine::Nginx,
+            profile: ProxyProfile::MediaStreaming,
+            domain: Some("site.example.invalid".into()),
+            upstream: Some("localhost:8080".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut executor = MockExecutor::new().fail_on("proxy-engine-preflight");
+        let report = apply(
+            &plan,
+            &mut executor,
+            &ExecutionGate::allow(SupportedOs::DebianBookworm),
+        )
+        .unwrap();
+        assert_eq!(report.status, ApplyStatus::RolledBack);
+        assert!(executor
+            .rolled_back
+            .iter()
+            .any(|id| id == "proxy-site-write"));
     }
 
     #[test]

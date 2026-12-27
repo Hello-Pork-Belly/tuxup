@@ -47,8 +47,9 @@ pub use plan::{ChangePreview, Plan, StepPreview};
 pub use proxy::{build_proxy_remove_plan, build_proxy_site_plan, ProxySiteConfig};
 pub use proxy_engine::{
     build_proxy_engine_plan, build_proxy_engine_plan_with_installed,
-    build_proxy_engine_remove_plan, ensure_engine_compatible, validate_cloudflare_pem, ProxyEngine,
-    ProxyEngineConfig, SslMode,
+    build_proxy_engine_remove_plan, ensure_engine_compatible, validate_cloudflare_pem,
+    validate_cloudflare_pem_typed, PemValidationError, ProxyEngine, ProxyEngineConfig,
+    ProxyProfile, SslMode, TlsMode, CLOUDFLARE_CIDRS,
 };
 pub use state::{InstalledApp, StateFile, StateLock};
 pub use transaction::{
