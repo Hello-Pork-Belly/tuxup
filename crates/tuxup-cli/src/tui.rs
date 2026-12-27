@@ -342,7 +342,8 @@ impl<'a> TuiApp<'a> {
                 if len == 0 && self.category_index >= self.catalog.categories.len() {
                     let options = match self.category_index - self.catalog.categories.len() {
                         2 => 3,
-                        3 | 4 => 2,
+                        3 => 3,
+                        4 => 2,
                         _ => 1,
                     };
                     self.app_index = (self.app_index + 1) % options;
@@ -360,7 +361,8 @@ impl<'a> TuiApp<'a> {
                 if len == 0 && self.category_index >= self.catalog.categories.len() {
                     let options = match self.category_index - self.catalog.categories.len() {
                         2 => 3,
-                        3 | 4 => 2,
+                        3 => 3,
+                        4 => 2,
                         _ => 1,
                     };
                     self.app_index = (self.app_index + options - 1) % options;
@@ -466,10 +468,10 @@ impl<'a> TuiApp<'a> {
                 .map_err(|error| error.to_string())
             }
             3 => {
-                let ssl = if self.app_index % 2 == 0 {
-                    SslMode::Acme
-                } else {
-                    SslMode::CloudflareOrigin
+                let ssl = match self.app_index % 3 {
+                    1 => SslMode::CloudflareOriginCert,
+                    2 => SslMode::HttpOnly,
+                    _ => SslMode::LetsEncrypt,
                 };
                 build_proxy_engine_plan_with_installed(
                     &ProxyEngineConfig {
@@ -935,10 +937,11 @@ impl<'a> TuiApp<'a> {
                     self.i18n.t(engine)
                 )));
             } else if view == 3 {
-                let ssl = if self.app_index % 2 == 0 {
-                    "ssl.acme"
-                } else {
-                    "ssl.cloudflare-origin"
+                lines.push(Line::from(self.i18n.t("proxy.tls.prompt")));
+                let ssl = match self.app_index % 3 {
+                    1 => "ssl.cloudflare-origin",
+                    2 => "ssl.http-only",
+                    _ => "ssl.acme",
                 };
                 lines.push(Line::from(format!(
                     "{}: {}",

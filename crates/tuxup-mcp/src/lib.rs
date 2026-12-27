@@ -403,6 +403,7 @@ fn call_tool(params: &Value, ctx: &ServerContext) -> Result<Value, ToolError> {
                     email: Some(site.email.clone()),
                     upstream: Some(site.upstream.clone()),
                     guide_url: site.guide_url.clone(),
+                    profile: tuxup_core::ProxyProfile::Standard,
                 },
                 installed,
             )

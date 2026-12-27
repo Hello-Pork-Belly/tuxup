@@ -18,7 +18,7 @@ use tuxup_core::{
     build_proxy_site_plan, build_restore_plan, detect_current,
     doctor::{diagnose, SystemDoctorProbes},
     preview, ApplyReport, ApplyStatus, BackupConfig, ChangePreview, DockerConfig, ExecutionGate,
-    HardenConfig, LocalExecutor, MockExecutor, Plan, ProxyEngine, ProxyEngineConfig,
+    HardenConfig, LocalExecutor, MockExecutor, Plan, ProxyEngine, ProxyEngineConfig, ProxyProfile,
     ProxySiteConfig, SslMode, StateFile, StateLock, StepReversibility, SupportedOs, SystemExecutor,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
@@ -182,6 +182,7 @@ enum DockerAction {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug, Clone)]
 enum ProxyAction {
     /// Register or update a reverse-proxy site
@@ -196,6 +197,14 @@ enum ProxyAction {
         proxy: String,
         #[arg(long, default_value = "acme", value_parser = ["acme", "cloudflare-origin"])]
         ssl: String,
+        #[arg(long, value_parser = ["lets-encrypt", "cf-origin", "none"])]
+        tls: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        cf_origin_cert: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        cf_origin_key: Option<PathBuf>,
+        #[arg(long, value_parser = ["standard", "wordpress-hardened", "media-streaming"], default_value = "standard")]
+        profile: String,
         #[arg(
             long,
             help = "User-provisioned PEM certificate path readable by the proxy service account"
@@ -472,6 +481,10 @@ fn run_with_executor(
                 upstream,
                 proxy,
                 ssl,
+                tls,
+                cf_origin_cert,
+                cf_origin_key,
+                profile,
                 cert_path,
                 key_path,
                 dry_run,
@@ -481,15 +494,24 @@ fn run_with_executor(
                     "ols" => ProxyEngine::Ols,
                     _ => ProxyEngine::Caddy,
                 };
-                let ssl_mode = if ssl == "cloudflare-origin" {
-                    SslMode::CloudflareOrigin
-                } else {
-                    SslMode::Acme
+                let ssl_mode = match tls.as_deref() {
+                    Some("cf-origin") => SslMode::CloudflareOriginCert,
+                    Some("none") => SslMode::HttpOnly,
+                    Some("lets-encrypt") => SslMode::LetsEncrypt,
+                    _ if ssl == "cloudflare-origin" => SslMode::CloudflareOriginCert,
+                    _ => SslMode::LetsEncrypt,
+                };
+                let cert_path = cf_origin_cert.or(cert_path);
+                let key_path = cf_origin_key.or(key_path);
+                let profile = match profile.as_str() {
+                    "wordpress-hardened" => ProxyProfile::WordPressHardened,
+                    "media-streaming" => ProxyProfile::MediaStreaming,
+                    _ => ProxyProfile::Standard,
                 };
                 let email = email
                     .or_else(|| (ssl_mode == SslMode::Acme).then_some(String::new()))
                     .unwrap_or_default();
-                if ssl_mode == SslMode::Acme && email.is_empty() {
+                if ssl_mode == SslMode::LetsEncrypt && email.is_empty() {
                     return Err("--email is required for ACME SSL".into());
                 }
                 let installed_engine = StateFile::load(state_path)
@@ -505,11 +527,15 @@ fn run_with_executor(
                         email: Some(email.clone()),
                         upstream: Some(upstream.clone()),
                         guide_url: None,
+                        profile,
                     },
                     installed_engine,
                 )
                 .map_err(|e| e.to_string())?;
-                if ssl_mode == SslMode::Acme && engine == ProxyEngine::Caddy {
+                if ssl_mode == SslMode::LetsEncrypt
+                    && engine == ProxyEngine::Caddy
+                    && profile == ProxyProfile::Standard
+                {
                     let site = ProxySiteConfig {
                         domain,
                         email,
@@ -2032,6 +2058,22 @@ mod tests {
         assert!(
             matches!(add.command, Some(Commands::Proxy { action: ProxyAction::Add { proxy, ssl, cert_path: Some(_), key_path: Some(_), .. } }) if proxy == "nginx" && ssl == "cloudflare-origin")
         );
+        let tls_none = parse(&[
+            "proxy",
+            "add",
+            "--domain",
+            "site.example.invalid",
+            "--upstream",
+            "localhost:8080",
+            "--tls",
+            "none",
+            "--profile",
+            "media-streaming",
+            "--dry-run",
+        ]);
+        assert!(
+            matches!(tls_none.command, Some(Commands::Proxy { action: ProxyAction::Add { tls: Some(tls), profile, dry_run: true, .. } }) if tls == "none" && profile == "media-streaming")
+        );
         let remove = parse(&[
             "proxy",
             "remove",
@@ -2131,11 +2173,11 @@ mod tests {
                 "svc.example.invalid".into(),
                 "--upstream".into(),
                 "localhost:8080".into(),
-                "--ssl".into(),
-                "cloudflare-origin".into(),
-                "--cert-path".into(),
+                "--tls".into(),
+                "cf-origin".into(),
+                "--cf-origin-cert".into(),
                 cert.to_string_lossy().into_owned(),
-                "--key-path".into(),
+                "--cf-origin-key".into(),
                 key.to_string_lossy().into_owned(),
                 "--dry-run".into(),
             ],
@@ -2150,6 +2192,8 @@ mod tests {
             ],
         ];
         for command in commands {
+            let is_cf_dry_run = command.iter().any(|arg| arg == "cf-origin")
+                && command.iter().any(|arg| arg == "--dry-run");
             let args: Vec<String> = common.iter().cloned().chain(command).collect();
             let cli =
                 Cli::try_parse_from(std::iter::once("tuxup".to_string()).chain(args)).unwrap();
@@ -2161,6 +2205,10 @@ mod tests {
                 Some(SupportedOs::DebianBookworm),
             )
             .unwrap();
+            if is_cf_dry_run {
+                assert!(executor.executed.is_empty());
+                assert!(executor.captured_commands.is_empty());
+            }
         }
         for command in [vec!["harden", "--yes"], vec!["docker", "install", "--yes"]] {
             let args: Vec<String> = common

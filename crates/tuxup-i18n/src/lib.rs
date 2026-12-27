@@ -464,6 +464,9 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Ja, "ssl.acme") => "Let's Encrypt（ACME）",
         (Zh, "ssl.acme") => "Let's Encrypt（ACME）",
         (En, "ssl.cloudflare-origin") => "Cloudflare 15-Year Origin SSL",
+        (Ja, "ssl.http-only") => "SSLを使わない（HTTPのみ）",
+        (Zh, "ssl.http-only") => "跳过 SSL（仅 HTTP）",
+        (En, "ssl.http-only") => "Skip SSL (HTTP only)",
         (Ja, "ssl.cloudflare-origin") => "Cloudflare 15年オリジンSSL",
         (Zh, "ssl.cloudflare-origin") => "Cloudflare 15 年源站 SSL",
         (En, "notice.direct-play") => {
@@ -660,9 +663,9 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "tui.core.proxy.detail") => "Select Caddy, Nginx, or OpenLiteSpeed with j/k",
         (Ja, "tui.core.proxy.detail") => "j/k で Caddy、Nginx、OpenLiteSpeed を選択",
         (Zh, "tui.core.proxy.detail") => "使用 j/k 选择 Caddy、Nginx 或 OpenLiteSpeed",
-        (En, "tui.core.ssl.detail") => "Select ACME or Cloudflare 15-Year Origin SSL with j/k",
-        (Ja, "tui.core.ssl.detail") => "j/k で ACME または Cloudflare 15年オリジンSSLを選択",
-        (Zh, "tui.core.ssl.detail") => "使用 j/k 选择 ACME 或 Cloudflare 15 年源站 SSL",
+        (En, "tui.core.ssl.detail") => "Choose one of three TLS modes with j/k",
+        (Ja, "tui.core.ssl.detail") => "j/k で3種類の TLS モードを選択",
+        (Zh, "tui.core.ssl.detail") => "使用 j/k 选择三种 TLS 模式",
         (En, "tui.core.backup.detail") => "Select Backup or Restore with j/k",
         (Ja, "tui.core.backup.detail") => "j/k でバックアップまたは復元を選択",
         (Zh, "tui.core.backup.detail") => "使用 j/k 选择备份或恢复",
@@ -692,6 +695,33 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Ja, "mcp.status_description") => "対応OSとインストール済みアプリを報告します。",
         (Zh, "mcp.status_description") => "报告支持的系统与已安装应用。",
 
+        (En, "proxy.tls.prompt") => "Choose TLS: 1. Let's Encrypt (Auto, 0 API) / 2. Cloudflare Origin Certificate / 3. Skip SSL (HTTP only)",
+        (Ja, "proxy.tls.prompt") => "TLSを選択：1. Let's Encrypt（自動、API不要） / 2. Cloudflare Origin Certificate / 3. SSLをスキップ（HTTPのみ）",
+        (Zh, "proxy.tls.prompt") => "选择 TLS：1. Let's Encrypt（自动，无需 API） / 2. Cloudflare Origin Certificate / 3. 跳过 SSL（仅 HTTP）",
+        (En, "proxy.tls.cert_error") => "The certificate PEM is invalid. Check its exact BEGIN/END markers and base64 body.",
+        (Ja, "proxy.tls.cert_error") => "証明書PEMが無効です。BEGIN/ENDマーカーとBase64本文を確認してください。",
+        (Zh, "proxy.tls.cert_error") => "证书 PEM 无效。请检查 BEGIN/END 标记和 Base64 正文。",
+        (En, "proxy.tls.key_error") => "The private key PEM is invalid. Check its exact BEGIN/END markers and base64 body.",
+        (Ja, "proxy.tls.key_error") => "秘密鍵PEMが無効です。BEGIN/ENDマーカーとBase64本文を確認してください。",
+        (Zh, "proxy.tls.key_error") => "私钥 PEM 无效。请检查 BEGIN/END 标记和 Base64 正文。",
+        (En, "proxy.tls.swapped_error") => "Certificate and private key inputs appear swapped.",
+        (Ja, "proxy.tls.swapped_error") => "証明書と秘密鍵の入力が入れ替わっているようです。",
+        (Zh, "proxy.tls.swapped_error") => "证书和私钥输入似乎放反了。",
+        (En, "proxy.tls.read_error") => "The certificate or key file could not be read. Check the paths.",
+        (Ja, "proxy.tls.read_error") => "証明書または秘密鍵ファイルを読み取れません。パスを確認してください。",
+        (Zh, "proxy.tls.read_error") => "无法读取证书或私钥文件。请检查路径。",
+        (En, "proxy.tls.permissions_error") => "Private key permissions are too broad. Set them to 0600 or stricter.",
+        (Ja, "proxy.tls.permissions_error") => "秘密鍵の権限が広すぎます。0600以下にしてください。",
+        (Zh, "proxy.tls.permissions_error") => "私钥权限过宽。请设置为 0600 或更严格。",
+        (En, "proxy.profile.standard") => "Standard",
+        (Ja, "proxy.profile.standard") => "標準",
+        (Zh, "proxy.profile.standard") => "标准",
+        (En, "proxy.profile.wordpress") => "WordPress Hardened",
+        (Ja, "proxy.profile.wordpress") => "WordPress強化",
+        (Zh, "proxy.profile.wordpress") => "WordPress 加固",
+        (En, "proxy.profile.media") => "Media Streaming",
+        (Ja, "proxy.profile.media") => "メディアストリーミング",
+        (Zh, "proxy.profile.media") => "媒体流播放",
         (_, _) => "Unavailable",
     }
 }
@@ -700,6 +730,27 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
 mod tests {
     use super::*;
     use tuxup_catalog::builtin;
+
+    #[test]
+    fn proxy_keys_have_complete_locale_parity() {
+        for key in [
+            "proxy.tls.prompt",
+            "proxy.tls.cert_error",
+            "proxy.tls.key_error",
+            "proxy.tls.swapped_error",
+            "proxy.tls.read_error",
+            "proxy.tls.permissions_error",
+            "proxy.profile.standard",
+            "proxy.profile.wordpress",
+            "proxy.profile.media",
+        ] {
+            let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
+            assert!(values
+                .iter()
+                .all(|value| *value != "Unavailable" && !value.contains("???")));
+            assert!(values[0] != values[1] && values[0] != values[2]);
+        }
+    }
 
     #[test]
     fn unknown_key_fallback_is_language_neutral() {
