@@ -18,8 +18,8 @@ use tuxup_core::{
     apply, build_backup_plan, build_docker_install_plan, build_harden_plan,
     build_proxy_engine_plan_with_installed, build_restore_plan, preview, rollback, ApplyStatus,
     BackupConfig, ChangePreview, DockerConfig, ExecutionGate, HardenConfig, LocalExecutor,
-    MockExecutor, ProxyEngine, ProxyEngineConfig, SslMode, StateFile, StateLock, StepReversibility,
-    SystemExecutor,
+    MockExecutor, ProxyEngine, ProxyEngineConfig, ProxyProfile, SslMode, StateFile, StateLock,
+    StepReversibility, SystemExecutor,
 };
 use tuxup_i18n::{visible_apps, I18n, Lang};
 
@@ -60,6 +60,7 @@ struct TuiApp<'a> {
     fit_warning: Option<String>,
     deployment_option: Option<String>,
     multisite_enabled: bool,
+    media_streaming_profile: bool,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
     host_os: String,
@@ -112,6 +113,7 @@ impl<'a> TuiApp<'a> {
             fit_warning: None,
             deployment_option: None,
             multisite_enabled: false,
+            media_streaming_profile: false,
             uninstall_selected: false,
             os_override: None,
             host_os: tuxup_core::detect_current()
@@ -354,6 +356,15 @@ impl<'a> TuiApp<'a> {
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
+            KeyCode::Char('m')
+                if self.current_app().is_none()
+                    && (self.category_index == self.catalog.categories.len() + 2
+                        || self.category_index == self.catalog.categories.len() + 3) =>
+            {
+                self.media_streaming_profile = !self.media_streaming_profile;
+                self.cached_preview = None;
+                self.workflow = Workflow::Browse;
+            }
             KeyCode::Char('u') if self.current_app().is_some() => {
                 self.uninstall_selected = !self.uninstall_selected;
                 self.cached_preview = None;
@@ -531,6 +542,11 @@ impl<'a> TuiApp<'a> {
                         domain: Some("site.example.invalid".to_string()),
                         email: Some("operator@example.invalid".to_string()),
                         upstream: Some("localhost:8080".to_string()),
+                        profile: if self.media_streaming_profile {
+                            ProxyProfile::MediaStreaming
+                        } else {
+                            ProxyProfile::Standard
+                        },
                         ..ProxyEngineConfig::default()
                     },
                     None,
@@ -556,6 +572,11 @@ impl<'a> TuiApp<'a> {
                         domain: Some("site.example.invalid".to_string()),
                         email: Some("operator@example.invalid".to_string()),
                         upstream: Some("localhost:8080".to_string()),
+                        profile: if self.media_streaming_profile {
+                            ProxyProfile::MediaStreaming
+                        } else {
+                            ProxyProfile::Standard
+                        },
                         ..ProxyEngineConfig::default()
                     },
                     None,
@@ -1003,6 +1024,12 @@ impl<'a> TuiApp<'a> {
             if self.workflow == Workflow::Confirm {
                 lines.push(Line::from(self.i18n.t("tui.confirm_actions")));
             }
+            if view == 2 || view == 3 {
+                lines.push(Line::from(self.i18n.t("proxy.profile.media_toggle")));
+                if self.media_streaming_profile {
+                    lines.push(Line::from(self.i18n.t("proxy.profile.media")));
+                }
+            }
             if view == 2 {
                 let engine = ["proxy.caddy", "proxy.nginx", "proxy.ols"][self.app_index % 3];
                 lines.push(Line::from(format!(
@@ -1141,7 +1168,12 @@ impl<'a> TuiApp<'a> {
                     .join(", ")
             )));
         }
-        if let Some(note) = &app.ram_note {
+        if app.id == "jellyfin" {
+            lines.push(Line::from(Span::styled(
+                self.i18n.t("jellyfin.direct_play_warning"),
+                Style::default().fg(Color::Yellow),
+            )));
+        } else if let Some(note) = &app.ram_note {
             lines.push(Line::from(Span::styled(
                 note.clone(),
                 Style::default().fg(Color::Yellow),
@@ -1768,6 +1800,49 @@ mod tests {
             _ => false,
         }));
         assert!(render(&app).contains("maintenance effort"));
+    }
+
+    #[test]
+    fn media_streaming_profile_toggles_in_proxy_wizard() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        app.category_index = catalog.categories.len() + 2;
+        app.app_index = 1;
+        let standard = app.selected_plan().unwrap();
+        assert!(!standard.steps.iter().any(|step| match &step.action {
+            tuxup_core::Action::WriteFile { contents, .. } =>
+                contents.contains("proxy_buffering off"),
+            _ => false,
+        }));
+        app.handle_key(KeyCode::Char('m'));
+        let media = app.selected_plan().unwrap();
+        assert!(media.steps.iter().any(|step| match &step.action {
+            tuxup_core::Action::WriteFile { contents, .. } =>
+                contents.contains("proxy_buffering off"),
+            _ => false,
+        }));
+        assert_eq!(
+            app.i18n.t("proxy.profile.media_toggle"),
+            "Press m to toggle the media streaming profile."
+        );
+    }
+
+    #[test]
+    fn jellyfin_preview_shows_direct_play_memory_warning() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        select_app(&mut app, "jellyfin");
+        let plan = app.selected_plan().unwrap();
+        assert!(plan
+            .steps
+            .iter()
+            .any(|step| step.id == "jellyfin-direct-play-system-config"));
+        let text = render(&app);
+        assert!(text.contains("Direct play usually needs"));
+        assert!(app
+            .i18n
+            .t("jellyfin.direct_play_warning")
+            .contains("512 MiB container cap"));
     }
 
     #[test]

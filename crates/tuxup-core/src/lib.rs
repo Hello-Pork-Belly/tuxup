@@ -25,6 +25,7 @@ pub mod doctor;
 pub mod error;
 pub mod executor;
 pub mod harden;
+pub mod jellyfin;
 pub mod os;
 pub mod plan;
 pub mod preflight;
@@ -43,6 +44,11 @@ pub use docker::{build_docker_install_plan, build_docker_uninstall_plan, DockerC
 pub use error::{CoreError, ExecutorError};
 pub use executor::{LocalExecutor, MockExecutor, SystemExecutor};
 pub use harden::{build_harden_plan, HardenConfig};
+pub use jellyfin::{
+    build_jellyfin_preset_plan, render_compose_service as render_jellyfin_compose_service,
+    render_network_config as render_jellyfin_network_config,
+    render_system_config as render_jellyfin_system_config, JELLYFIN_MEMORY_LIMIT_MIB,
+};
 pub use os::{detect_current, ExecutionGate, OsInfo, SupportedOs};
 pub use plan::{ChangePreview, Plan, StepPreview};
 pub use proxy::{build_proxy_remove_plan, build_proxy_site_plan, ProxySiteConfig};

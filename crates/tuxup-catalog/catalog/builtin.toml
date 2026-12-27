@@ -207,16 +207,16 @@ image = "filebrowser/filebrowser:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8081/health", interval_seconds = 30 }
 uninstall = ["docker rm -f filebrowser", "rm -rf /var/lib/tuxup/filebrowser"]
 
-# Optional media server entry. Hardware transcoding is disabled by default so
-# it fits a 2 GiB CPU-only VPS baseline.
+# Optional media server entry. Direct play is the low-memory default; software
+# transcoding requires substantially more memory.
 [[apps]]
 id = "jellyfin"
 name = "Jellyfin"
 description = "Self-hosted media server. Optional; hardware transcoding is disabled by default."
 category = "self-hosting"
-ram_mib = 1024
+ram_mib = 512
 min_disk_mib = 8192
-ram_note = "Direct Play recommended; avoid default software transcoding, which can require substantially more memory."
+ram_note = "Direct Play typically uses about 150–300 MiB. Software transcoding or real-time subtitle extraction can exceed this 512 MiB container cap and cause an OOM restart; use a larger host and raise the cap before enabling either."
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
 ports = [8096]
 volumes = ["/var/lib/tuxup/jellyfin/config:/config", "/var/lib/tuxup/jellyfin/cache:/cache"]

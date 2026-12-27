@@ -734,6 +734,9 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "proxy.profile.media") => "Media Streaming",
         (Ja, "proxy.profile.media") => "メディアストリーミング",
         (Zh, "proxy.profile.media") => "媒体流播放",
+        (En, "proxy.profile.media_toggle") => "Press m to toggle the media streaming profile.",
+        (Ja, "proxy.profile.media_toggle") => "mキーでメディアストリーミングプロファイルを切り替えます。",
+        (Zh, "proxy.profile.media_toggle") => "按 m 切换媒体流播放配置。",
         (En, "wp.multisite_hint") => "Multisite is off by default. Enable it explicitly only if you accept the extra maintenance effort.",
         (Ja, "wp.multisite_hint") => "マルチサイトは既定でオフです。追加のメンテナンスを受け入れる場合のみ明示的に有効化してください。",
         (Zh, "wp.multisite_hint") => "多站点默认关闭。仅在接受额外维护负担时才显式启用。",
@@ -746,6 +749,9 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "wp.backup_retention") => "Local backups roll over after 7 days; no backup plugin required.",
         (Ja, "wp.backup_retention") => "ローカルバックアップは7日でローテーションします。バックアッププラグインは不要です。",
         (Zh, "wp.backup_retention") => "本地备份每 7 天滚动保留；无需备份插件。",
+        (En, "jellyfin.direct_play_warning") => "Direct play usually needs 150–300 MiB. Software transcoding or real-time subtitle extraction can exceed the 512 MiB container cap and cause an OOM restart; increase memory before enabling them.",
+        (Ja, "jellyfin.direct_play_warning") => "ダイレクト再生は通常150～300 MiBを使用します。ソフトウェア変換や字幕のリアルタイム抽出は512 MiBのコンテナ上限を超えてOOM再起動を招くことがあります。有効にする前にメモリを増やしてください。",
+        (Zh, "jellyfin.direct_play_warning") => "直连播放通常需要150–300 MiB。软件转码或实时字幕提取可能超过512 MiB容器上限并导致OOM重启；启用前请增加内存。",
         (_, _) => "Unavailable",
     }
 }
@@ -771,11 +777,13 @@ mod tests {
             "proxy.profile.standard",
             "proxy.profile.wordpress",
             "proxy.profile.media",
+            "proxy.profile.media_toggle",
             "ssl.http-only",
             "wp.multisite_hint",
             "wp.mailer_prompt",
             "wp.turnstile_prompt",
             "wp.backup_retention",
+            "jellyfin.direct_play_warning",
         ] {
             let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
             assert!(values
