@@ -70,7 +70,7 @@ uninstall = ["docker rm -f cloudflared", "rm -rf /var/lib/tuxup/cloudflared"]
 [[apps]]
 id = "wordpress"
 name = "WordPress"
-description = "Self-hosted publishing platform with a MariaDB backend."
+description = "Zero-bloat preset: self-hosted publishing with MariaDB and Redis, server-layer security and FastCGI caching, no required plugins."
 category = "web"
 ram_mib = 512
 min_disk_mib = 4096

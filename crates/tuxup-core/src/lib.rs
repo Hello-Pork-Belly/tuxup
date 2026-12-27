@@ -33,6 +33,7 @@ pub mod proxy_engine;
 pub mod self_update;
 pub mod state;
 pub mod transaction;
+pub mod wordpress;
 
 pub use action::{
     Action, IdempotencyCheck, Step, StepReversibility, VerifyRetry, VERIFY_RETRY_MAX_ATTEMPTS,
@@ -55,4 +56,9 @@ pub use state::{InstalledApp, StateFile, StateLock};
 pub use transaction::{
     apply, preview, rollback, verify, ApplyReport, ApplyStatus, RollbackReport, RollbackStatus,
     StepFailure, VerifyCheck, VerifyReport,
+};
+pub use wordpress::{
+    mu_plugin_templates, render_compose_services, render_cron_line, render_systemd_service,
+    render_systemd_timer, render_wp_config_defines, wordpress_backup_config, WordPressConfig,
+    WordPressPostConfig, MU_PLUGIN_DIR, WORDPRESS_BACKUP_RETENTION_DAYS, WP_CONFIG_MODE,
 };
