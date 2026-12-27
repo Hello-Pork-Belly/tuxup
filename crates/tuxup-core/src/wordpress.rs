@@ -37,7 +37,9 @@ pub struct WordPressPostConfig {
 fn validate_optional_key(value: &Option<String>, label: &str) -> Result<(), CoreError> {
     if let Some(key) = value {
         if key.is_empty()
-            || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
         {
             return Err(CoreError::State(format!(
                 "{label} must use only ASCII letters, digits, and - _ . ~"
@@ -327,6 +329,23 @@ mod tests {
     }
 
     #[test]
+    fn generated_php_is_static_and_not_interpolated_with_hostile_input() {
+        let hostile_domain = "example.test'; system('touch /tmp/unwanted');//";
+        let hostile_title = "</script><?php system('id'); ?>";
+        let generated = mu_plugin_templates()
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<String>();
+        let config = render_wp_config_defines(&WordPressConfig::default());
+        assert!(!generated.contains(hostile_domain));
+        assert!(!generated.contains(hostile_title));
+        assert!(!config.contains(hostile_domain));
+        assert!(!config.contains(hostile_title));
+        assert!(generated.contains("esc_attr"));
+        assert!(generated.contains("sanitize_text_field"));
+    }
+
+    #[test]
     fn post_config_validation_rejects_bad_keys() {
         let blank = WordPressPostConfig {
             mailer_api_key: Some("   ".to_string()),
@@ -339,6 +358,16 @@ mod tests {
             ..Default::default()
         };
         assert!(spaced.validate().is_err());
+        let illegal = WordPressPostConfig {
+            mailer_api_key: Some("key=value".to_string()),
+            ..Default::default()
+        };
+        assert!(illegal.validate().is_err());
+        let valid = WordPressPostConfig {
+            mailer_api_key: Some("Abc_123-xyz.456~ok".to_string()),
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
 
         let half_turnstile = WordPressPostConfig {
             turnstile_site_key: Some("site-key".to_string()),

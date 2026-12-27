@@ -174,10 +174,10 @@ enum Commands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum WpAction {
-    ///supply or update the optional mailer API key after installation
+    /// Supply or update the optional mailer API key after installation
     #[command(name = "configure-mailer")]
     Mailer {
-        ///Mailer API key (validated; rendered as configuration)
+        /// Mailer API key (validated; rendered as configuration)
         #[arg(long)]
         api_key: Option<String>,
         /// Show the rendered configuration without writing anything
@@ -187,7 +187,7 @@ enum WpAction {
     /// Supply or update the optional Turnstile keys after installation
     #[command(name = "configure-turnstile")]
     Turnstile {
-        ///Turnstile site key
+        /// Turnstile site key
         #[arg(long)]
         site_key: Option<String>,
         /// Turnstile secret key
