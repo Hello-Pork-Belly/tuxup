@@ -93,10 +93,11 @@ category = "self-hosting"
 ram_mib = 256
 min_disk_mib = 2048
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
-ports = ["8222:80"]
+ports = ["127.0.0.1:8222:80"]
 volumes = ["/var/lib/tuxup/vaultwarden:/data"]
 dependencies = ["docker"]
 image = "vaultwarden/server:latest"
+features = ["HTTPS-only loopback binding", "Signups disabled by default", "WebSocket support enabled", "Seven-day local SQLite backup"]
 healthcheck = { command = "curl -fsS http://127.0.0.1:8222/alive", interval_seconds = 30 }
 uninstall = ["docker rm -f vaultwarden", "rm -rf /var/lib/tuxup/vaultwarden"]
 
@@ -108,10 +109,11 @@ category = "ops"
 ram_mib = 256
 min_disk_mib = 2048
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
-ports = [3001]
+ports = ["127.0.0.1:3001:3001"]
 volumes = ["/var/lib/tuxup/uptime-kuma:/app/data"]
 dependencies = ["docker"]
 image = "louislam/uptime-kuma:1"
+features = ["WebSocket-friendly reverse proxy", "Dual-SSL wizard compatible"]
 healthcheck = { command = "curl -fsS http://127.0.0.1:3001/", interval_seconds = 30 }
 uninstall = ["docker rm -f uptime-kuma", "rm -rf /var/lib/tuxup/uptime-kuma"]
 
@@ -275,6 +277,23 @@ healthcheck = { command = "curl -fsS http://127.0.0.1:8091/", interval_seconds =
 uninstall = ["docker rm -f halo", "rm -rf /var/lib/tuxup/halo"]
 
 [[apps]]
+id = "umami"
+name = "Umami"
+description = "Privacy-friendly web analytics with a bounded PostgreSQL service."
+category = "web"
+ram_mib = 512
+min_disk_mib = 2048
+volume_owner = "70:70"
+features = ["PostgreSQL 16", "Random private application secret", "Loopback-only web binding"]
+supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
+ports = ["127.0.0.1:3002:3000"]
+volumes = ["/var/lib/tuxup/umami/postgres:/var/lib/postgresql/data"]
+dependencies = ["docker"]
+image = "ghcr.io/umami-software/umami:postgresql-latest"
+healthcheck = { command = "curl -fsS http://127.0.0.1:3002/", interval_seconds = 30 }
+uninstall = ["docker compose -f /opt/tuxup/apps/umami/docker-compose.yml down", "rm -rf /var/lib/tuxup/umami"]
+
+[[apps]]
 id = "ghost"
 name = "Ghost"
 description = "Publishing platform for creating and managing blogs and newsletters."
@@ -282,10 +301,11 @@ category = "web"
 ram_mib = 512
 min_disk_mib = 4096
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
-ports = [2368]
+ports = ["127.0.0.1:2368:2368"]
 volumes = ["/var/lib/tuxup/ghost:/var/lib/ghost/content"]
 dependencies = ["docker"]
 image = "ghost:latest"
+features = ["SQLite default", "Optional external database", "Optional transactional mail configuration"]
 healthcheck = { command = "curl -fsS http://127.0.0.1:2368/", interval_seconds = 60 }
 uninstall = ["docker rm -f ghost", "rm -rf /var/lib/tuxup/ghost"]
 

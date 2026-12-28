@@ -1181,6 +1181,20 @@ impl<'a> TuiApp<'a> {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(app.description.clone()));
+        let preset_hint = match app.id.as_str() {
+            "vaultwarden" => Some("preset.vaultwarden_hint"),
+            "uptime-kuma" => Some("preset.uptime_kuma_hint"),
+            "ghost" => Some("preset.ghost_hint"),
+            "umami" => Some("preset.umami_hint"),
+            _ => None,
+        };
+        if let Some(key) = preset_hint {
+            lines.push(Line::from(Span::styled(
+                self.i18n.t(key),
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(self.i18n.t("preset.loopback_warning")));
+        }
         if !app.deployment_options.is_empty() {
             lines.push(Line::from(format!(
                 "{}: {}",
