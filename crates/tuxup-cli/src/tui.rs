@@ -60,6 +60,7 @@ struct TuiApp<'a> {
     fit_warning: Option<String>,
     deployment_option: Option<String>,
     multisite_enabled: bool,
+    enable_machine_learning: bool,
     media_streaming_profile: bool,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
@@ -113,6 +114,7 @@ impl<'a> TuiApp<'a> {
             fit_warning: None,
             deployment_option: None,
             multisite_enabled: false,
+            enable_machine_learning: false,
             media_streaming_profile: false,
             uninstall_selected: false,
             os_override: None,
@@ -356,6 +358,11 @@ impl<'a> TuiApp<'a> {
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
+            KeyCode::Char('e') if self.current_app().is_some_and(|app| app.id == "immich") => {
+                self.enable_machine_learning = !self.enable_machine_learning;
+                self.cached_preview = None;
+                self.workflow = Workflow::Browse;
+            }
             KeyCode::Char('m')
                 if self.current_app().is_none()
                     && (self.category_index == self.catalog.categories.len() + 2
@@ -495,10 +502,18 @@ impl<'a> TuiApp<'a> {
                 return uninstall_plan_for(self.catalog, &app.id)
                     .map_err(|error| error.to_string());
             }
+            let env_overrides = if app.id == "immich" {
+                vec![(
+                    "enable_machine_learning".to_string(),
+                    self.enable_machine_learning.to_string(),
+                )]
+            } else {
+                Vec::new()
+            };
             let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
                 app,
                 &[],
-                &[],
+                &env_overrides,
                 None,
                 self.deployment_option.as_deref(),
                 &tuxup_core::WordPressConfig {
@@ -1203,6 +1218,16 @@ impl<'a> TuiApp<'a> {
                 app.deployment_options.join(" · ")
             )));
         }
+        if app.id == "immich" {
+            lines.push(Line::from(
+                "Press e to toggle machine learning (default off; recommended with 6–8 GiB+ RAM).",
+            ));
+            lines.push(Line::from(if self.enable_machine_learning {
+                "Machine learning: enabled"
+            } else {
+                "Machine learning: disabled"
+            }));
+        }
         if app.id == "wordpress" {
             lines.push(Line::from(
                 "Press m to toggle optional multisite (default off).",
@@ -1815,6 +1840,44 @@ mod tests {
             _ => false,
         }));
         assert!(render(&app).contains("maintenance effort"));
+    }
+
+    #[test]
+    fn immich_machine_learning_toggle_updates_dry_run_plan() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        select_app(&mut app, "immich");
+        let disabled = app.selected_plan().unwrap();
+        let disabled_text = disabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                tuxup_core::Action::WriteFile { contents, .. }
+                    if contents.contains("immich-machine-learning") =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(disabled_text.contains("profiles: [machine-learning]"));
+        app.handle_key(KeyCode::Char('e'));
+        let enabled = app.selected_plan().unwrap();
+        let enabled_text = enabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                tuxup_core::Action::WriteFile { contents, .. }
+                    if contents.contains("immich-machine-learning") =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(!enabled_text.contains("profiles: [machine-learning]"));
+        assert!(enabled_text.contains("IMMICH_MACHINE_LEARNING_ENABLED: 'true'"));
+        assert!(render(&app).contains("Machine learning: enabled"));
     }
 
     #[test]
