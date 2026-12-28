@@ -1888,7 +1888,7 @@ mod tests {
             })
             .unwrap();
         assert!(!enabled_text.contains("profiles: [machine-learning]"));
-        assert!(enabled_text.contains("IMMICH_MACHINE_LEARNING_ENABLED: 'true'"));
+        assert!(enabled_text.contains("image: ghcr.io/immich-app/immich-machine-learning:release"));
         assert!(render(&app).contains("Machine learning: enabled"));
     }
 
