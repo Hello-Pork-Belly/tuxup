@@ -719,7 +719,8 @@ mod tests {
         assert!(ids.contains(&"tailscale"));
         assert!(ids.contains(&"navidrome"));
         assert!(ids.contains(&"filebrowser"));
-        assert!(!ids.contains(&"immich"));
+        assert!(ids.contains(&"immich"));
+        assert!(ids.contains(&"adguard-home"));
         assert_eq!(payload["categories"].as_array().unwrap().len(), 4);
         assert!(
             apps.iter().find(|app| app["id"] == "cloudflared").unwrap()["guide_url"].is_string()
