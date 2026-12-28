@@ -288,7 +288,7 @@ pub fn build_adguard_dnsstub_plan() -> Plan {
     let path = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf";
     let backup = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf.tuxup-backup";
     let resolver_backup = "/etc/resolv.conf.tuxup-backup";
-    let check_and_write = "set -eu; path=$1; backup=$2; resolver_backup=$3; command -v ss >/dev/null 2>&1 || { echo 'ss is required for a safe port-53 check' >&2; exit 1; }; listeners=$(ss -H -lntup 'sport = :53'); if [ -e \"$backup\" ] || [ -e \"$resolver_backup\" ]; then echo 'a prior DNS rollback marker exists; resolve it before retrying' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! printf '%s\\n' \"$listeners\" | grep -Eq 'systemd-resolve|systemd-resolved'; then echo 'port 53 is occupied by another service; refusing to change host DNS' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! readlink /etc/resolv.conf | grep -q 'stub-resolv.conf'; then echo '/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; if [ -n \"$listeners\" ] && [ ! -e \"$resolver_backup\" ]; then cp -a /etc/resolv.conf \"$resolver_backup\"; ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi; systemctl restart systemd-resolved";
+    let check_and_write = "set -eu; path=$1; backup=$2; resolver_backup=$3; command -v ss >/dev/null 2>&1 || { echo 'ss is required for a safe port-53 check' >&2; exit 1; }; listeners=$(ss -H -lntup 'sport = :53'); if [ -e \"$backup\" ] || [ -e \"$resolver_backup\" ]; then echo 'a prior DNS rollback marker exists; resolve it before retrying' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! printf '%s\\n' \"$listeners\" | grep -Eq 'systemd-resolve|systemd-resolved'; then echo 'port 53 is occupied by another service; refusing to change host DNS' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! { readlink /etc/resolv.conf 2>/dev/null || true; } | grep -q 'stub-resolv.conf'; then echo '/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; if [ -n \"$listeners\" ] && [ ! -e \"$resolver_backup\" ]; then cp -a /etc/resolv.conf \"$resolver_backup\"; ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi; systemctl restart systemd-resolved";
     let rollback = "set -eu; path=$1; backup=$2; resolver_backup=$3; if [ -e \"$backup\" ]; then mv \"$backup\" \"$path\"; else rm -f \"$path\"; fi; if [ -e \"$resolver_backup\" ]; then rm -f /etc/resolv.conf; mv \"$resolver_backup\" /etc/resolv.conf; fi; systemctl restart systemd-resolved";
     Plan::new(
         "adguard-home-dns",
@@ -440,7 +440,7 @@ pub fn build_compose_plan_with_wordpress_config(
     let mut compose = if custom_immich_stack {
         "services:\n  immich-server:\n    image: ghcr.io/immich-app/immich-server:release\n    container_name: immich-server\n    restart: unless-stopped\n    mem_limit: 2048m\n    depends_on:\n      - redis\n      - database\n    ports:\n      - \"127.0.0.1:2283:2283\"\n    environment:\n      DB_HOSTNAME: database\n      DB_USERNAME: ${DB_USERNAME:-postgres}\n      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}\n      REDIS_HOSTNAME: redis\n    volumes:\n      - /var/lib/tuxup/immich/upload:/usr/src/app/upload\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  redis:\n    image: redis:7-alpine\n    container_name: immich-redis\n    restart: unless-stopped\n    mem_limit: 256m\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  immich-machine-learning:\n    image: ghcr.io/immich-app/immich-machine-learning:release\n    container_name: immich-machine-learning\n    restart: unless-stopped\n    mem_limit: 1024m\n    profiles: [machine-learning]\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  database:\n    image: tensorchord/pgvecto-rs:pg14-v0.2.0\n    container_name: immich-database\n    restart: unless-stopped\n    mem_limit: 1024m\n    environment:\n      POSTGRES_USER: ${DB_USERNAME:-postgres}\n      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      POSTGRES_DB: ${DB_DATABASE_NAME:-immich}\n    volumes:\n      - /var/lib/tuxup/immich/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n".to_string()
     } else if custom_adguard_stack {
-        "services:\n  adguard-home:\n    image: adguard/adguardhome:latest\n    container_name: adguard-home\n    restart: unless-stopped\n    mem_limit: 128m\n    memswap_limit: 128m\n    ports:\n      - \"127.0.0.1:3003:3000\"\n      - \"127.0.0.1:3004:443\"\n    volumes:\n      - /var/lib/tuxup/adguard-home/work:/opt/adguardhome/work\n      - /var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf\n    labels:\n      managed-by: tuxup\n      tuxup.app: adguard-home\n".to_string()
+        "services:\n  adguard-home:\n    image: adguard/adguardhome:latest\n    container_name: adguard-home\n    restart: unless-stopped\n    mem_limit: 128m\n    memswap_limit: 128m\n    ports:\n      - \"127.0.0.1:3003:3000\"\n      - \"127.0.0.1:3004:80\"\n    volumes:\n      - /var/lib/tuxup/adguard-home/work:/opt/adguardhome/work\n      - /var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf\n    labels:\n      managed-by: tuxup\n      tuxup.app: adguard-home\n".to_string()
     } else if custom_umami_stack {
         "services:\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    container_name: umami\n    restart: unless-stopped\n    mem_limit: 256m\n    depends_on:\n      db:\n        condition: service_healthy\n    environment:\n      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami\n      APP_SECRET: ${APP_SECRET}\n    ports:\n      - \"127.0.0.1:3002:3000\"\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n  db:\n    image: postgres:16-alpine\n    container_name: umami-db\n    restart: unless-stopped\n    mem_limit: 256m\n    environment:\n      POSTGRES_DB: umami\n      POSTGRES_USER: umami\n      POSTGRES_PASSWORD: ${DB_PASSWORD}\n      POSTGRES_INITDB_ARGS: --data-checksums\n    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=4MB -c maintenance_work_mem=32MB\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U umami -d umami\"]\n      interval: 10s\n      timeout: 5s\n      retries: 5\n    volumes:\n      - /var/lib/tuxup/umami/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n".to_string()
     } else if custom_wordpress_stack {
@@ -456,12 +456,13 @@ pub fn build_compose_plan_with_wordpress_config(
         && !custom_immich_stack
         && !custom_adguard_stack
     {
-        compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
+        let container_ram_mib = if app.id == "halo" { 1536 } else { app.ram_mib };
+        compose.push_str(&format!("    mem_limit: {container_ram_mib}m\n"));
         if matches!(
             app.id.as_str(),
             "vaultwarden" | "uptime-kuma" | "ghost" | "n8n" | "halo"
         ) {
-            compose.push_str(&format!("    memswap_limit: {}m\n", app.ram_mib));
+            compose.push_str(&format!("    memswap_limit: {container_ram_mib}m\n"));
         }
     }
     if !custom_wordpress_stack
@@ -964,6 +965,7 @@ mod m2_tests {
         };
         let adguard = compose("adguard-home");
         assert!(adguard.contains("127.0.0.1:3003:3000"));
+        assert!(adguard.contains("127.0.0.1:3004:80"));
         assert!(adguard.contains("mem_limit: 128m"));
         assert!(!adguard.contains("53:53"));
         assert!(!adguard.contains("53/udp"));
@@ -975,8 +977,8 @@ mod m2_tests {
         assert!(n8n.contains("WEBHOOK_URL:"));
         assert!(n8n.contains("GENERIC_TIMEZONE:"));
         let halo = compose("halo");
-        assert!(halo.contains("mem_limit: 4096m"));
-        assert!(halo.contains("memswap_limit: 4096m"));
+        assert!(halo.contains("mem_limit: 1536m"));
+        assert!(halo.contains("memswap_limit: 1536m"));
         assert!(halo.contains("JVM_OPTS:") && halo.contains("-Xms256m -Xmx1024m"));
         assert!(halo.contains("127.0.0.1:8091:8090"));
         let immich_plan = build_compose_plan(catalog.app("immich").unwrap(), &[], None).unwrap();
@@ -1045,7 +1047,10 @@ mod m2_tests {
         let command = &args[1];
         assert!(command.contains("ss -H -lntup 'sport = :53'"));
         assert!(command.contains("command -v ss"));
-        assert!(!command.contains("|| true"));
+        assert!(command.contains("readlink /etc/resolv.conf 2>/dev/null || true"));
+        assert!(command.contains(
+            "/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change"
+        ));
         assert!(command.contains("port 53 is occupied by another service; refusing"));
         assert!(command.contains("if [ ! -e"));
         assert!(command.contains("DNSStubListener=no"));
