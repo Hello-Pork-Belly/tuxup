@@ -10,8 +10,8 @@ pub use error::CatalogError;
 pub use plans::{
     build_compose_plan, build_compose_plan_with_deployment_option,
     build_compose_plan_with_installed, build_compose_plan_with_media_proxy,
-    build_compose_plan_with_wordpress_config, build_plan, build_uninstall_plan, plan_for,
-    uninstall_plan_for, validate_app_deployment,
+    build_compose_plan_with_proxy_profile, build_compose_plan_with_wordpress_config, build_plan,
+    build_uninstall_plan, plan_for, uninstall_plan_for, validate_app_deployment,
 };
 pub use schema::{
     App, Catalog, Category, Healthcheck, InstallMode, PortMapping, PortProtocol, UninstallEntry,
@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn builtins_are_docker_only_until_safe_host_lifecycle_is_declared() {
         let catalog = builtin();
-        assert_eq!(catalog.apps.len(), 22);
+        assert_eq!(catalog.apps.len(), 23);
         for app in &catalog.apps {
             assert_eq!(app.install_modes, vec![InstallMode::Docker], "{}", app.id);
             assert_eq!(app.default_mode, InstallMode::Docker, "{}", app.id);
@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn every_builtin_app_declares_all_supported_os_releases() {
         let catalog = builtin();
-        assert_eq!(catalog.apps.len(), 22);
+        assert_eq!(catalog.apps.len(), 23);
         for app in &catalog.apps {
             for os in ["debian-12", "ubuntu-22.04", "ubuntu-24.04"] {
                 assert!(
@@ -381,7 +381,11 @@ mod tests {
         let catalog = builtin();
         let expected = [
             ("wordpress", PortMapping::new(8080, 80), "8080:80"),
-            ("vaultwarden", PortMapping::new(8222, 80), "8222:80"),
+            (
+                "vaultwarden",
+                PortMapping::new_with_host_ip(8222, 80, "127.0.0.1"),
+                "127.0.0.1:8222:80",
+            ),
             ("dozzle", PortMapping::new(9999, 8080), "9999:8080"),
             ("filebrowser", PortMapping::new(8081, 80), "8081:80"),
             (
@@ -453,7 +457,10 @@ mod tests {
                     &step.action,
                     Action::RemoveManagedContainer { name, app_id }
                         if name == &app.id && app_id == &app.id
-                ) {
+                ) || (app.id == "umami"
+                    && matches!(&step.action, Action::Command { program, args, .. }
+                        if program == "docker" && args == &["compose", "-f", "/opt/tuxup/apps/umami/docker-compose.yml", "down"]))
+                {
                     assert_eq!(step.sudo, app.sudo);
                     saw_managed_remove = true;
                 }

@@ -53,11 +53,12 @@ impl fmt::Display for PortProtocol {
 /// `"host:container"` strings, optional `/tcp` or `/udp` suffixes, and compact
 /// single-port protocol strings such as `"41641/udp"`. Serialization keeps the
 /// compact form when both port numbers match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMapping {
     pub host: u16,
     pub container: u16,
     pub protocol: PortProtocol,
+    pub host_ip: Option<String>,
 }
 
 impl PortMapping {
@@ -70,15 +71,30 @@ impl PortMapping {
             host,
             container,
             protocol,
+            host_ip: None,
+        }
+    }
+
+    pub fn new_with_host_ip(host: u16, container: u16, host_ip: &str) -> Self {
+        Self {
+            host,
+            container,
+            protocol: PortProtocol::Tcp,
+            host_ip: Some(host_ip.to_string()),
         }
     }
 }
 
 impl fmt::Display for PortMapping {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let host_ip = self
+            .host_ip
+            .as_deref()
+            .map(|ip| format!("{ip}:"))
+            .unwrap_or_default();
         match self.protocol {
-            PortProtocol::Tcp => write!(f, "{}:{}", self.host, self.container),
-            PortProtocol::Udp => write!(f, "{}:{}/udp", self.host, self.container),
+            PortProtocol::Tcp => write!(f, "{host_ip}{}:{}", self.host, self.container),
+            PortProtocol::Udp => write!(f, "{host_ip}{}:{}/udp", self.host, self.container),
         }
     }
 }
@@ -88,11 +104,16 @@ impl Serialize for PortMapping {
     where
         S: Serializer,
     {
-        match (self.host == self.container, self.protocol) {
-            (true, PortProtocol::Tcp) => serializer.serialize_u16(self.host),
-            (true, PortProtocol::Udp) => serializer.serialize_str(&format!("{}/udp", self.host)),
-            (false, PortProtocol::Tcp) => serializer.serialize_str(&self.to_string()),
-            (false, PortProtocol::Udp) => serializer.serialize_str(&self.to_string()),
+        match (
+            self.host_ip.is_none(),
+            self.host == self.container,
+            self.protocol,
+        ) {
+            (true, true, PortProtocol::Tcp) => serializer.serialize_u16(self.host),
+            (true, true, PortProtocol::Udp) => {
+                serializer.serialize_str(&format!("{}/udp", self.host))
+            }
+            _ => serializer.serialize_str(&self.to_string()),
         }
     }
 }
@@ -156,16 +177,27 @@ impl<'de> Deserialize<'de> for PortMapping {
                     None => (value, PortProtocol::Tcp, false),
                 };
 
-                let (host, container) = match port_part.split_once(':') {
+                let (host_ip, host, container) = match port_part.split_once(':') {
+                    Some((first, remainder)) if first.parse::<u16>().is_err() => {
+                        let (host, container) = remainder.split_once(':').ok_or_else(|| {
+                            E::custom(format!("invalid host IP port mapping `{value}`"))
+                        })?;
+                        if container.contains(':') {
+                            return Err(E::custom(format!(
+                                "port `{value}` has too many separators"
+                            )));
+                        }
+                        (Some(first.to_string()), host, container)
+                    }
                     Some((host, container)) => {
                         if container.contains(':') {
                             return Err(E::custom(format!(
                                 "port `{value}` must contain at most one `:`"
                             )));
                         }
-                        (host, container)
+                        (None, host, container)
                     }
-                    None if has_protocol => (port_part, port_part),
+                    None if has_protocol => (None, port_part, port_part),
                     None => {
                         return Err(E::custom(format!(
                             "port `{value}` must use host:container form or a /tcp or /udp suffix"
@@ -183,7 +215,14 @@ impl<'de> Deserialize<'de> for PortMapping {
                 let container = container
                     .parse::<u16>()
                     .map_err(|_| E::custom(format!("invalid container port in `{value}`")))?;
-                Ok(PortMapping::new_with_protocol(host, container, protocol))
+                let mut mapping = PortMapping::new_with_protocol(host, container, protocol);
+                if let Some(ip) = host_ip {
+                    if ip.parse::<std::net::IpAddr>().is_err() {
+                        return Err(E::custom(format!("invalid host IP in port `{value}`")));
+                    }
+                    mapping.host_ip = Some(ip);
+                }
+                Ok(mapping)
             }
         }
 
@@ -216,6 +255,8 @@ pub enum UninstallStep {
     SystemctlDisable { unit: String },
     /// Canonical `systemctl stop <unit>`.
     SystemctlStop { unit: String },
+    /// Bring down an app's Compose project without deleting volumes.
+    DockerComposeDown { compose_file: String },
     /// Raw text that was not an allowlisted canonical uninstall command.
     Unsupported { raw: String },
 }
@@ -237,6 +278,9 @@ impl UninstallStep {
             Self::SystemctlDisableNow { unit } => format!("systemctl disable --now {unit}"),
             Self::SystemctlDisable { unit } => format!("systemctl disable {unit}"),
             Self::SystemctlStop { unit } => format!("systemctl stop {unit}"),
+            Self::DockerComposeDown { compose_file } => {
+                format!("docker compose -f {compose_file} down")
+            }
             Self::Unsupported { raw } => raw.clone(),
         }
     }
@@ -271,6 +315,15 @@ impl UninstallStep {
                     self.canonical_command(app_id)
                 )
             }),
+            Self::DockerComposeDown { compose_file } => {
+                if app_id == "umami" && compose_file == "/opt/tuxup/apps/umami/docker-compose.yml" {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "app `{app_id}` uninstall Compose path is not allowlisted"
+                    ))
+                }
+            }
             Self::Unsupported { raw } => {
                 if raw.trim().is_empty() {
                     Err(format!("app `{app_id}` has an empty uninstall action"))
@@ -392,6 +445,9 @@ fn parse_uninstall_string(raw: &str) -> UninstallStep {
         },
         ["systemctl", "stop", unit] if !unit.is_empty() => UninstallStep::SystemctlStop {
             unit: unit.to_string(),
+        },
+        ["docker", "compose", "-f", compose_file, "down"] => UninstallStep::DockerComposeDown {
+            compose_file: compose_file.to_string(),
         },
         _ => UninstallStep::Unsupported {
             raw: raw.to_string(),
@@ -521,6 +577,9 @@ impl Serialize for UninstallStep {
             }
             Self::SystemctlStop { unit } => {
                 serializer.serialize_str(&format!("systemctl stop {unit}"))
+            }
+            Self::DockerComposeDown { compose_file } => {
+                serializer.serialize_str(&format!("docker compose -f {compose_file} down"))
             }
             Self::Unsupported { raw } => serializer.serialize_str(raw),
         }
@@ -1332,6 +1391,22 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn port_mappings_accept_loopback_bindings() {
+        #[derive(Deserialize, Serialize)]
+        struct Holder {
+            port: PortMapping,
+        }
+        let holder: Holder = toml::from_str("port = \"127.0.0.1:3002:3000\"").unwrap();
+        assert_eq!(
+            holder.port,
+            PortMapping::new_with_host_ip(3002, 3000, "127.0.0.1")
+        );
+        let serialized = toml::to_string(&holder).unwrap();
+        let roundtrip: Holder = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.port, holder.port);
+    }
+
     #[test]
     fn port_mappings_accept_integer_and_host_container_forms() {
         #[derive(Debug, Deserialize)]

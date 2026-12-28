@@ -79,7 +79,7 @@ enum Commands {
         /// Domain required for WordPress multisite
         #[arg(long)]
         domain: Option<String>,
-        /// Add a Jellyfin media-streaming proxy for this domain
+        /// Configure a reverse proxy and TLS for this app and domain
         #[arg(long)]
         proxy_domain: Option<String>,
         /// Select 1 for Let's Encrypt, 2 for an origin certificate, or 3 for HTTP only
@@ -106,7 +106,7 @@ enum Commands {
         /// Domain required for WordPress multisite
         #[arg(long)]
         domain: Option<String>,
-        /// Add a Jellyfin media-streaming proxy for this domain
+        /// Configure a reverse proxy and TLS for this app and domain
         #[arg(long)]
         proxy_domain: Option<String>,
         /// Select 1 for Let's Encrypt, 2 for an origin certificate, or 3 for HTTP only
@@ -283,9 +283,6 @@ fn build_app_plan(
     media_proxy: &MediaProxyOptions,
 ) -> Result<Plan, String> {
     if let Some(proxy_domain) = media_proxy.domain.as_deref() {
-        if app.id != "jellyfin" {
-            return Err("media proxy options are only supported for Jellyfin".into());
-        }
         let ssl = match media_proxy.choice.as_str() {
             "1" => SslMode::LetsEncrypt,
             "2" => SslMode::CloudflareOriginCert,
@@ -297,10 +294,33 @@ fn build_app_plan(
         {
             return Err("choice 2 requires --proxy-cert-path and --proxy-key-path".into());
         }
-        return tuxup_catalog::build_compose_plan_with_media_proxy(
+        if app.id == "wordpress" {
+            return Err("WordPress uses its dedicated hardened proxy setup".into());
+        }
+        let upstream = match app.id.as_str() {
+            "jellyfin" => "localhost:8096",
+            "vaultwarden" => "localhost:8222",
+            "uptime-kuma" => "localhost:3001",
+            "ghost" => "localhost:2368",
+            "umami" => "localhost:3002",
+            _ => return Err("proxy setup is not available for this app".into()),
+        };
+        let profile = if app.id == "jellyfin" {
+            ProxyProfile::MediaStreaming
+        } else if app.id == "uptime-kuma" {
+            ProxyProfile::WebSocketFriendly
+        } else {
+            ProxyProfile::Standard
+        };
+        let env = if app.id == "ghost" {
+            vec![("url".to_string(), format!("https://{proxy_domain}"))]
+        } else {
+            Vec::new()
+        };
+        return tuxup_catalog::build_compose_plan_with_proxy_profile(
             app,
             installed,
-            &[],
+            &env,
             &ProxyEngineConfig {
                 ssl,
                 certificate_path: media_proxy.certificate_path.clone(),
@@ -310,6 +330,8 @@ fn build_app_plan(
                 engine: ProxyEngine::Caddy,
                 ..Default::default()
             },
+            profile,
+            upstream,
         )
         .map_err(|error| error.to_string());
     }
@@ -2483,6 +2505,44 @@ mod tests {
         )
         .unwrap();
         assert!(plan.steps.iter().any(|step| step.id == "proxy-site-write"));
+    }
+
+    #[test]
+    fn preset_proxy_plans_select_websocket_profile_and_ghost_https_url() {
+        let catalog = tuxup_catalog::builtin();
+        let options = MediaProxyOptions {
+            domain: Some("app.example".into()),
+            choice: "1".into(),
+            ..Default::default()
+        };
+        let uptime = build_app_plan(
+            catalog.app("uptime-kuma").unwrap(),
+            &[],
+            None,
+            false,
+            None,
+            &options,
+        )
+        .unwrap();
+        assert!(uptime.steps.iter().any(|step| {
+            matches!(&step.action, tuxup_core::Action::WriteFile { contents, .. }
+                if contents.contains("reverse_proxy localhost:3001")
+                    && contents.contains("Upgrade {http.request.header.Upgrade}"))
+        }));
+
+        let ghost = build_app_plan(
+            catalog.app("ghost").unwrap(),
+            &[],
+            None,
+            false,
+            None,
+            &options,
+        )
+        .unwrap();
+        assert!(ghost.steps.iter().any(|step| {
+            matches!(&step.action, tuxup_core::Action::WriteFile { contents, .. }
+                if contents.contains("url: \"https://app.example\""))
+        }));
     }
 
     #[test]

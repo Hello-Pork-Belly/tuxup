@@ -214,6 +214,9 @@ fn uninstall_action(app: &App, step: &UninstallStep) -> Action {
             command_action(app, "systemctl", ["disable", unit])
         }
         UninstallStep::SystemctlStop { unit } => command_action(app, "systemctl", ["stop", unit]),
+        UninstallStep::DockerComposeDown { compose_file } => {
+            command_action(app, "docker", ["compose", "-f", compose_file, "down"])
+        }
         UninstallStep::Unsupported { .. } => {
             unreachable!("uninstall steps are validated before actions are built")
         }
@@ -327,12 +330,30 @@ pub fn build_compose_plan_with_media_proxy(
             "media proxy integration is only available for Jellyfin".into(),
         ]));
     }
+    build_compose_plan_with_proxy_profile(
+        app,
+        installed,
+        env_overrides,
+        proxy,
+        tuxup_core::ProxyProfile::MediaStreaming,
+        "localhost:8096",
+    )
+}
+
+pub fn build_compose_plan_with_proxy_profile(
+    app: &App,
+    installed: &[&App],
+    env_overrides: &[(String, String)],
+    proxy: &tuxup_core::ProxyEngineConfig,
+    profile: tuxup_core::ProxyProfile,
+    upstream: &str,
+) -> Result<Plan, CatalogError> {
     let mut plan =
         build_compose_plan_with_deployment_option(app, installed, env_overrides, None, None)?;
-    let mut media_proxy = proxy.clone();
-    media_proxy.profile = tuxup_core::ProxyProfile::MediaStreaming;
-    media_proxy.upstream = Some("localhost:8096".into());
-    let mut proxy_plan = tuxup_core::build_proxy_engine_plan_with_installed(&media_proxy, None)
+    let mut app_proxy = proxy.clone();
+    app_proxy.profile = profile;
+    app_proxy.upstream = Some(upstream.to_string());
+    let mut proxy_plan = tuxup_core::build_proxy_engine_plan_with_installed(&app_proxy, None)
         .map_err(|error| CatalogError::Validation(vec![error.to_string()]))?;
     plan.steps.append(&mut proxy_plan.steps);
     Ok(plan)
@@ -370,29 +391,58 @@ pub fn build_compose_plan_with_wordpress_config(
     }
     let custom_wordpress_stack = app.id == "wordpress";
     let custom_jellyfin_stack = app.id == "jellyfin";
-    let mut compose = if custom_wordpress_stack {
+    let custom_umami_stack = app.id == "umami";
+    let mut compose = if custom_umami_stack {
+        "services:\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    container_name: umami\n    restart: unless-stopped\n    mem_limit: 256m\n    depends_on:\n      db:\n        condition: service_healthy\n    environment:\n      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami\n      APP_SECRET: ${APP_SECRET}\n    ports:\n      - \"127.0.0.1:3002:3000\"\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n  db:\n    image: postgres:16-alpine\n    container_name: umami-db\n    restart: unless-stopped\n    mem_limit: 256m\n    environment:\n      POSTGRES_DB: umami\n      POSTGRES_USER: umami\n      POSTGRES_PASSWORD: ${DB_PASSWORD}\n      POSTGRES_INITDB_ARGS: --data-checksums\n    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=4MB -c maintenance_work_mem=32MB\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U umami -d umami\"]\n      interval: 10s\n      timeout: 5s\n      retries: 5\n    volumes:\n      - /var/lib/tuxup/umami/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n".to_string()
+    } else if custom_wordpress_stack {
         tuxup_core::render_compose_services(wordpress_config)
     } else if custom_jellyfin_stack {
         tuxup_core::render_jellyfin_compose_service()
     } else {
         format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
     };
-    if !custom_wordpress_stack && !custom_jellyfin_stack {
+    if !custom_wordpress_stack && !custom_jellyfin_stack && !custom_umami_stack {
         compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
+        if matches!(app.id.as_str(), "vaultwarden" | "uptime-kuma" | "ghost") {
+            compose.push_str(&format!("    memswap_limit: {}m\n", app.ram_mib));
+        }
     }
-    if !custom_wordpress_stack && !custom_jellyfin_stack && !app.ports.is_empty() {
+    if !custom_wordpress_stack
+        && !custom_jellyfin_stack
+        && !custom_umami_stack
+        && !app.ports.is_empty()
+    {
         compose.push_str("    ports:\n");
         for p in &app.ports {
             compose.push_str(&format!("      - \"{}\"\n", p));
         }
     }
-    if !custom_wordpress_stack && !custom_jellyfin_stack && !app.volumes.is_empty() {
+    if !custom_wordpress_stack
+        && !custom_jellyfin_stack
+        && !custom_umami_stack
+        && !app.volumes.is_empty()
+    {
         compose.push_str("    volumes:\n");
         for v in &app.volumes {
             compose.push_str(&format!("      - {v}\n"));
         }
     }
-    if !env_overrides.is_empty() {
+    if app.id == "vaultwarden" {
+        compose.push_str(
+            "    environment:\n      SIGNUPS_ALLOWED: 'false'\n      WEBSOCKET_ENABLED: 'true'\n",
+        );
+    }
+    if app.id == "ghost" {
+        compose.push_str("    environment:\n      url: ${GHOST_URL:-http://localhost:2368}\n      database__client: sqlite3\n      mail__transport: ${GHOST_MAIL_TRANSPORT:-SMTP}\n      mail__options__host: ${GHOST_MAIL_HOST:-}\n      mail__options__port: ${GHOST_MAIL_PORT:-587}\n      mail__options__auth__user: ${GHOST_MAIL_USER:-}\n      mail__options__auth__pass: ${GHOST_MAIL_PASSWORD:-}\n      mail__from: ${GHOST_MAIL_FROM:-}\n");
+        if let Some((_, url)) = env_overrides.iter().find(|(key, _)| key == "url") {
+            let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+            compose = compose.replace(
+                "url: ${GHOST_URL:-http://localhost:2368}",
+                &format!("url: \"{escaped}\""),
+            );
+        }
+    }
+    if !env_overrides.is_empty() && !custom_umami_stack {
         if custom_wordpress_stack {
             let mut additions = String::new();
             for (k, v) in env_overrides {
@@ -401,8 +451,13 @@ pub fn build_compose_plan_with_wordpress_config(
             }
             compose = compose.replace("    volumes:\n", &format!("{additions}    volumes:\n"));
         } else {
-            compose.push_str("    environment:\n");
+            if !compose.contains("    environment:\n") {
+                compose.push_str("    environment:\n");
+            }
             for (k, v) in env_overrides {
+                if app.id == "ghost" && k == "url" {
+                    continue;
+                }
                 let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
                 compose.push_str(&format!("      {k}: \"{escaped}\"\n"));
             }
@@ -545,6 +600,56 @@ pub fn build_compose_plan_with_wordpress_config(
     }
     if let Some(step) = volume_owner_step(app) {
         steps.push(step);
+    }
+    if custom_umami_stack {
+        steps.push(Step::new(
+            "umami-private-env",
+            "Create private Umami secrets when no environment file exists",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"set -eu; dir="$1"; env_file="$dir/.env"; if [ ! -e "$env_file" ]; then install -d -m 0750 "$dir"; umask 077; printf 'APP_SECRET=%s\nDB_PASSWORD=%s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$env_file"; fi; chmod 0600 "$env_file""#.into(),
+                    "_".into(),
+                    compose_dir.display().to_string(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        ).with_sudo(true));
+    }
+    if app.id == "ghost" {
+        steps.push(Step::new(
+            "ghost-mail-env",
+            "Create a private optional transactional mail environment file",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"set -eu; dir="$1"; env_file="$dir/.env"; if [ ! -e "$env_file" ]; then install -d -m 0750 "$dir"; umask 077; printf '%s\n' 'GHOST_MAIL_TRANSPORT=SMTP' 'GHOST_MAIL_HOST=' 'GHOST_MAIL_PORT=587' 'GHOST_MAIL_USER=' 'GHOST_MAIL_PASSWORD=' 'GHOST_MAIL_FROM=' > "$env_file"; fi; chmod 0600 "$env_file""#.into(),
+                    "_".into(),
+                    compose_dir.display().to_string(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        ).with_sudo(true));
+    }
+    if app.id == "vaultwarden" {
+        steps.push(Step::new(
+            "vaultwarden-backup-units",
+            "Install a flock-guarded seven-day local data backup timer",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"set -eu; install -d -m 0700 /var/backups/tuxup; if [ ! -e /etc/default/tuxup-vaultwarden-backup ]; then printf '%s\n' 'DATA_DIR=/var/lib/tuxup/vaultwarden' 'BACKUP_DIR=/var/backups/tuxup' 'RETENTION_DAYS=7' > /etc/default/tuxup-vaultwarden-backup; chmod 0600 /etc/default/tuxup-vaultwarden-backup; fi; if [ ! -e /usr/local/sbin/tuxup-vaultwarden-backup ]; then printf '%s\n' '#!/bin/sh' 'set -eu' '. /etc/default/tuxup-vaultwarden-backup' 'exec 9>/run/lock/tuxup-vaultwarden-backup.lock' 'flock -n 9 || exit 0' 'stamp=$(date -u +%Y%m%dT%H%M%SZ)' 'archive="$BACKUP_DIR/vaultwarden-$stamp.tar.gz"' 'umask 077' 'tar -czf "$archive" -C "$DATA_DIR" .' 'chmod 0600 "$archive"' 'find "$BACKUP_DIR" -type f -name "vaultwarden-*.tar.gz" -mtime +"$RETENTION_DAYS" -delete' > /usr/local/sbin/tuxup-vaultwarden-backup; chmod 0750 /usr/local/sbin/tuxup-vaultwarden-backup; fi; if [ ! -e /etc/systemd/system/tuxup-vaultwarden-backup.service ]; then printf '%s\n' '[Unit]' 'Description=Back up local Vaultwarden data' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/tuxup-vaultwarden-backup' > /etc/systemd/system/tuxup-vaultwarden-backup.service; fi; if [ ! -e /etc/systemd/system/tuxup-vaultwarden-backup.timer ]; then printf '%s\n' '[Unit]' 'Description=Daily Vaultwarden backup' '[Timer]' 'OnCalendar=daily' 'Persistent=true' '[Install]' 'WantedBy=timers.target' > /etc/systemd/system/tuxup-vaultwarden-backup.timer; fi; systemctl daemon-reload; systemctl enable --now tuxup-vaultwarden-backup.timer"#.into(),
+                    "_".into(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        ).with_sudo(true));
     }
     steps.push(
         Step::new(
@@ -764,6 +869,86 @@ mod m2_tests {
                 app.id
             );
         }
+    }
+
+    #[test]
+    fn lightweight_presets_emit_loopback_compose_and_private_runtime_setup() {
+        let catalog = load_builtin().unwrap();
+        for (id, memory, port) in [
+            ("vaultwarden", "256m", "127.0.0.1:8222:80"),
+            ("uptime-kuma", "256m", "127.0.0.1:3001:3001"),
+            ("ghost", "512m", "127.0.0.1:2368:2368"),
+        ] {
+            let plan = build_compose_plan(catalog.app(id).unwrap(), &[], None).unwrap();
+            let compose = plan
+                .steps
+                .iter()
+                .find_map(|step| match &step.action {
+                    Action::WriteFile { path, contents }
+                        if path.ends_with("docker-compose.yml") =>
+                    {
+                        Some(contents)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(compose.contains(&format!("mem_limit: {memory}")));
+            assert!(compose.contains(port));
+            assert!(compose.contains(&format!("memswap_limit: {memory}")));
+            if id == "ghost" {
+                assert!(compose.contains("database__client: sqlite3"));
+                assert!(compose.contains("GHOST_MAIL_PASSWORD"));
+            }
+        }
+        let vaultwarden =
+            build_compose_plan(catalog.app("vaultwarden").unwrap(), &[], None).unwrap();
+        let compose = vaultwarden
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { contents, .. } if contents.contains("SIGNUPS_ALLOWED") => {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(compose.contains("SIGNUPS_ALLOWED: 'false'"));
+        assert!(compose.contains("WEBSOCKET_ENABLED: 'true'"));
+        let backup = vaultwarden
+            .steps
+            .iter()
+            .find(|step| step.id == "vaultwarden-backup-units")
+            .unwrap();
+        let backup_script = match &backup.action {
+            Action::Command { args, .. } => args.join(" "),
+            _ => panic!("unexpected backup action"),
+        };
+        assert!(backup_script.contains("flock -n 9"));
+        assert!(backup_script.contains("RETENTION_DAYS=7"));
+        assert!(backup_script.contains("chmod 0600"));
+
+        let ghost = build_compose_plan(catalog.app("ghost").unwrap(), &[], None).unwrap();
+        assert!(ghost.steps.iter().any(|step| step.id == "ghost-mail-env"));
+
+        let umami = build_compose_plan(catalog.app("umami").unwrap(), &[], None).unwrap();
+        let compose = umami
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { contents, .. } if contents.contains("APP_SECRET") => {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(compose.contains("ghcr.io/umami-software/umami:postgresql-latest"));
+        assert!(compose.contains("postgres:16-alpine"));
+        assert!(compose.contains("127.0.0.1:3002:3000"));
+        assert!(compose.contains("mem_limit: 256m"));
+        assert!(umami
+            .steps
+            .iter()
+            .any(|step| step.id == "umami-private-env"));
     }
 
     #[test]
