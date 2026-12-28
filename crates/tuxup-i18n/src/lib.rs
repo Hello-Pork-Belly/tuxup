@@ -695,7 +695,8 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Ja, "mcp.status_description") => "対応OSとインストール済みアプリを報告します。",
         (Zh, "mcp.status_description") => "报告支持的系统与已安装应用。",
 
-        (En, "proxy.tls.prompt") => "Choose TLS: 1. Let's Encrypt (Auto, 0 API) / 2. Cloudflare Origin Certificate / 3. Skip SSL (HTTP only)",
+        (En, "proxy.tls.prompt") => "Choose proxy: 1. Let's Encrypt (Auto, 0 API) / 2. Cloudflare Origin Certificate / 3. Skip SSL (HTTP only) / 4. Cloudflare Tunnel (cloudflared)",
+        (En, "proxy.tls.cloudflare-tunnel") => "Cloudflare Tunnel (cloudflared; configure tunnel credentials separately)",
         (En, "proxy.tls.cert_path") => "Certificate file",
         (Ja, "proxy.tls.cert_path") => "証明書ファイル",
         (Zh, "proxy.tls.cert_path") => "证书文件",
@@ -708,8 +709,10 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (En, "proxy.tls.enter_key_path") => "Type the private key path and press Enter",
         (Ja, "proxy.tls.enter_key_path") => "秘密鍵のパスを入力して Enter を押してください",
         (Zh, "proxy.tls.enter_key_path") => "输入私钥路径后按 Enter",
-        (Ja, "proxy.tls.prompt") => "TLSを選択：1. Let's Encrypt（自動、API不要） / 2. Cloudflare Origin Certificate / 3. SSLをスキップ（HTTPのみ）",
-        (Zh, "proxy.tls.prompt") => "选择 TLS：1. Let's Encrypt（自动，无需 API） / 2. Cloudflare Origin Certificate / 3. 跳过 SSL（仅 HTTP）",
+        (Ja, "proxy.tls.prompt") => "プロキシを選択：1. Let's Encrypt（自動、API不要） / 2. Cloudflare Origin Certificate / 3. SSLをスキップ（HTTPのみ） / 4. Cloudflare Tunnel（cloudflared）",
+        (Ja, "proxy.tls.cloudflare-tunnel") => "Cloudflare Tunnel（cloudflared、トンネル認証情報は別途設定）",
+        (Zh, "proxy.tls.prompt") => "选择代理：1. Let's Encrypt（自动，无需 API） / 2. Cloudflare Origin Certificate / 3. 跳过 SSL（仅 HTTP） / 4. Cloudflare Tunnel（cloudflared）",
+        (Zh, "proxy.tls.cloudflare-tunnel") => "Cloudflare Tunnel（cloudflared；隧道凭据需另行配置）",
         (En, "proxy.tls.cert_error") => "The certificate PEM is invalid. Check its exact BEGIN/END markers and base64 body.",
         (Ja, "proxy.tls.cert_error") => "証明書PEMが無効です。BEGIN/ENDマーカーとBase64本文を確認してください。",
         (Zh, "proxy.tls.cert_error") => "证书 PEM 无效。请检查 BEGIN/END 标记和 Base64 正文。",
@@ -804,6 +807,7 @@ mod tests {
     fn proxy_keys_have_complete_locale_parity() {
         for key in [
             "proxy.tls.prompt",
+            "proxy.tls.cloudflare-tunnel",
             "proxy.tls.cert_path",
             "proxy.tls.key_path",
             "proxy.tls.enter_cert_path",
