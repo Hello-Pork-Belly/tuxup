@@ -1336,6 +1336,9 @@ fn show_fit(app: &App, lang: Lang) -> Result<(), String> {
                 i18n.t("preflight.risk")
             );
             eprintln!("{message}");
+            if let Some(note) = localized_ram_note(app, &i18n) {
+                eprintln!("{note}");
+            }
             Ok(())
         }
         tuxup_core::preflight::FitTier::Recommended => {

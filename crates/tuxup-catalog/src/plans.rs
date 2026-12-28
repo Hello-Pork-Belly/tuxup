@@ -288,7 +288,7 @@ pub fn build_adguard_dnsstub_plan() -> Plan {
     let path = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf";
     let backup = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf.tuxup-backup";
     let resolver_backup = "/etc/resolv.conf.tuxup-backup";
-    let check_and_write = "set -eu; path=$1; backup=$2; resolver_backup=$3; listeners=$(ss -H -lntup 'sport = :53' || true); if [ -e \"$backup\" ] || [ -e \"$resolver_backup\" ]; then echo 'a prior DNS rollback marker exists; resolve it before retrying' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! printf '%s\\n' \"$listeners\" | grep -Eq 'systemd-resolve|systemd-resolved'; then echo 'port 53 is occupied by another service; refusing to change host DNS' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! readlink /etc/resolv.conf | grep -q 'stub-resolv.conf'; then echo '/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; if [ -n \"$listeners\" ] && [ ! -e \"$resolver_backup\" ]; then cp -a /etc/resolv.conf \"$resolver_backup\"; ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi; systemctl restart systemd-resolved";
+    let check_and_write = "set -eu; path=$1; backup=$2; resolver_backup=$3; command -v ss >/dev/null 2>&1 || { echo 'ss is required for a safe port-53 check' >&2; exit 1; }; listeners=$(ss -H -lntup 'sport = :53'); if [ -e \"$backup\" ] || [ -e \"$resolver_backup\" ]; then echo 'a prior DNS rollback marker exists; resolve it before retrying' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! printf '%s\\n' \"$listeners\" | grep -Eq 'systemd-resolve|systemd-resolved'; then echo 'port 53 is occupied by another service; refusing to change host DNS' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! readlink /etc/resolv.conf | grep -q 'stub-resolv.conf'; then echo '/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; if [ -n \"$listeners\" ] && [ ! -e \"$resolver_backup\" ]; then cp -a /etc/resolv.conf \"$resolver_backup\"; ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi; systemctl restart systemd-resolved";
     let rollback = "set -eu; path=$1; backup=$2; resolver_backup=$3; if [ -e \"$backup\" ]; then mv \"$backup\" \"$path\"; else rm -f \"$path\"; fi; if [ -e \"$resolver_backup\" ]; then rm -f /etc/resolv.conf; mv \"$resolver_backup\" /etc/resolv.conf; fi; systemctl restart systemd-resolved";
     Plan::new(
         "adguard-home-dns",
@@ -1044,6 +1044,8 @@ mod m2_tests {
         };
         let command = &args[1];
         assert!(command.contains("ss -H -lntup 'sport = :53'"));
+        assert!(command.contains("command -v ss"));
+        assert!(!command.contains("|| true"));
         assert!(command.contains("port 53 is occupied by another service; refusing"));
         assert!(command.contains("if [ ! -e"));
         assert!(command.contains("DNSStubListener=no"));
