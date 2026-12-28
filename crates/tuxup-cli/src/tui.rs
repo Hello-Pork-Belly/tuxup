@@ -427,7 +427,7 @@ impl<'a> TuiApp<'a> {
                 if len == 0 && self.category_index >= self.catalog.categories.len() {
                     let options = match self.category_index - self.catalog.categories.len() {
                         2 => 3,
-                        3 => 3,
+                        3 => 4,
                         4 => 2,
                         _ => 1,
                     };
@@ -446,7 +446,7 @@ impl<'a> TuiApp<'a> {
                 if len == 0 && self.category_index >= self.catalog.categories.len() {
                     let options = match self.category_index - self.catalog.categories.len() {
                         2 => 3,
-                        3 => 3,
+                        3 => 4,
                         4 => 2,
                         _ => 1,
                     };
@@ -1723,6 +1723,16 @@ mod tests {
         let screen = render(&app);
         assert!(screen.contains("ACME"));
         assert!(screen.contains("Cloudflare"));
+        app.focus = Focus::Apps;
+        app.app_index = 2;
+        app.handle_key(KeyCode::Down);
+        assert_eq!(
+            app.app_index, 3,
+            "Down reaches the Cloudflare Tunnel option"
+        );
+        app.app_index = 0;
+        app.handle_key(KeyCode::Up);
+        assert_eq!(app.app_index, 3, "Up wraps to the Cloudflare Tunnel option");
         app.app_index = 3;
         assert!(render(&app).contains("Cloudflare Tunnel"));
         let tunnel_plan = app.selected_plan().unwrap();
