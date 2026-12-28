@@ -60,6 +60,7 @@ struct TuiApp<'a> {
     fit_warning: Option<String>,
     deployment_option: Option<String>,
     multisite_enabled: bool,
+    enable_machine_learning: bool,
     media_streaming_profile: bool,
     uninstall_selected: bool,
     os_override: Option<tuxup_core::SupportedOs>,
@@ -113,6 +114,7 @@ impl<'a> TuiApp<'a> {
             fit_warning: None,
             deployment_option: None,
             multisite_enabled: false,
+            enable_machine_learning: false,
             media_streaming_profile: false,
             uninstall_selected: false,
             os_override: None,
@@ -356,6 +358,11 @@ impl<'a> TuiApp<'a> {
                 self.cached_preview = None;
                 self.workflow = Workflow::Browse;
             }
+            KeyCode::Char('e') if self.current_app().is_some_and(|app| app.id == "immich") => {
+                self.enable_machine_learning = !self.enable_machine_learning;
+                self.cached_preview = None;
+                self.workflow = Workflow::Browse;
+            }
             KeyCode::Char('m')
                 if self.current_app().is_none()
                     && (self.category_index == self.catalog.categories.len() + 2
@@ -469,8 +476,9 @@ impl<'a> TuiApp<'a> {
     > {
         let host = self.host_snapshot()?;
         let ports: Vec<u16> = app.ports.iter().map(|port| port.host).collect();
-        let report = tuxup_core::preflight::check_fit(
+        let report = tuxup_core::preflight::check_app_fit(
             &host,
+            &app.id,
             u64::from(app.ram_mib),
             u64::from(app.min_disk_mib),
             &ports,
@@ -494,10 +502,18 @@ impl<'a> TuiApp<'a> {
                 return uninstall_plan_for(self.catalog, &app.id)
                     .map_err(|error| error.to_string());
             }
+            let env_overrides = if app.id == "immich" {
+                vec![(
+                    "enable_machine_learning".to_string(),
+                    self.enable_machine_learning.to_string(),
+                )]
+            } else {
+                Vec::new()
+            };
             let mut plan = tuxup_catalog::build_compose_plan_with_wordpress_config(
                 app,
                 &[],
-                &[],
+                &env_overrides,
                 None,
                 self.deployment_option.as_deref(),
                 &tuxup_core::WordPressConfig {
@@ -1173,7 +1189,11 @@ impl<'a> TuiApp<'a> {
                 self.i18n.t("jellyfin.direct_play_warning"),
                 Style::default().fg(Color::Yellow),
             )));
-        } else if let Some(note) = &app.ram_note {
+        } else if let Some(note) = app
+            .ram_note
+            .as_ref()
+            .filter(|_| !matches!(app.id.as_str(), "n8n" | "halo" | "immich" | "adguard-home"))
+        {
             lines.push(Line::from(Span::styled(
                 note.clone(),
                 Style::default().fg(Color::Yellow),
@@ -1183,6 +1203,10 @@ impl<'a> TuiApp<'a> {
         lines.push(Line::from(app.description.clone()));
         let preset_hint = match app.id.as_str() {
             "vaultwarden" => Some("preset.vaultwarden_hint"),
+            "adguard-home" => Some("preset.adguard_home_warning"),
+            "n8n" => Some("preset.n8n_warning"),
+            "halo" => Some("preset.halo_warning"),
+            "immich" => Some("preset.immich_warning"),
             "uptime-kuma" => Some("preset.uptime_kuma_hint"),
             "ghost" => Some("preset.ghost_hint"),
             "umami" => Some("preset.umami_hint"),
@@ -1194,6 +1218,12 @@ impl<'a> TuiApp<'a> {
                 Style::default().fg(Color::Yellow),
             )));
             lines.push(Line::from(self.i18n.t("preset.loopback_warning")));
+            if app.id == "immich" {
+                lines.push(Line::from(Span::styled(
+                    self.i18n.t("preset.large_upload_hint"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
         }
         if !app.deployment_options.is_empty() {
             lines.push(Line::from(format!(
@@ -1201,6 +1231,14 @@ impl<'a> TuiApp<'a> {
                 self.i18n.t("cli.deployment_options"),
                 app.deployment_options.join(" · ")
             )));
+        }
+        if app.id == "immich" {
+            lines.push(Line::from(self.i18n.t("preset.machine_learning_toggle")));
+            lines.push(Line::from(self.i18n.t(if self.enable_machine_learning {
+                "preset.machine_learning_enabled"
+            } else {
+                "preset.machine_learning_disabled"
+            })));
         }
         if app.id == "wordpress" {
             lines.push(Line::from(
@@ -1817,6 +1855,44 @@ mod tests {
     }
 
     #[test]
+    fn immich_machine_learning_toggle_updates_dry_run_plan() {
+        let catalog = tuxup_catalog::builtin();
+        let mut app = TuiApp::new(&catalog, Lang::En);
+        select_app(&mut app, "immich");
+        let disabled = app.selected_plan().unwrap();
+        let disabled_text = disabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                tuxup_core::Action::WriteFile { contents, .. }
+                    if contents.contains("immich-machine-learning") =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(disabled_text.contains("profiles: [machine-learning]"));
+        app.handle_key(KeyCode::Char('e'));
+        let enabled = app.selected_plan().unwrap();
+        let enabled_text = enabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                tuxup_core::Action::WriteFile { contents, .. }
+                    if contents.contains("immich-machine-learning") =>
+                {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(!enabled_text.contains("profiles: [machine-learning]"));
+        assert!(enabled_text.contains("image: ghcr.io/immich-app/immich-machine-learning:release"));
+        assert!(render(&app).contains("Machine learning: enabled"));
+    }
+
+    #[test]
     fn media_streaming_profile_toggles_in_proxy_wizard() {
         let catalog = tuxup_catalog::builtin();
         let mut app = TuiApp::new(&catalog, Lang::En);
@@ -1937,9 +2013,11 @@ mod tests {
         let catalog = tuxup_catalog::builtin();
         let mut app = TuiApp::new(&catalog, Lang::En);
         let halo = select_app(&mut app, "halo");
-        let note = halo.ram_note.as_deref().expect("Halo RAM note");
-        assert!(compact(&render(&app))
-            .contains(&compact(&note[..note.find(';').unwrap_or(note.len())])));
+        assert!(halo.ram_note.is_some(), "Halo RAM note");
+        assert!(app
+            .i18n
+            .t("preset.halo_warning")
+            .starts_with("Halo requires 4 GiB RAM"));
         let wordpress = select_app(&mut app, "wordpress");
         assert!(render(&app).contains(&wordpress.deployment_options[0]));
         let cloudflared = select_app(&mut app, "cloudflared");

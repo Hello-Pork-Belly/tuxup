@@ -40,6 +40,8 @@ pub enum ProxyProfile {
     WordPressHardened,
     MediaStreaming,
     WebSocketFriendly,
+    LargeUpload,
+    AdguardDoh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +127,9 @@ fn profile_nginx(profile: ProxyProfile) -> String {
     match profile {
         ProxyProfile::Standard => String::new(),
         ProxyProfile::MediaStreaming => "\n    proxy_buffering off;\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n    proxy_send_timeout 3600s;\n".into(),
-        ProxyProfile::WebSocketFriendly => "\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n".into(),
+        ProxyProfile::WebSocketFriendly => "\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n".into(),
+        ProxyProfile::LargeUpload => "\n    client_max_body_size 20g;\n    proxy_request_buffering off;\n    proxy_buffering off;\n    proxy_read_timeout 3600s;\n    proxy_send_timeout 3600s;\n".into(),
+        ProxyProfile::AdguardDoh => String::new(),
         ProxyProfile::WordPressHardened => "\n    location ~* /uploads/.*\\.php$ { return 403; }\n    location = /xmlrpc.php { return 403; }\n    location = /wp-login.php { limit_req zone=wp_login burst=5 nodelay; }\n    location ~* \\.(css|js|jpg|jpeg|png|gif|ico|webp)$ { expires 30d; }\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n        fastcgi_cache wordpress;\n        fastcgi_cache_valid 200 60m;\n        fastcgi_cache_bypass $skip_cache;\n        fastcgi_no_cache $skip_cache;\n    }\n    set $skip_cache 0;\n    if ($request_method = POST) { set $skip_cache 1; }\n    if ($query_string != \"\") { set $skip_cache 1; }\n".into(),
     }
 }
@@ -135,6 +139,8 @@ fn profile_caddy(profile: ProxyProfile) -> (String, String) {
         ProxyProfile::Standard => (String::new(), String::new()),
         ProxyProfile::MediaStreaming => ("\n    header {\n        +Connection {http.request.header.Connection}\n        +Upgrade {http.request.header.Upgrade}\n    }\n".into(), "\n        flush_interval -1\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
         ProxyProfile::WebSocketFriendly => ("\n    header {\n        +Connection {http.request.header.Connection}\n        +Upgrade {http.request.header.Upgrade}\n    }\n".into(), String::new()),
+        ProxyProfile::LargeUpload => ("\n    request_body {\n        max_size 20GB\n    }\n".into(), "\n        flush_interval -1\n        transport http {\n            versions 1.1\n            read_timeout 1h\n            write_timeout 1h\n        }\n".into()),
+        ProxyProfile::AdguardDoh => ("    handle /dns-query* {\n        reverse_proxy localhost:3004\n    }\n    handle {\n        reverse_proxy localhost:3003\n    }\n".into(), String::new()),
         // Caddy has no built-in request rate-limit handler; only Nginx emits the wp-login zone.
         ProxyProfile::WordPressHardened => ("\n    @uploads_php path_regexp uploads_php ^/uploads/.*\\.php$\n    respond @uploads_php 403\n    @xmlrpc path /xmlrpc.php\n    respond @xmlrpc 403\n    @static path *.css *.js *.jpg *.jpeg *.png *.gif *.ico *.webp\n    header @static Cache-Control \"public, max-age=2592000\"\n".into(), String::new()),
     }
@@ -164,7 +170,11 @@ fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) 
             let (site_profile, reverse_profile) = profile_caddy(config.profile);
             let real_ip = if cf { cloudflare_caddy() } else { String::new() };
             let site_address = if config.ssl == SslMode::HttpOnly { format!("http://{domain}") } else { domain.to_string() };
-            format!("{site_address} {{\n{tls}{site_profile}    reverse_proxy {upstream} {{{real_ip}{reverse_profile}    }}\n}}\n")
+            if config.profile == ProxyProfile::AdguardDoh {
+                format!("{site_address} {{\n{tls}{real_ip}{site_profile}}}\n")
+            } else {
+                format!("{site_address} {{\n{tls}{site_profile}    reverse_proxy {upstream} {{{real_ip}{reverse_profile}    }}\n}}\n")
+            }
         }
         ProxyEngine::Nginx => {
             let tls = if cf { format!("    listen 443 ssl;\n    ssl_certificate {};\n    ssl_certificate_key {};\n", config.certificate_path.as_ref().unwrap().display(), config.private_key_path.as_ref().unwrap().display()) } else { String::new() };
@@ -172,9 +182,13 @@ fn render_engine_site(config: &ProxyEngineConfig, domain: &str, upstream: &str) 
             let acme = if !cf { "    location /.well-known/acme-challenge/ { root /var/www/html; }\n" } else { "" };
             let profile = profile_nginx(config.profile);
             let limit_zone = if config.profile == ProxyProfile::WordPressHardened { "limit_req_zone $binary_remote_addr zone=wp_login:10m rate=5r/m;\nfastcgi_cache_path /var/cache/nginx/wordpress levels=1:2 keys_zone=wordpress:10m inactive=60m;\n" } else { "" };
-            let proxy_bits = if matches!(config.profile, ProxyProfile::MediaStreaming | ProxyProfile::WebSocketFriendly) { profile.clone() } else { String::new() };
+            let proxy_bits = if matches!(config.profile, ProxyProfile::MediaStreaming | ProxyProfile::WebSocketFriendly | ProxyProfile::LargeUpload) { profile.clone() } else { String::new() };
             let wp_bits = if config.profile == ProxyProfile::WordPressHardened { profile } else { String::new() };
-            format!("{limit_zone}server {{\n    listen 80;\n{tls}    server_name {domain};\n{acme}{real_ip}    location / {{\n        proxy_pass http://{upstream};{proxy_bits}    }}\n{wp_bits}}}\n")
+            if config.profile == ProxyProfile::AdguardDoh {
+                format!("{limit_zone}server {{\n    listen 80;\n{tls}    server_name {domain};\n{acme}{real_ip}    location = /dns-query {{ proxy_pass http://localhost:3004; }}\n    location / {{ proxy_pass http://localhost:3003; }}\n}}\n")
+            } else {
+                format!("{limit_zone}server {{\n    listen 80;\n{tls}    server_name {domain};\n{acme}{real_ip}    location / {{\n        proxy_pass http://{upstream};{proxy_bits}    }}\n{wp_bits}}}\n")
+            }
         }
         ProxyEngine::Ols => format!("docRoot /var/www/{domain}/html\nindex {{ index.php, index.html }}\ncontext / {{\n  type proxy\n  handler {domain}\n  addDefaultCharset off\n}}\nextprocessor {domain} {{\n  type proxy\n  address http://{upstream}\n  maxConns 100\n  pcKeepAliveTimeout 60\n}}\n{}", if cf { format!("vhssl {{\n  keyFile {}\n  certFile {}\n  certChain 1\n}}\n", config.private_key_path.as_ref().unwrap().display(), config.certificate_path.as_ref().unwrap().display()) } else { String::new() }),
     }
@@ -1181,6 +1195,8 @@ mod tests {
     fn websocket_profile_preserves_upgrade_headers_for_nginx_and_caddy() {
         let nginx = profile_nginx(ProxyProfile::WebSocketFriendly);
         assert!(nginx.contains("proxy_set_header Upgrade $http_upgrade"));
+        assert!(nginx.contains("X-Forwarded-Proto $scheme"));
+        assert!(nginx.contains("X-Forwarded-Host $host"));
         assert!(nginx.contains("proxy_read_timeout 3600s"));
         let (site, _) = profile_caddy(ProxyProfile::WebSocketFriendly);
         assert!(site.contains("+Upgrade {http.request.header.Upgrade}"));
@@ -1275,6 +1291,40 @@ mod tests {
         assert!(media.contains("Upgrade $http_upgrade"));
         assert!(media.contains("3600s"));
         assert!(!media.contains("xmlrpc.php"));
+        let uploads = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Nginx,
+                profile: ProxyProfile::LargeUpload,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:2283",
+        );
+        assert!(uploads.contains("client_max_body_size 20g"));
+        assert!(uploads.contains("proxy_request_buffering off"));
+        let adguard = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Nginx,
+                profile: ProxyProfile::AdguardDoh,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:3003",
+        );
+        assert!(adguard.contains("location = /dns-query"));
+        assert!(adguard.contains("localhost:3004"));
+        assert!(adguard.contains("localhost:3003"));
+        let caddy_adguard = render_engine_site(
+            &ProxyEngineConfig {
+                engine: ProxyEngine::Caddy,
+                profile: ProxyProfile::AdguardDoh,
+                ..Default::default()
+            },
+            "site.example.invalid",
+            "localhost:3003",
+        );
+        assert!(caddy_adguard.contains("handle /dns-query*"));
+        assert!(!caddy_adguard.contains("reverse_proxy localhost:3003 {"));
         let caddy_wp = render_engine_site(
             &ProxyEngineConfig {
                 engine: ProxyEngine::Caddy,

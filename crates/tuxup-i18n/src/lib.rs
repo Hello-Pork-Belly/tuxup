@@ -754,6 +754,30 @@ fn lookup(lang: Lang, key: &str) -> &'static str {
         (Ja, "preset.vaultwarden_hint") => "新規登録は初期状態で無効です。最初のアカウントを作成する間だけ登録を有効にし、その後再び無効にしてください。ローカルバックアップは7日間保持します。",
         (Zh, "preset.vaultwarden_hint") => "默认关闭注册。仅在创建首个账户时临时启用注册，然后再次关闭；本地备份保留七天。",
         (En, "preset.uptime_kuma_hint") => "The service uses a loopback-only port and a WebSocket-friendly proxy profile with the Dual-SSL wizard.",
+        (En, "preset.adguard_home_warning") => "Public DNS on TCP and UDP port 53 is disabled. Check port 53 before opting into local or VPN DNS; the host resolver must remain recoverable.",
+        (Ja, "preset.adguard_home_warning") => "TCP/UDP 53番ポートの公開DNSは無効です。ローカルまたはVPN DNSを有効にする前に53番ポートを確認し、ホストの名前解決を復旧できる状態にしてください。",
+        (Zh, "preset.adguard_home_warning") => "默认不开放 TCP/UDP 53 端口。启用本地或 VPN DNS 前请检查 53 端口，并确保主机解析服务可恢复。",
+        (En, "preset.n8n_warning") => "Hosts below 2 GiB RAM may run out of memory under heavy workflows. The container is capped at 1 GiB; configure the public HTTPS webhook URL and timezone.",
+        (Ja, "preset.n8n_warning") => "2 GiB未満のホストでは、負荷の高いワークフローによりメモリ不足になる可能性があります。コンテナ上限は1 GiBです。公開HTTPS Webhook URLとタイムゾーンを設定してください。",
+        (Zh, "preset.n8n_warning") => "低于 2 GiB 内存的主机在运行高负载工作流时可能耗尽内存。容器上限为 1 GiB；请配置公网 HTTPS webhook 地址和时区。",
+        (En, "preset.halo_warning") => "Halo requires 4 GiB RAM. Low-memory deployment must be explicitly acknowledged; the container and JVM heap are capped.",
+        (Ja, "preset.halo_warning") => "Haloには4 GiBのメモリが必要です。低メモリ環境での導入には明示的な確認が必要です。コンテナとJVMヒープには上限があります。",
+        (Zh, "preset.halo_warning") => "Halo 需要 4 GiB 内存。低内存部署必须明确确认；容器和 JVM 堆均设有上限。",
+        (En, "preset.immich_warning") => "Immich needs at least 4 GiB RAM and substantial storage. Back up the database and uploads. Machine learning is off by default; consider enabling it only with 6–8 GiB or more RAM.",
+        (Ja, "preset.immich_warning") => "Immichには4 GiB以上のメモリと十分なストレージが必要です。データベースとアップロードをバックアップしてください。機械学習は既定で無効です。6～8 GiB以上のメモリがある場合にのみ有効化を検討してください。",
+        (Zh, "preset.immich_warning") => "Immich 至少需要 4 GiB 内存和充足存储。请备份数据库与上传内容。机器学习默认关闭；建议仅在内存达到 6–8 GiB 或更高时启用。",
+        (En, "preset.large_upload_hint") => "Use the large-upload reverse proxy profile with streaming enabled for photo and video uploads.",
+        (Ja, "preset.large_upload_hint") => "写真や動画のアップロードには、ストリーミング対応の大容量アップロード用リバースプロキシ設定を使用してください。",
+        (Zh, "preset.large_upload_hint") => "上传照片和视频时，请使用启用流式传输的大文件反向代理配置。",
+        (En, "preset.machine_learning_toggle") => "Press e to toggle machine learning (default off; recommended with 6–8 GiB+ RAM).",
+        (Ja, "preset.machine_learning_toggle") => "eキーで機械学習を切り替えます（既定はオフ。6～8 GiB以上のRAMを推奨）。",
+        (Zh, "preset.machine_learning_toggle") => "按 e 切换机器学习（默认关闭；建议内存达到 6–8 GiB 或更高）。",
+        (En, "preset.machine_learning_enabled") => "Machine learning: enabled",
+        (Ja, "preset.machine_learning_enabled") => "機械学習：有効",
+        (Zh, "preset.machine_learning_enabled") => "机器学习：已启用",
+        (En, "preset.machine_learning_disabled") => "Machine learning: disabled",
+        (Ja, "preset.machine_learning_disabled") => "機械学習：無効",
+        (Zh, "preset.machine_learning_disabled") => "机器学习：已关闭",
         (Ja, "preset.uptime_kuma_hint") => "サービスはループバック限定ポートを使用し、WebSocket対応プロキシとDual-SSLウィザードに接続します。",
         (Zh, "preset.uptime_kuma_hint") => "服务仅绑定本机端口，并使用支持 WebSocket 的代理配置和双 SSL 向导。",
         (En, "preset.ghost_hint") => "SQLite is the default database. External databases and transactional mail settings are optional; mail credentials are not required at install.",
@@ -905,6 +929,27 @@ mod tests {
                 if key != "tui.unavailable" {
                     assert_ne!(I18n::new(lang).t(key), "Unavailable", "{lang:?} {key}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_preset_keys_have_full_locale_parity_without_placeholder_text() {
+        let keys = [
+            "preset.adguard_home_warning",
+            "preset.n8n_warning",
+            "preset.halo_warning",
+            "preset.immich_warning",
+            "preset.large_upload_hint",
+            "preset.machine_learning_toggle",
+            "preset.machine_learning_enabled",
+            "preset.machine_learning_disabled",
+        ];
+        for key in keys {
+            let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
+            for value in values {
+                assert_ne!(value, "Unavailable", "missing {key}");
+                assert!(!value.contains("???"), "placeholder found for {key}");
             }
         }
     }

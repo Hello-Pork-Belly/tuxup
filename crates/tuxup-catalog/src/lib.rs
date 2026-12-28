@@ -8,7 +8,7 @@ pub mod source;
 
 pub use error::CatalogError;
 pub use plans::{
-    build_compose_plan, build_compose_plan_with_deployment_option,
+    build_adguard_dnsstub_plan, build_compose_plan, build_compose_plan_with_deployment_option,
     build_compose_plan_with_installed, build_compose_plan_with_media_proxy,
     build_compose_plan_with_proxy_profile, build_compose_plan_with_wordpress_config, build_plan,
     build_uninstall_plan, plan_for, uninstall_plan_for, validate_app_deployment,
@@ -39,7 +39,7 @@ mod tests {
     use super::*;
     use tuxup_core::{Action, IdempotencyCheck, StepReversibility};
 
-    const REQUIRED_APPS: [(&str, &str); 21] = [
+    const REQUIRED_APPS: [(&str, &str); 23] = [
         ("tailscale", "networking"),
         ("wg-easy", "networking"),
         ("cloudflared", "networking"),
@@ -61,6 +61,8 @@ mod tests {
         ("dockge", "ops"),
         ("navidrome", "self-hosting"),
         ("filebrowser", "self-hosting"),
+        ("adguard-home", "networking"),
+        ("immich", "self-hosting"),
     ];
 
     #[test]
@@ -100,7 +102,7 @@ mod tests {
     #[test]
     fn builtins_are_docker_only_until_safe_host_lifecycle_is_declared() {
         let catalog = builtin();
-        assert_eq!(catalog.apps.len(), 23);
+        assert_eq!(catalog.apps.len(), 25);
         for app in &catalog.apps {
             assert_eq!(app.install_modes, vec![InstallMode::Docker], "{}", app.id);
             assert_eq!(app.default_mode, InstallMode::Docker, "{}", app.id);
@@ -129,7 +131,7 @@ mod tests {
                 .app(id)
                 .unwrap_or_else(|| panic!("missing required app {id}"));
             assert_eq!(app.category, category, "wrong category for {id}");
-            if id == "halo" {
+            if matches!(id, "halo" | "immich") {
                 assert!(
                     app.optional,
                     "{id} must prompt before exceeding baseline RAM"
@@ -149,7 +151,7 @@ mod tests {
     #[test]
     fn every_builtin_app_declares_all_supported_os_releases() {
         let catalog = builtin();
-        assert_eq!(catalog.apps.len(), 23);
+        assert_eq!(catalog.apps.len(), 25);
         for app in &catalog.apps {
             for os in ["debian-12", "ubuntu-22.04", "ubuntu-24.04"] {
                 assert!(
@@ -162,8 +164,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_has_no_immich() {
-        assert!(builtin().app("immich").is_none());
+    fn builtin_has_immich() {
+        let catalog = builtin();
+        let app = catalog.app("immich").expect("immich entry");
+        assert!(app.optional);
+        assert_eq!(app.ram_mib, 4096);
+        assert_eq!(app.min_disk_mib, 16384);
     }
 
     #[test]
@@ -457,9 +463,9 @@ mod tests {
                     &step.action,
                     Action::RemoveManagedContainer { name, app_id }
                         if name == &app.id && app_id == &app.id
-                ) || (app.id == "umami"
+                ) || (matches!(app.id.as_str(), "umami" | "immich")
                     && matches!(&step.action, Action::Command { program, args, .. }
-                        if program == "docker" && args == &["compose", "-f", "/opt/tuxup/apps/umami/docker-compose.yml", "down"]))
+                        if program == "docker" && args.first().map(String::as_str) == Some("compose") && args.get(3).map(String::as_str) == Some("down")))
                 {
                     assert_eq!(step.sudo, app.sudo);
                     saw_managed_remove = true;

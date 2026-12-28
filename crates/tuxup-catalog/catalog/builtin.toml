@@ -154,9 +154,9 @@ description = "Workflow automation engine with a visual editor."
 category = "self-hosting"
 ram_mib = 1024
 min_disk_mib = 8192
-ram_note = "n8n can exceed 1 GiB under heavy workflow load; reserve headroom on 2 GiB hosts."
+ram_note = "Below 2 GiB RAM, heavy workflows may OOM; the container cap is 1 GiB."
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
-ports = [5678]
+ports = ["127.0.0.1:5678:5678"]
 volumes = ["/var/lib/tuxup/n8n:/home/node/.n8n"]
 dependencies = ["docker"]
 image = "n8nio/n8n:latest"
@@ -266,15 +266,50 @@ description = "Modern Java-based content management system and publishing platfo
 category = "web"
 ram_mib = 4096
 min_disk_mib = 8192
-ram_note = "Recommended RAM is 4 GiB or more; confirm available memory before deployment."
+ram_note = "Halo requires 4 GiB host RAM; low-memory deployment requires explicit acknowledgment. Container cap is 1536 MiB and JVM heap is 1024 MiB."
 optional = true
 supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
-ports = ["8091:8090"]
+ports = ["127.0.0.1:8091:8090"]
 volumes = ["/var/lib/tuxup/halo:/root/.halo2"]
 dependencies = ["docker"]
 image = "halohub/halo:latest"
 healthcheck = { command = "curl -fsS http://127.0.0.1:8091/", interval_seconds = 60 }
 uninstall = ["docker rm -f halo", "rm -rf /var/lib/tuxup/halo"]
+
+[[apps]]
+id = "adguard-home"
+name = "AdGuard Home"
+description = "Network-wide ad and tracker blocking with a loopback-only admin interface and encrypted DNS proxying."
+category = "networking"
+ram_mib = 128
+min_disk_mib = 2048
+ram_note = "No public DNS port is exposed. Use encrypted DNS through the reverse proxy; local or VPN DNS on port 53 requires an explicit conflict check and a reversible systemd-resolved change."
+supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
+ports = ["127.0.0.1:3003:3000"]
+volumes = ["/var/lib/tuxup/adguard-home/work:/opt/adguardhome/work", "/var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf"]
+dependencies = ["docker"]
+image = "adguard/adguardhome:latest"
+features = ["Admin UI bound to loopback", "No public TCP or UDP port 53", "Encrypted DoH /dns-query via reverse proxy", "Optional local or VPN DNS requires a port-53 pre-check"]
+healthcheck = { command = "curl -fsS http://127.0.0.1:3003/", interval_seconds = 60 }
+uninstall = ["docker rm -f adguard-home", "rm -rf /var/lib/tuxup/adguard-home"]
+
+[[apps]]
+id = "immich"
+name = "Immich"
+description = "Photo and video management using the official server, Redis, and PostgreSQL architecture."
+category = "self-hosting"
+ram_mib = 4096
+min_disk_mib = 16384
+ram_note = "Requires 4 GiB or more RAM and substantial storage. Back up the database and uploaded files before upgrades; machine learning is off by default and is best enabled on hosts with 6–8 GiB or more RAM."
+optional = true
+supported_os = ["debian-12", "ubuntu-22.04", "ubuntu-24.04"]
+ports = ["127.0.0.1:2283:2283"]
+volumes = ["/var/lib/tuxup/immich/upload:/usr/src/app/upload"]
+dependencies = ["docker"]
+image = "ghcr.io/immich-app/immich-server:release"
+features = ["Official server, Redis, and PostgreSQL services", "Machine learning opt-in; disabled by default", "Loopback-only web binding", "Large-upload reverse proxy profile"]
+healthcheck = { command = "curl -fsS http://127.0.0.1:2283/api/server/ping", interval_seconds = 60 }
+uninstall = ["docker compose -f /opt/tuxup/apps/immich/docker-compose.yml down", "rm -rf /var/lib/tuxup/immich"]
 
 [[apps]]
 id = "umami"

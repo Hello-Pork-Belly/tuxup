@@ -316,7 +316,10 @@ impl UninstallStep {
                 )
             }),
             Self::DockerComposeDown { compose_file } => {
-                if app_id == "umami" && compose_file == "/opt/tuxup/apps/umami/docker-compose.yml" {
+                if (app_id == "umami" && compose_file == "/opt/tuxup/apps/umami/docker-compose.yml")
+                    || (app_id == "immich"
+                        && compose_file == "/opt/tuxup/apps/immich/docker-compose.yml")
+                {
                     Ok(())
                 } else {
                     Err(format!(

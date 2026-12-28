@@ -282,6 +282,49 @@ pub fn validate_app_deployment(
     Ok(())
 }
 
+/// Build a reversible systemd-resolved DNS stub drop-in plan after an explicit local-DNS opt-in.
+/// The plan checks TCP/UDP port 53 before writing and snapshots any prior drop-in for rollback.
+pub fn build_adguard_dnsstub_plan() -> Plan {
+    let path = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf";
+    let backup = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf.tuxup-backup";
+    let resolver_backup = "/etc/resolv.conf.tuxup-backup";
+    let check_and_write = "set -eu; path=$1; backup=$2; resolver_backup=$3; command -v ss >/dev/null 2>&1 || { echo 'ss is required for a safe port-53 check' >&2; exit 1; }; listeners=$(ss -H -lntup 'sport = :53'); if [ -e \"$backup\" ] || [ -e \"$resolver_backup\" ]; then echo 'a prior DNS rollback marker exists; resolve it before retrying' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! printf '%s\\n' \"$listeners\" | grep -Eq 'systemd-resolve|systemd-resolved'; then echo 'port 53 is occupied by another service; refusing to change host DNS' >&2; exit 1; fi; if [ -n \"$listeners\" ] && ! { readlink /etc/resolv.conf 2>/dev/null || true; } | grep -q 'stub-resolv.conf'; then echo '/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; if [ -n \"$listeners\" ] && [ ! -e \"$resolver_backup\" ]; then cp -a /etc/resolv.conf \"$resolver_backup\"; ln -sfn /run/systemd/resolve/resolv.conf /etc/resolv.conf; fi; systemctl restart systemd-resolved";
+    let rollback = "set -eu; path=$1; backup=$2; resolver_backup=$3; if [ -e \"$backup\" ]; then mv \"$backup\" \"$path\"; else rm -f \"$path\"; fi; if [ -e \"$resolver_backup\" ]; then rm -f /etc/resolv.conf; mv \"$resolver_backup\" /etc/resolv.conf; fi; systemctl restart systemd-resolved";
+    Plan::new(
+        "adguard-home-dns",
+        "AdGuard Home local DNS",
+        vec![Step::new(
+            "adguard-dnsstub-opt-in",
+            "Check port 53 and configure a reversible systemd-resolved drop-in",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    check_and_write.into(),
+                    "_".into(),
+                    path.into(),
+                    backup.into(),
+                    resolver_backup.into(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                rollback.into(),
+                "_".into(),
+                path.into(),
+                backup.into(),
+                resolver_backup.into(),
+            ],
+            sudo: true,
+        })],
+    )
+}
+
 /// Build a declarative Docker Compose deployment plan for an app, optionally registering a Caddy site.
 /// Build a declarative Docker Compose deployment plan with optional env overrides and Caddy proxy registration.
 pub fn build_compose_plan(
@@ -392,7 +435,13 @@ pub fn build_compose_plan_with_wordpress_config(
     let custom_wordpress_stack = app.id == "wordpress";
     let custom_jellyfin_stack = app.id == "jellyfin";
     let custom_umami_stack = app.id == "umami";
-    let mut compose = if custom_umami_stack {
+    let custom_immich_stack = app.id == "immich";
+    let custom_adguard_stack = app.id == "adguard-home";
+    let mut compose = if custom_immich_stack {
+        "services:\n  immich-server:\n    image: ghcr.io/immich-app/immich-server:release\n    container_name: immich-server\n    restart: unless-stopped\n    mem_limit: 2048m\n    depends_on:\n      - redis\n      - database\n    ports:\n      - \"127.0.0.1:2283:2283\"\n    environment:\n      DB_HOSTNAME: database\n      DB_USERNAME: ${DB_USERNAME:-postgres}\n      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}\n      REDIS_HOSTNAME: redis\n    volumes:\n      - /var/lib/tuxup/immich/upload:/usr/src/app/upload\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  redis:\n    image: redis:7-alpine\n    container_name: immich-redis\n    restart: unless-stopped\n    mem_limit: 256m\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  immich-machine-learning:\n    image: ghcr.io/immich-app/immich-machine-learning:release\n    container_name: immich-machine-learning\n    restart: unless-stopped\n    mem_limit: 1024m\n    profiles: [machine-learning]\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  database:\n    image: tensorchord/pgvecto-rs:pg14-v0.2.0\n    container_name: immich-database\n    restart: unless-stopped\n    mem_limit: 1024m\n    environment:\n      POSTGRES_USER: ${DB_USERNAME:-postgres}\n      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      POSTGRES_DB: ${DB_DATABASE_NAME:-immich}\n    volumes:\n      - /var/lib/tuxup/immich/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n".to_string()
+    } else if custom_adguard_stack {
+        "services:\n  adguard-home:\n    image: adguard/adguardhome:latest\n    container_name: adguard-home\n    restart: unless-stopped\n    mem_limit: 128m\n    memswap_limit: 128m\n    ports:\n      - \"127.0.0.1:3003:3000\"\n      - \"127.0.0.1:3004:80\"\n    volumes:\n      - /var/lib/tuxup/adguard-home/work:/opt/adguardhome/work\n      - /var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf\n    labels:\n      managed-by: tuxup\n      tuxup.app: adguard-home\n".to_string()
+    } else if custom_umami_stack {
         "services:\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    container_name: umami\n    restart: unless-stopped\n    mem_limit: 256m\n    depends_on:\n      db:\n        condition: service_healthy\n    environment:\n      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami\n      APP_SECRET: ${APP_SECRET}\n    ports:\n      - \"127.0.0.1:3002:3000\"\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n  db:\n    image: postgres:16-alpine\n    container_name: umami-db\n    restart: unless-stopped\n    mem_limit: 256m\n    environment:\n      POSTGRES_DB: umami\n      POSTGRES_USER: umami\n      POSTGRES_PASSWORD: ${DB_PASSWORD}\n      POSTGRES_INITDB_ARGS: --data-checksums\n    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=4MB -c maintenance_work_mem=32MB\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U umami -d umami\"]\n      interval: 10s\n      timeout: 5s\n      retries: 5\n    volumes:\n      - /var/lib/tuxup/umami/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n".to_string()
     } else if custom_wordpress_stack {
         tuxup_core::render_compose_services(wordpress_config)
@@ -401,15 +450,26 @@ pub fn build_compose_plan_with_wordpress_config(
     } else {
         format!("services:\n  {}:\n    image: {}\n    container_name: {}\n    restart: unless-stopped\n    labels:\n      managed-by: tuxup\n      tuxup.app: {}\n", app.id, app.image, app.id, app.id)
     };
-    if !custom_wordpress_stack && !custom_jellyfin_stack && !custom_umami_stack {
-        compose.push_str(&format!("    mem_limit: {}m\n", app.ram_mib));
-        if matches!(app.id.as_str(), "vaultwarden" | "uptime-kuma" | "ghost") {
-            compose.push_str(&format!("    memswap_limit: {}m\n", app.ram_mib));
+    if !custom_wordpress_stack
+        && !custom_jellyfin_stack
+        && !custom_umami_stack
+        && !custom_immich_stack
+        && !custom_adguard_stack
+    {
+        let container_ram_mib = if app.id == "halo" { 1536 } else { app.ram_mib };
+        compose.push_str(&format!("    mem_limit: {container_ram_mib}m\n"));
+        if matches!(
+            app.id.as_str(),
+            "vaultwarden" | "uptime-kuma" | "ghost" | "n8n" | "halo"
+        ) {
+            compose.push_str(&format!("    memswap_limit: {container_ram_mib}m\n"));
         }
     }
     if !custom_wordpress_stack
         && !custom_jellyfin_stack
         && !custom_umami_stack
+        && !custom_immich_stack
+        && !custom_adguard_stack
         && !app.ports.is_empty()
     {
         compose.push_str("    ports:\n");
@@ -420,12 +480,20 @@ pub fn build_compose_plan_with_wordpress_config(
     if !custom_wordpress_stack
         && !custom_jellyfin_stack
         && !custom_umami_stack
+        && !custom_immich_stack
+        && !custom_adguard_stack
         && !app.volumes.is_empty()
     {
         compose.push_str("    volumes:\n");
         for v in &app.volumes {
             compose.push_str(&format!("      - {v}\n"));
         }
+    }
+    if app.id == "n8n" {
+        compose.push_str("    environment:\n      N8N_SECURE_COOKIE: \"true\"\n      WEBHOOK_URL: ${WEBHOOK_URL:-https://localhost/}\n      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-Etc/UTC}\n");
+    }
+    if app.id == "halo" {
+        compose.push_str("    environment:\n      JVM_OPTS: \"-Xms256m -Xmx1024m\"\n");
     }
     if app.id == "vaultwarden" {
         compose.push_str(
@@ -442,7 +510,21 @@ pub fn build_compose_plan_with_wordpress_config(
             );
         }
     }
-    if !env_overrides.is_empty() && !custom_umami_stack {
+    if custom_immich_stack {
+        if let Some((_, enabled)) = env_overrides
+            .iter()
+            .find(|(key, _)| key == "enable_machine_learning")
+        {
+            if enabled == "true" {
+                compose = compose.replace("    profiles: [machine-learning]\n", "");
+            }
+        }
+    }
+    if !env_overrides.is_empty()
+        && !custom_umami_stack
+        && !custom_immich_stack
+        && !custom_adguard_stack
+    {
         if custom_wordpress_stack {
             let mut additions = String::new();
             for (k, v) in env_overrides {
@@ -455,7 +537,14 @@ pub fn build_compose_plan_with_wordpress_config(
                 compose.push_str("    environment:\n");
             }
             for (k, v) in env_overrides {
-                if app.id == "ghost" && k == "url" {
+                if (app.id == "ghost" && k == "url") || (app.id == "n8n" && k == "WEBHOOK_URL") {
+                    let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                    let key = if app.id == "ghost" {
+                        "url: ${GHOST_URL:-http://localhost:2368}"
+                    } else {
+                        "WEBHOOK_URL: ${WEBHOOK_URL:-https://localhost/}"
+                    };
+                    compose = compose.replace(key, &format!("{k}: \"{escaped}\""));
                     continue;
                 }
                 let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
@@ -651,6 +740,22 @@ pub fn build_compose_plan_with_wordpress_config(
             IdempotencyCheck::Always,
         ).with_sudo(true));
     }
+    if custom_immich_stack {
+        steps.push(Step::new(
+            "immich-private-env",
+            "Create private database credentials only when the environment file is absent",
+            Action::Command {
+                program: "sh".into(),
+                args: vec!["-c".into(), r#"set -eu; dir="$1"; env_file="$dir/.env"; marker="$dir/.tuxup-created-env"; if [ ! -e "$env_file" ]; then install -d -m 0750 "$dir"; umask 077; printf 'DB_USERNAME=postgres\nDB_PASSWORD=%s\nDB_DATABASE_NAME=immich\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$env_file"; touch "$marker"; chmod 0600 "$env_file" "$marker"; fi"#.into(), "_".into(), compose_dir.display().to_string()],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        ).with_rollback(Action::Command {
+            program: "sh".into(),
+            args: vec!["-c".into(), "set -eu; env_file=\"$1/.env\"; marker=\"$1/.tuxup-created-env\"; if [ -e \"$marker\" ]; then rm -f \"$env_file\" \"$marker\"; fi".into(), "_".into(), compose_dir.display().to_string()],
+            sudo: true,
+        }).with_sudo(true));
+    }
     steps.push(
         Step::new(
             format!("compose-up-{}", app.id),
@@ -840,6 +945,120 @@ mod m2_tests {
     use tuxup_core::{
         apply, preview, ApplyStatus, ExecutionGate, MockExecutor, ProxySiteConfig, SupportedOs,
     };
+
+    #[test]
+    fn guarded_presets_emit_safe_compose_and_preservation_markers() {
+        let catalog = load_builtin().unwrap();
+        let compose = |id: &str| {
+            let app = catalog.app(id).unwrap();
+            let plan = build_compose_plan(app, &[], None).unwrap();
+            plan.steps
+                .iter()
+                .find_map(|step| match &step.action {
+                    Action::WriteFile { contents, .. } if contents.starts_with("services:") => {
+                        Some(contents)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+                .clone()
+        };
+        let adguard = compose("adguard-home");
+        assert!(adguard.contains("127.0.0.1:3003:3000"));
+        assert!(adguard.contains("127.0.0.1:3004:80"));
+        assert!(adguard.contains("mem_limit: 128m"));
+        assert!(!adguard.contains("53:53"));
+        assert!(!adguard.contains("53/udp"));
+        let n8n = compose("n8n");
+        assert!(n8n.contains("mem_limit: 1024m"));
+        assert!(n8n.contains("memswap_limit: 1024m"));
+        assert!(n8n.contains("127.0.0.1:5678:5678"));
+        assert!(n8n.contains("N8N_SECURE_COOKIE: ") && n8n.contains("true"));
+        assert!(n8n.contains("WEBHOOK_URL:"));
+        assert!(n8n.contains("GENERIC_TIMEZONE:"));
+        let halo = compose("halo");
+        assert!(halo.contains("mem_limit: 1536m"));
+        assert!(halo.contains("memswap_limit: 1536m"));
+        assert!(halo.contains("JVM_OPTS:") && halo.contains("-Xms256m -Xmx1024m"));
+        assert!(halo.contains("127.0.0.1:8091:8090"));
+        let immich_plan = build_compose_plan(catalog.app("immich").unwrap(), &[], None).unwrap();
+        let env_action = immich_plan
+            .steps
+            .iter()
+            .find(|step| step.id == "immich-private-env")
+            .unwrap();
+        let Action::Command { args, .. } = &env_action.action else {
+            panic!("expected command")
+        };
+        assert!(args[1].contains("[ ! -e"));
+        assert!(args[1].contains(".tuxup-created-env"));
+        assert!(env_action.rollback.is_some());
+    }
+
+    #[test]
+    fn immich_machine_learning_is_opt_in_and_all_services_are_bounded() {
+        let app = load_builtin().unwrap().app("immich").unwrap().clone();
+        let disabled = build_compose_plan(&app, &[], None).unwrap();
+        let enabled = build_compose_plan_with_wordpress_config(
+            &app,
+            &[],
+            &[("enable_machine_learning".into(), "true".into())],
+            None,
+            None,
+            &tuxup_core::WordPressConfig::default(),
+        )
+        .unwrap();
+        let disabled_text = disabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { contents, .. } if contents.contains("services:") => {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let enabled_text = enabled
+            .steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::WriteFile { contents, .. } if contents.contains("services:") => {
+                    Some(contents)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(disabled_text.contains("mem_limit: 2048m"));
+        assert!(disabled_text.contains("mem_limit: 256m"));
+        assert!(disabled_text.contains("mem_limit: 1024m"));
+        assert!(disabled_text.contains("profiles: [machine-learning]"));
+        assert!(!disabled_text.contains("IMMICH_MACHINE_LEARNING_ENABLED"));
+        assert!(!enabled_text.contains("profiles: [machine-learning]"));
+        assert!(enabled_text.contains("image: ghcr.io/immich-app/immich-machine-learning:release"));
+    }
+
+    #[test]
+    fn adguard_dnsstub_opt_in_plan_checks_port_and_has_rollback() {
+        let plan = build_adguard_dnsstub_plan();
+        let step = &plan.steps[0];
+        let Action::Command { args, .. } = &step.action else {
+            panic!("expected shell command")
+        };
+        let command = &args[1];
+        assert!(command.contains("ss -H -lntup 'sport = :53'"));
+        assert!(command.contains("command -v ss"));
+        assert!(command.contains("readlink /etc/resolv.conf 2>/dev/null || true"));
+        assert!(command.contains(
+            "/etc/resolv.conf is not the systemd-resolved stub; refusing unsafe host DNS change"
+        ));
+        assert!(command.contains("port 53 is occupied by another service; refusing"));
+        assert!(command.contains("if [ ! -e"));
+        assert!(command.contains("DNSStubListener=no"));
+        let rollback = step.rollback.as_ref().expect("rollback marker").to_string();
+        assert!(rollback.contains("tuxup-backup"));
+        assert!(rollback.contains("systemctl restart systemd-resolved"));
+        assert_eq!(plan.app_id, "adguard-home-dns");
+    }
 
     #[test]
     fn all_four_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
