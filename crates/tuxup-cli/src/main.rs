@@ -2590,6 +2590,48 @@ mod tests {
     }
 
     #[test]
+    fn phase_one_apps_have_proxy_site_steps() {
+        let catalog = tuxup_catalog::builtin();
+        let options = MediaProxyOptions {
+            domain: Some("app.example".into()),
+            choice: "1".into(),
+            email: Some("operator@example.invalid".into()),
+            ..Default::default()
+        };
+        for id in [
+            "jellyfin",
+            "vaultwarden",
+            "uptime-kuma",
+            "ghost",
+            "umami",
+            "n8n",
+            "halo",
+            "immich",
+            "adguard-home",
+        ] {
+            let plan = build_app_plan(catalog.app(id).unwrap(), &[], None, false, None, &options)
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert!(
+                plan.steps.iter().any(|step| step.id == "proxy-site-write"),
+                "{id} must include the ACME proxy-site write step"
+            );
+        }
+        let wordpress = build_app_plan(
+            catalog.app("wordpress").unwrap(),
+            &[],
+            None,
+            false,
+            Some("app.example"),
+            &MediaProxyOptions::default(),
+        )
+        .unwrap();
+        assert!(wordpress
+            .steps
+            .iter()
+            .any(|step| step.id == "proxy-site-write"));
+    }
+
+    #[test]
     fn vaultwarden_proxy_rejects_http_only_mode() {
         let catalog = tuxup_catalog::builtin();
         let options = MediaProxyOptions {

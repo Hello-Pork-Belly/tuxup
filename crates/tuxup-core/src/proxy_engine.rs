@@ -622,6 +622,7 @@ pub fn build_proxy_engine_plan_with_installed(
     if engine != ProxyEngine::Caddy
         || config.ssl != SslMode::LetsEncrypt
         || config.profile != ProxyProfile::Standard
+        || (config.domain.is_some() && config.upstream.is_some())
     {
         if let (Some(domain), Some(upstream)) = (&config.domain, &config.upstream) {
             if domain.is_empty()

@@ -386,7 +386,11 @@ mod tests {
     fn builtin_port_mappings_use_explicit_container_ports() {
         let catalog = builtin();
         let expected = [
-            ("wordpress", PortMapping::new(8080, 80), "8080:80"),
+            (
+                "wordpress",
+                PortMapping::new_with_host_ip(8080, 80, "127.0.0.1"),
+                "127.0.0.1:8080:80",
+            ),
             (
                 "vaultwarden",
                 PortMapping::new_with_host_ip(8222, 80, "127.0.0.1"),

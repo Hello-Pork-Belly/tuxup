@@ -278,11 +278,12 @@ impl<'a> TuiApp<'a> {
                 self.focus = Focus::Apps;
                 self.app_index = 0;
             }
-            KeyCode::Char('1' | '2' | '3') if self.is_tls_view() => {
+            KeyCode::Char('1' | '2' | '3' | '4') if self.is_tls_view() => {
                 self.app_index = match code {
                     KeyCode::Char('1') => 0,
                     KeyCode::Char('2') => 1,
-                    _ => 2,
+                    KeyCode::Char('3') => 2,
+                    _ => 3,
                 };
                 self.cached_preview = None;
                 if self.app_index == 1 {
@@ -568,6 +569,20 @@ impl<'a> TuiApp<'a> {
                     None,
                 )
                 .map_err(|error| error.to_string())
+            }
+            3 if self.app_index == 3 => {
+                let cloudflared = self
+                    .catalog
+                    .app("cloudflared")
+                    .ok_or_else(|| "cloudflared catalog entry is missing".to_string())?;
+                let mut plan = tuxup_catalog::build_compose_plan(cloudflared, &[], None)
+                    .map_err(|error| error.to_string())?;
+                if !self.docker_ready {
+                    let docker = build_docker_install_plan(&DockerConfig::default(), os)
+                        .map_err(|error| error.to_string())?;
+                    prepend_docker_steps(&mut plan, docker, self.i18n.t("preflight.docker_first"));
+                }
+                Ok(plan)
             }
             3 => {
                 let ssl = match self.app_index % 3 {
@@ -1073,16 +1088,24 @@ impl<'a> TuiApp<'a> {
                         })));
                     }
                 }
-                let ssl = match self.app_index % 3 {
-                    1 => "ssl.cloudflare-origin",
-                    2 => "ssl.http-only",
-                    _ => "ssl.acme",
-                };
-                lines.push(Line::from(format!(
-                    "{}: {}",
-                    self.i18n.t("tui.core.selection"),
-                    self.i18n.t(ssl)
-                )));
+                if self.app_index == 3 {
+                    lines.push(Line::from(format!(
+                        "{}: {}",
+                        self.i18n.t("tui.core.selection"),
+                        self.i18n.t("proxy.tls.cloudflare-tunnel")
+                    )));
+                } else {
+                    let ssl = match self.app_index % 3 {
+                        1 => "ssl.cloudflare-origin",
+                        2 => "ssl.http-only",
+                        _ => "ssl.acme",
+                    };
+                    lines.push(Line::from(format!(
+                        "{}: {}",
+                        self.i18n.t("tui.core.selection"),
+                        self.i18n.t(ssl)
+                    )));
+                }
             } else if view == 4 {
                 let action = if self.app_index % 2 == 0 {
                     "tui.core.backup.action"
@@ -1700,6 +1723,10 @@ mod tests {
         let screen = render(&app);
         assert!(screen.contains("ACME"));
         assert!(screen.contains("Cloudflare"));
+        app.app_index = 3;
+        assert!(render(&app).contains("Cloudflare Tunnel"));
+        let tunnel_plan = app.selected_plan().unwrap();
+        assert_eq!(tunnel_plan.app_id, "cloudflared");
         for (offset, view) in CORE_VIEWS.iter().enumerate() {
             app.category_index = catalog.categories.len() + offset;
             assert!(render(&app).contains(view));
