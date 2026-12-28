@@ -289,6 +289,9 @@ fn build_app_plan(
             "3" => SslMode::HttpOnly,
             _ => return Err("proxy choice must be 1, 2, or 3".into()),
         };
+        if app.id == "vaultwarden" && ssl == SslMode::HttpOnly {
+            return Err("Vaultwarden requires HTTPS; HTTP-only proxy mode is not allowed".into());
+        }
         if ssl == SslMode::CloudflareOriginCert
             && (media_proxy.certificate_path.is_none() || media_proxy.private_key_path.is_none())
         {
@@ -307,7 +310,7 @@ fn build_app_plan(
         };
         let profile = if app.id == "jellyfin" {
             ProxyProfile::MediaStreaming
-        } else if app.id == "uptime-kuma" {
+        } else if matches!(app.id.as_str(), "uptime-kuma" | "vaultwarden") {
             ProxyProfile::WebSocketFriendly
         } else {
             ProxyProfile::Standard
@@ -2508,6 +2511,29 @@ mod tests {
     }
 
     #[test]
+    fn vaultwarden_proxy_rejects_http_only_mode() {
+        let catalog = tuxup_catalog::builtin();
+        let options = MediaProxyOptions {
+            domain: Some("vault.example".into()),
+            choice: "3".into(),
+            ..Default::default()
+        };
+        let error = build_app_plan(
+            catalog.app("vaultwarden").unwrap(),
+            &[],
+            None,
+            false,
+            None,
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Vaultwarden requires HTTPS; HTTP-only proxy mode is not allowed"
+        );
+    }
+
+    #[test]
     fn preset_proxy_plans_select_websocket_profile_and_ghost_https_url() {
         let catalog = tuxup_catalog::builtin();
         let options = MediaProxyOptions {
@@ -2527,6 +2553,21 @@ mod tests {
         assert!(uptime.steps.iter().any(|step| {
             matches!(&step.action, tuxup_core::Action::WriteFile { contents, .. }
                 if contents.contains("reverse_proxy localhost:3001")
+                    && contents.contains("Upgrade {http.request.header.Upgrade}"))
+        }));
+
+        let vaultwarden = build_app_plan(
+            catalog.app("vaultwarden").unwrap(),
+            &[],
+            None,
+            false,
+            None,
+            &options,
+        )
+        .unwrap();
+        assert!(vaultwarden.steps.iter().any(|step| {
+            matches!(&step.action, tuxup_core::Action::WriteFile { contents, .. }
+                if contents.contains("reverse_proxy localhost:8222")
                     && contents.contains("Upgrade {http.request.header.Upgrade}"))
         }));
 
