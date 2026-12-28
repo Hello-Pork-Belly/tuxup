@@ -1189,7 +1189,11 @@ impl<'a> TuiApp<'a> {
                 self.i18n.t("jellyfin.direct_play_warning"),
                 Style::default().fg(Color::Yellow),
             )));
-        } else if let Some(note) = &app.ram_note {
+        } else if let Some(note) = app
+            .ram_note
+            .as_ref()
+            .filter(|_| !matches!(app.id.as_str(), "n8n" | "halo" | "immich" | "adguard-home"))
+        {
             lines.push(Line::from(Span::styled(
                 note.clone(),
                 Style::default().fg(Color::Yellow),
@@ -1199,6 +1203,10 @@ impl<'a> TuiApp<'a> {
         lines.push(Line::from(app.description.clone()));
         let preset_hint = match app.id.as_str() {
             "vaultwarden" => Some("preset.vaultwarden_hint"),
+            "adguard-home" => Some("preset.adguard_home_warning"),
+            "n8n" => Some("preset.n8n_warning"),
+            "halo" => Some("preset.halo_warning"),
+            "immich" => Some("preset.immich_warning"),
             "uptime-kuma" => Some("preset.uptime_kuma_hint"),
             "ghost" => Some("preset.ghost_hint"),
             "umami" => Some("preset.umami_hint"),
@@ -1210,6 +1218,12 @@ impl<'a> TuiApp<'a> {
                 Style::default().fg(Color::Yellow),
             )));
             lines.push(Line::from(self.i18n.t("preset.loopback_warning")));
+            if app.id == "immich" {
+                lines.push(Line::from(Span::styled(
+                    self.i18n.t("preset.large_upload_hint"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
         }
         if !app.deployment_options.is_empty() {
             lines.push(Line::from(format!(
@@ -1219,14 +1233,12 @@ impl<'a> TuiApp<'a> {
             )));
         }
         if app.id == "immich" {
-            lines.push(Line::from(
-                "Press e to toggle machine learning (default off; recommended with 6–8 GiB+ RAM).",
-            ));
-            lines.push(Line::from(if self.enable_machine_learning {
-                "Machine learning: enabled"
+            lines.push(Line::from(self.i18n.t("preset.machine_learning_toggle")));
+            lines.push(Line::from(self.i18n.t(if self.enable_machine_learning {
+                "preset.machine_learning_enabled"
             } else {
-                "Machine learning: disabled"
-            }));
+                "preset.machine_learning_disabled"
+            })));
         }
         if app.id == "wordpress" {
             lines.push(Line::from(

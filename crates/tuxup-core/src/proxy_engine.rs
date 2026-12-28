@@ -127,7 +127,7 @@ fn profile_nginx(profile: ProxyProfile) -> String {
     match profile {
         ProxyProfile::Standard => String::new(),
         ProxyProfile::MediaStreaming => "\n    proxy_buffering off;\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n    proxy_send_timeout 3600s;\n".into(),
-        ProxyProfile::WebSocketFriendly => "\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n".into(),
+        ProxyProfile::WebSocketFriendly => "\n    proxy_http_version 1.1;\n    proxy_set_header Host $host;\n    proxy_set_header X-Forwarded-Proto $scheme;\n    proxy_set_header X-Forwarded-Host $host;\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n    proxy_read_timeout 3600s;\n".into(),
         ProxyProfile::LargeUpload => "\n    client_max_body_size 20g;\n    proxy_request_buffering off;\n    proxy_buffering off;\n    proxy_read_timeout 3600s;\n    proxy_send_timeout 3600s;\n".into(),
         ProxyProfile::AdguardDoh => String::new(),
         ProxyProfile::WordPressHardened => "\n    location ~* /uploads/.*\\.php$ { return 403; }\n    location = /xmlrpc.php { return 403; }\n    location = /wp-login.php { limit_req zone=wp_login burst=5 nodelay; }\n    location ~* \\.(css|js|jpg|jpeg|png|gif|ico|webp)$ { expires 30d; }\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n        fastcgi_cache wordpress;\n        fastcgi_cache_valid 200 60m;\n        fastcgi_cache_bypass $skip_cache;\n        fastcgi_no_cache $skip_cache;\n    }\n    set $skip_cache 0;\n    if ($request_method = POST) { set $skip_cache 1; }\n    if ($query_string != \"\") { set $skip_cache 1; }\n".into(),
@@ -1195,6 +1195,8 @@ mod tests {
     fn websocket_profile_preserves_upgrade_headers_for_nginx_and_caddy() {
         let nginx = profile_nginx(ProxyProfile::WebSocketFriendly);
         assert!(nginx.contains("proxy_set_header Upgrade $http_upgrade"));
+        assert!(nginx.contains("X-Forwarded-Proto $scheme"));
+        assert!(nginx.contains("X-Forwarded-Host $host"));
         assert!(nginx.contains("proxy_read_timeout 3600s"));
         let (site, _) = profile_caddy(ProxyProfile::WebSocketFriendly);
         assert!(site.contains("+Upgrade {http.request.header.Upgrade}"));

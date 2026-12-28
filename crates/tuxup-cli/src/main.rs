@@ -126,6 +126,15 @@ enum Commands {
     Status,
     /// Run read-only host readiness checks
     Doctor,
+    /// Explicitly opt in to local DNS and safely disable the systemd-resolved stub
+    AdguardDns {
+        /// Apply the local DNS configuration (requires global --yes to skip confirmation)
+        #[arg(long)]
+        enable_local: bool,
+        /// Preview without changing the host
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show read-only Docker Compose logs for an installed application
     Logs {
         /// Built-in application id
@@ -797,6 +806,10 @@ fn run_with_executor(
             cmd_self_update(&cli, check, dry_run, version.as_deref(), &mut backend).map(|_| ())
         }
         Commands::Doctor => cmd_doctor(&cli, state_path),
+        Commands::AdguardDns {
+            enable_local,
+            dry_run,
+        } => cmd_adguard_dns(&cli, enable_local, dry_run, executor),
         Commands::Logs { app, tail } => {
             let catalog = tuxup_catalog::load_builtin().map_err(|err| err.to_string())?;
             let output = read_app_logs(&app, tail, &catalog, state_path, executor)?;
@@ -1131,6 +1144,17 @@ fn load_catalog(cli: &Cli) -> Result<Catalog, String> {
     }
 }
 
+fn localized_ram_note<'a>(app: &'a App, i18n: &I18n) -> Option<&'a str> {
+    let key = match app.id.as_str() {
+        "adguard-home" => Some("preset.adguard_home_warning"),
+        "n8n" => Some("preset.n8n_warning"),
+        "halo" => Some("preset.halo_warning"),
+        "immich" => Some("preset.immich_warning"),
+        _ => None,
+    };
+    key.map(|key| i18n.t(key)).or(app.ram_note.as_deref())
+}
+
 fn cmd_list(cli: &Cli) -> Result<(), String> {
     let lang = parse_lang(cli)?;
     let i18n = I18n::new(lang);
@@ -1152,9 +1176,7 @@ fn cmd_list(cli: &Cli) -> Result<(), String> {
             } else {
                 String::new()
             };
-            let note = app
-                .ram_note
-                .as_ref()
+            let note = localized_ram_note(app, &i18n)
                 .map(|note| format!(" — {note}"))
                 .unwrap_or_default();
             println!(
@@ -1241,7 +1263,7 @@ fn cmd_info(cli: &Cli, app_id: &str) -> Result<(), String> {
             i18n.t("cli.category"),
             i18n.category_name(&app.category)
         );
-        if let Some(note) = &app.ram_note {
+        if let Some(note) = localized_ram_note(app, &i18n) {
             println!("{}: {note}", i18n.t("cli.ram_note"));
         }
         if !app.deployment_options.is_empty() {
@@ -1527,6 +1549,33 @@ fn cmd_apply(
             .error
             .unwrap_or_else(|| "application failed and was rolled back".to_string()));
     }
+    Ok(())
+}
+
+fn cmd_adguard_dns(
+    cli: &Cli,
+    enable_local: bool,
+    dry_run: bool,
+    executor: &mut dyn tuxup_core::SystemExecutor,
+) -> Result<(), String> {
+    if !enable_local {
+        return Err("local DNS requires explicit --enable-local opt-in".into());
+    }
+    let i18n = I18n::new(parse_lang(cli)?);
+    let plan = tuxup_catalog::build_adguard_dnsstub_plan();
+    let change_preview = preview(&plan, executor).map_err(|error| error.to_string())?;
+    print_preview(&change_preview, &i18n);
+    if dry_run {
+        return Ok(());
+    }
+    if !cli.yes && !confirm(&i18n)? {
+        println!("{}", i18n.t("cli.cancelled"));
+        return Ok(());
+    }
+    let os = detect_current().map_err(|error| error.to_string())?;
+    let gate = ExecutionGate::allow(os);
+    let report = apply(&plan, executor, &gate).map_err(|error| error.to_string())?;
+    println!("{}: {:?}", i18n.t("cli.result"), report.status);
     Ok(())
 }
 
@@ -2404,6 +2453,21 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn explicit_adguard_local_dns_command_is_dry_run_capable() {
+        let cli = parse(&["adguard-dns", "--enable-local", "--dry-run"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::AdguardDns {
+                enable_local: true,
+                dry_run: true
+            })
+        ));
+        let mut executor = MockExecutor::dry_run();
+        assert!(cmd_adguard_dns(&cli, true, true, &mut executor).is_ok());
+        assert!(cmd_adguard_dns(&cli, false, true, &mut executor).is_err());
     }
 
     #[test]
