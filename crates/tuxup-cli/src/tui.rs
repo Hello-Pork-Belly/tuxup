@@ -469,8 +469,9 @@ impl<'a> TuiApp<'a> {
     > {
         let host = self.host_snapshot()?;
         let ports: Vec<u16> = app.ports.iter().map(|port| port.host).collect();
-        let report = tuxup_core::preflight::check_fit(
+        let report = tuxup_core::preflight::check_app_fit(
             &host,
+            &app.id,
             u64::from(app.ram_mib),
             u64::from(app.min_disk_mib),
             &ports,

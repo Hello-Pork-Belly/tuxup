@@ -133,6 +133,31 @@ pub fn supported_release(os_id: &str, version_id: &str) -> bool {
     )
 }
 
+/// Evaluate host fit using app-specific guarded minimums for heavy presets.
+pub fn check_app_fit(
+    host: &HostSnapshot,
+    app_id: &str,
+    ram_mib: u64,
+    min_disk_mib: u64,
+    ports: &[u16],
+) -> FitReport {
+    let mut report = check_fit(host, ram_mib, min_disk_mib, ports);
+    let required_ram = match app_id {
+        "n8n" => 2048,
+        "halo" | "immich" => 4096,
+        _ => 0,
+    };
+    if required_ram > 0 && host.ram_mib < required_ram {
+        report.reasons.push(format!(
+            "{app_id} recommends at least {required_ram} MiB host RAM"
+        ));
+        if report.tier == FitTier::Recommended {
+            report.tier = FitTier::Warning;
+        }
+    }
+    report
+}
+
 /// Evaluate available host resources against an application's recommendations.
 pub fn check_fit(
     host: &HostSnapshot,
@@ -207,6 +232,26 @@ mod tests {
             FitTier::Recommended
         );
     }
+    #[test]
+    fn heavy_presets_warn_below_host_ram_recommendation_even_with_swap() {
+        let mut h = host();
+        h.ram_mib = 1536;
+        h.swap_mib = 8192;
+        assert_eq!(
+            check_app_fit(&h, "n8n", 1024, 1024, &[]).tier,
+            FitTier::Warning
+        );
+        assert_eq!(
+            check_app_fit(&h, "halo", 4096, 1024, &[]).tier,
+            FitTier::Warning
+        );
+        h.ram_mib = 4096;
+        assert_eq!(
+            check_app_fit(&h, "halo", 4096, 1024, &[]).tier,
+            FitTier::Recommended
+        );
+    }
+
     #[test]
     fn low_memory_and_conflict_warn() {
         let mut h = host();
