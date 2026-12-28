@@ -306,19 +306,26 @@ fn build_app_plan(
             "uptime-kuma" => "localhost:3001",
             "ghost" => "localhost:2368",
             "umami" => "localhost:3002",
+            "n8n" => "localhost:5678",
+            "halo" => "localhost:8091",
+            "immich" => "localhost:2283",
+            "adguard-home" => "localhost:3003",
             _ => return Err("proxy setup is not available for this app".into()),
         };
-        let profile = if app.id == "jellyfin" {
-            ProxyProfile::MediaStreaming
-        } else if matches!(app.id.as_str(), "uptime-kuma" | "vaultwarden") {
-            ProxyProfile::WebSocketFriendly
-        } else {
-            ProxyProfile::Standard
+        let profile = match app.id.as_str() {
+            "jellyfin" => ProxyProfile::MediaStreaming,
+            "uptime-kuma" | "vaultwarden" | "n8n" => ProxyProfile::WebSocketFriendly,
+            "immich" => ProxyProfile::LargeUpload,
+            "adguard-home" => ProxyProfile::AdguardDoh,
+            _ => ProxyProfile::Standard,
         };
-        let env = if app.id == "ghost" {
-            vec![("url".to_string(), format!("https://{proxy_domain}"))]
-        } else {
-            Vec::new()
+        let env = match app.id.as_str() {
+            "ghost" => vec![("url".to_string(), format!("https://{proxy_domain}"))],
+            "n8n" => vec![(
+                "WEBHOOK_URL".to_string(),
+                format!("https://{proxy_domain}/"),
+            )],
+            _ => Vec::new(),
         };
         return tuxup_catalog::build_compose_plan_with_proxy_profile(
             app,

@@ -437,7 +437,7 @@ pub fn build_compose_plan_with_wordpress_config(
     let mut compose = if custom_immich_stack {
         "services:\n  immich-server:\n    image: ghcr.io/immich-app/immich-server:release\n    container_name: immich-server\n    restart: unless-stopped\n    mem_limit: 2048m\n    depends_on:\n      - redis\n      - database\n    ports:\n      - \"127.0.0.1:2283:2283\"\n    environment:\n      DB_HOSTNAME: database\n      DB_USERNAME: ${DB_USERNAME:-postgres}\n      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}\n      REDIS_HOSTNAME: redis\n      IMMICH_MACHINE_LEARNING_ENABLED: ${IMMICH_MACHINE_LEARNING_ENABLED:-false}\n    volumes:\n      - /var/lib/tuxup/immich/upload:/usr/src/app/upload\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  redis:\n    image: redis:7-alpine\n    container_name: immich-redis\n    restart: unless-stopped\n    mem_limit: 256m\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n  database:\n    image: tensorchord/pgvecto-rs:pg14-v0.2.0\n    container_name: immich-database\n    restart: unless-stopped\n    mem_limit: 1024m\n    environment:\n      POSTGRES_USER: ${DB_USERNAME:-postgres}\n      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in the environment file}\n      POSTGRES_DB: ${DB_DATABASE_NAME:-immich}\n    volumes:\n      - /var/lib/tuxup/immich/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: immich\n".to_string()
     } else if custom_adguard_stack {
-        "services:\n  adguard-home:\n    image: adguard/adguardhome:latest\n    container_name: adguard-home\n    restart: unless-stopped\n    mem_limit: 128m\n    memswap_limit: 128m\n    ports:\n      - \"127.0.0.1:3003:3000\"\n    volumes:\n      - /var/lib/tuxup/adguard-home/work:/opt/adguardhome/work\n      - /var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf\n    labels:\n      managed-by: tuxup\n      tuxup.app: adguard-home\n".to_string()
+        "services:\n  adguard-home:\n    image: adguard/adguardhome:latest\n    container_name: adguard-home\n    restart: unless-stopped\n    mem_limit: 128m\n    memswap_limit: 128m\n    ports:\n      - \"127.0.0.1:3003:3000\"\n      - \"127.0.0.1:3004:443\"\n    volumes:\n      - /var/lib/tuxup/adguard-home/work:/opt/adguardhome/work\n      - /var/lib/tuxup/adguard-home/conf:/opt/adguardhome/conf\n    labels:\n      managed-by: tuxup\n      tuxup.app: adguard-home\n".to_string()
     } else if custom_umami_stack {
         "services:\n  umami:\n    image: ghcr.io/umami-software/umami:postgresql-latest\n    container_name: umami\n    restart: unless-stopped\n    mem_limit: 256m\n    depends_on:\n      db:\n        condition: service_healthy\n    environment:\n      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami\n      APP_SECRET: ${APP_SECRET}\n    ports:\n      - \"127.0.0.1:3002:3000\"\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n  db:\n    image: postgres:16-alpine\n    container_name: umami-db\n    restart: unless-stopped\n    mem_limit: 256m\n    environment:\n      POSTGRES_DB: umami\n      POSTGRES_USER: umami\n      POSTGRES_PASSWORD: ${DB_PASSWORD}\n      POSTGRES_INITDB_ARGS: --data-checksums\n    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=4MB -c maintenance_work_mem=32MB\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U umami -d umami\"]\n      interval: 10s\n      timeout: 5s\n      retries: 5\n    volumes:\n      - /var/lib/tuxup/umami/postgres:/var/lib/postgresql/data\n    labels:\n      managed-by: tuxup\n      tuxup.app: umami\n".to_string()
     } else if custom_wordpress_stack {
@@ -523,7 +523,14 @@ pub fn build_compose_plan_with_wordpress_config(
                 compose.push_str("    environment:\n");
             }
             for (k, v) in env_overrides {
-                if app.id == "ghost" && k == "url" {
+                if (app.id == "ghost" && k == "url") || (app.id == "n8n" && k == "WEBHOOK_URL") {
+                    let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                    let key = if app.id == "ghost" {
+                        "url: ${GHOST_URL:-http://localhost:2368}"
+                    } else {
+                        "WEBHOOK_URL: ${WEBHOOK_URL:?Set the public HTTPS URL}"
+                    };
+                    compose = compose.replace(key, &format!("{k}: \"{escaped}\""));
                     continue;
                 }
                 let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
