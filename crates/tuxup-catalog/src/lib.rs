@@ -8,7 +8,7 @@ pub mod source;
 
 pub use error::CatalogError;
 pub use plans::{
-    build_compose_plan, build_compose_plan_with_deployment_option,
+    build_adguard_dnsstub_plan, build_compose_plan, build_compose_plan_with_deployment_option,
     build_compose_plan_with_installed, build_compose_plan_with_media_proxy,
     build_compose_plan_with_proxy_profile, build_compose_plan_with_wordpress_config, build_plan,
     build_uninstall_plan, plan_for, uninstall_plan_for, validate_app_deployment,

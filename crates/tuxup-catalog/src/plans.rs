@@ -282,6 +282,46 @@ pub fn validate_app_deployment(
     Ok(())
 }
 
+/// Build a reversible systemd-resolved DNS stub drop-in plan after an explicit local-DNS opt-in.
+/// The plan checks TCP/UDP port 53 before writing and snapshots any prior drop-in for rollback.
+pub fn build_adguard_dnsstub_plan() -> Plan {
+    let path = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf";
+    let backup = "/etc/systemd/resolved.conf.d/tuxup-dnsstub.conf.tuxup-backup";
+    let check_and_write = "set -eu; path=$1; backup=$2; if ss -H -lntu 'sport = :53' | grep -q .; then echo 'port 53 is occupied; refusing to change systemd-resolved' >&2; exit 1; fi; mkdir -p /etc/systemd/resolved.conf.d; if [ -e \"$path\" ] && [ ! -e \"$backup\" ]; then cp -p \"$path\" \"$backup\"; fi; if [ ! -e \"$path\" ]; then printf '[Resolve]\\nDNSStubListener=no\\n' > \"$path\"; fi; systemctl restart systemd-resolved";
+    let rollback = "set -eu; path=$1; backup=$2; if [ -e \"$backup\" ]; then mv \"$backup\" \"$path\"; else rm -f \"$path\"; fi; systemctl restart systemd-resolved";
+    Plan::new(
+        "adguard-home-dns",
+        "AdGuard Home local DNS",
+        vec![Step::new(
+            "adguard-dnsstub-opt-in",
+            "Check port 53 and configure a reversible systemd-resolved drop-in",
+            Action::Command {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    check_and_write.into(),
+                    "_".into(),
+                    path.into(),
+                    backup.into(),
+                ],
+                sudo: true,
+            },
+            IdempotencyCheck::Always,
+        )
+        .with_rollback(Action::Command {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                rollback.into(),
+                "_".into(),
+                path.into(),
+                backup.into(),
+            ],
+            sudo: true,
+        })],
+    )
+}
+
 /// Build a declarative Docker Compose deployment plan for an app, optionally registering a Caddy site.
 /// Build a declarative Docker Compose deployment plan with optional env overrides and Caddy proxy registration.
 pub fn build_compose_plan(
@@ -868,6 +908,24 @@ mod m2_tests {
     use tuxup_core::{
         apply, preview, ApplyStatus, ExecutionGate, MockExecutor, ProxySiteConfig, SupportedOs,
     };
+
+    #[test]
+    fn adguard_dnsstub_opt_in_plan_checks_port_and_has_rollback() {
+        let plan = build_adguard_dnsstub_plan();
+        let step = &plan.steps[0];
+        let Action::Command { args, .. } = &step.action else {
+            panic!("expected shell command")
+        };
+        let command = &args[1];
+        assert!(command.contains("ss -H -lntu 'sport = :53'"));
+        assert!(command.contains("port 53 is occupied; refusing"));
+        assert!(command.contains("if [ ! -e"));
+        assert!(command.contains("DNSStubListener=no"));
+        let rollback = step.rollback.as_ref().expect("rollback marker").to_string();
+        assert!(rollback.contains("tuxup-backup"));
+        assert!(rollback.contains("systemctl restart systemd-resolved"));
+        assert_eq!(plan.app_id, "adguard-home-dns");
+    }
 
     #[test]
     fn all_four_categories_and_builtin_apps_deploy_and_uninstall_via_mock_executor() {
