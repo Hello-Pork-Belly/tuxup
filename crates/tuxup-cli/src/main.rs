@@ -321,12 +321,16 @@ fn build_app_plan(
             "adguard-home" => "localhost:3003",
             _ => return Err("proxy setup is not available for this app".into()),
         };
-        let profile = match app.id.as_str() {
-            "jellyfin" => ProxyProfile::MediaStreaming,
-            "uptime-kuma" | "vaultwarden" | "n8n" => ProxyProfile::WebSocketFriendly,
-            "immich" => ProxyProfile::LargeUpload,
-            "adguard-home" => ProxyProfile::AdguardDoh,
-            _ => ProxyProfile::Standard,
+        let profile = if app.id == "jellyfin" {
+            ProxyProfile::MediaStreaming
+        } else if matches!(app.id.as_str(), "uptime-kuma" | "vaultwarden" | "n8n") {
+            ProxyProfile::WebSocketFriendly
+        } else if app.id == "immich" {
+            ProxyProfile::LargeUpload
+        } else if app.id == "adguard-home" {
+            ProxyProfile::AdguardDoh
+        } else {
+            ProxyProfile::Standard
         };
         let env = match app.id.as_str() {
             "ghost" => vec![("url".to_string(), format!("https://{proxy_domain}"))],
