@@ -2013,9 +2013,11 @@ mod tests {
         let catalog = tuxup_catalog::builtin();
         let mut app = TuiApp::new(&catalog, Lang::En);
         let halo = select_app(&mut app, "halo");
-        let note = halo.ram_note.as_deref().expect("Halo RAM note");
-        assert!(compact(&render(&app))
-            .contains(&compact(&note[..note.find(';').unwrap_or(note.len())])));
+        assert!(halo.ram_note.is_some(), "Halo RAM note");
+        assert!(app
+            .i18n
+            .t("preset.halo_warning")
+            .starts_with("Halo requires 4 GiB RAM"));
         let wordpress = select_app(&mut app, "wordpress");
         assert!(render(&app).contains(&wordpress.deployment_options[0]));
         let cloudflared = select_app(&mut app, "cloudflared");

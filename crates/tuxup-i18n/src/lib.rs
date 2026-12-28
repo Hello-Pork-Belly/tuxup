@@ -934,6 +934,27 @@ mod tests {
     }
 
     #[test]
+    fn guarded_preset_keys_have_full_locale_parity_without_placeholder_text() {
+        let keys = [
+            "preset.adguard_home_warning",
+            "preset.n8n_warning",
+            "preset.halo_warning",
+            "preset.immich_warning",
+            "preset.large_upload_hint",
+            "preset.machine_learning_toggle",
+            "preset.machine_learning_enabled",
+            "preset.machine_learning_disabled",
+        ];
+        for key in keys {
+            let values = [Lang::En, Lang::Ja, Lang::Zh].map(|lang| I18n::new(lang).t(key));
+            for value in values {
+                assert_ne!(value, "Unavailable", "missing {key}");
+                assert!(!value.contains("???"), "placeholder found for {key}");
+            }
+        }
+    }
+
+    #[test]
     fn language_never_hides_apps() {
         let catalog = builtin();
         let en_ids: Vec<String> = visible_apps(&catalog, Lang::En)

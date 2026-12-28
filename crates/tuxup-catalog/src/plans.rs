@@ -950,6 +950,54 @@ mod m2_tests {
     };
 
     #[test]
+    fn guarded_presets_emit_safe_compose_and_preservation_markers() {
+        let catalog = load_builtin().unwrap();
+        let compose = |id: &str| {
+            let app = catalog.app(id).unwrap();
+            let plan = build_compose_plan(app, &[], None).unwrap();
+            plan.steps
+                .iter()
+                .find_map(|step| match &step.action {
+                    Action::WriteFile { contents, .. } if contents.starts_with("services:") => {
+                        Some(contents)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+                .clone()
+        };
+        let adguard = compose("adguard-home");
+        assert!(adguard.contains("127.0.0.1:3003:3000"));
+        assert!(adguard.contains("mem_limit: 128m"));
+        assert!(!adguard.contains("53:53"));
+        assert!(!adguard.contains("53/udp"));
+        let n8n = compose("n8n");
+        assert!(n8n.contains("mem_limit: 1024m"));
+        assert!(n8n.contains("memswap_limit: 1024m"));
+        assert!(n8n.contains("127.0.0.1:5678:5678"));
+        assert!(n8n.contains("N8N_SECURE_COOKIE: ") && n8n.contains("true"));
+        assert!(n8n.contains("WEBHOOK_URL:"));
+        assert!(n8n.contains("GENERIC_TIMEZONE:"));
+        let halo = compose("halo");
+        assert!(halo.contains("mem_limit: 4096m"));
+        assert!(halo.contains("memswap_limit: 4096m"));
+        assert!(halo.contains("JVM_OPTS:") && halo.contains("-Xms256m -Xmx1024m"));
+        assert!(halo.contains("127.0.0.1:8091:8090"));
+        let immich_plan = build_compose_plan(catalog.app("immich").unwrap(), &[], None).unwrap();
+        let env_action = immich_plan
+            .steps
+            .iter()
+            .find(|step| step.id == "immich-private-env")
+            .unwrap();
+        let Action::Command { args, .. } = &env_action.action else {
+            panic!("expected command")
+        };
+        assert!(args[1].contains("[ ! -e"));
+        assert!(args[1].contains(".tuxup-created-env"));
+        assert!(env_action.rollback.is_some());
+    }
+
+    #[test]
     fn immich_machine_learning_is_opt_in_and_all_services_are_bounded() {
         let app = load_builtin().unwrap().app("immich").unwrap().clone();
         let disabled = build_compose_plan(&app, &[], None).unwrap();
